@@ -63,6 +63,7 @@ const kernel = @import("../kernel/kernel.zig");
 const catalog = @import("catalog.zig");
 const params = @import("params.zig");
 const pool = @import("pool.zig");
+const live = @import("live.zig");
 const cache = @import("cache.zig");
 const log = @import("log.zig");
 const auth = @import("auth.zig");
@@ -83,6 +84,8 @@ const json_type = "application/json";
 
 /// What the access line reports of a request.
 const Access = struct {
+    /// The generation of the served folder the request was admitted to.
+    gen: *const live.Gen,
     /// Who sent the request, and the trusted proxy it came through, if any.
     client: netip.Addr = 0,
     proxy: ?netip.Addr = null,
@@ -117,7 +120,8 @@ fn wallNs() u64 {
 
 pub const App = struct {
     gpa: std.mem.Allocator,
-    cat: *const catalog.Catalog,
+    /// The served folder; a reload swaps it while requests run on the one they hold.
+    live: *live.Live,
     pools: *pool.Pools,
     cache: ?*cache.Cache,
     cfg: Config,
@@ -151,7 +155,9 @@ pub const App = struct {
             parent = p;
             id = p.trace;
         };
-        var acc = Access{ .client = ex.peer() };
+        const g = self.live.hold();
+        defer self.live.drop(g);
+        var acc = Access{ .gen = g, .client = ex.peer() };
         if (self.trusted.len > 0 and netip.inAny(self.trusted, acc.client)) if (forwarded(head, self.trusted)) |c| {
             acc.proxy = acc.client;
             acc.client = c;
@@ -173,7 +179,7 @@ pub const App = struct {
         if (acc.who.len > 0) _ = l.str("who", acc.who).str("auth", acc.how);
         if (acc.params_mac) |m| _ = l.str("params_hmac", &m);
         l.done();
-        if (self.metrics) |m| m.request(acc.index, ex.status, @intCast(@max(clock.us() - t0_us, 0)));
+        if (self.metrics) |m| m.request(if (acc.index) |i| g.stats[i] else null, ex.status, @intCast(@max(clock.us() - t0_us, 0)));
         if (self.tracer) |tr| if (!std.mem.eql(u8, head.path, "/healthz")) {
             const keep = if (parent) |p| p.sampled else trace.sampled(&id, self.sample);
             if (keep) self.spans(tr, a, ex, head, &id, parent, &acc, sc) catch {};
@@ -181,12 +187,12 @@ pub const App = struct {
     }
 
     /// Hands the request's spans, encoded, to the exporter.
-    fn spans(self: *App, tr: *exporter.Exporter, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, parent: ?trace.Parent, acc: *const Access, sc: SpanClock) !void {
+    fn spans(_: *App, tr: *exporter.Exporter, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, parent: ?trace.Parent, acc: *const Access, sc: SpanClock) !void {
         var w = proto.Writer{ .gpa = a };
         var tid: [16]u8 = undefined;
         _ = try std.fmt.hexToBytes(&tid, id);
         const root = trace.spanId();
-        const http_route: ?[]const u8 = if (acc.index) |i| try std.fmt.allocPrint(a, "/v1/q/{s}", .{self.cat.endpoints[i].name}) else null;
+        const http_route: ?[]const u8 = if (acc.index) |i| try std.fmt.allocPrint(a, "/v1/q/{s}", .{acc.gen.cat.endpoints[i].name}) else null;
         const method = otelMethod(head.method);
         const verb = if (head.method == .other) "HTTP" else method;
         const name = if (http_route) |r| try std.fmt.allocPrint(a, "{s} {s}", .{ verb, r }) else verb;
@@ -279,7 +285,7 @@ pub const App = struct {
         const prefix = "/v1/q/";
         const listing = std.mem.eql(u8, path, "/v1/q") or std.mem.eql(u8, path, "/v1/q/");
         const endpoint: ?[]const u8 = if (!listing and std.mem.startsWith(u8, path, prefix)) path[prefix.len..] else null;
-        if (endpoint) |name| acc.index = if (catalog.validName(name)) self.cat.find(name) else null;
+        if (endpoint) |name| acc.index = if (catalog.validName(name)) acc.gen.cat.find(name) else null;
         var aw = std.Io.Writer.Allocating.init(a);
         if (!try self.admit(a, ex, head, id, acc, endpoint, if (listing) &aw.writer else null)) return;
         if (listing) {
@@ -299,7 +305,7 @@ pub const App = struct {
     /// it must not hold up a reload, and with it every other request.
     fn admit(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, acc: *Access, endpoint: ?[]const u8, list: ?*std.Io.Writer) !bool {
         if (!self.auth) {
-            if (list) |w| try self.cat.writeList(w, null, self);
+            if (list) |w| try acc.gen.cat.writeList(w, null, self);
             return true;
         }
         const d = try self.judge(a, ex, head, acc, endpoint, list) orelse return true;
@@ -333,7 +339,7 @@ pub const App = struct {
         acc.how = @tagName(caller.kind);
         if (endpoint) |e| if (!caller.allows(e))
             return .{ .status = 403, .msg = try std.fmt.allocPrint(a, "`{s}` may not call `{s}`", .{ caller.name, e[0..@min(e.len, 128)] }) };
-        if (list) |w| try self.cat.writeList(w, allowedBy, caller);
+        if (list) |w| try acc.gen.cat.writeList(w, allowedBy, caller);
         return null;
     }
 
@@ -360,7 +366,7 @@ pub const App = struct {
 
     fn run(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, i: usize, id: *const trace.Id, acc: *Access) !void {
         const t0 = clock.ms();
-        const ep = &self.cat.endpoints[i];
+        const ep = &acc.gen.cat.endpoints[i];
         acc.endpoint = ep.name;
         const given = switch (head.method) {
             .GET => try fromQuery(a, head.query) orelse return self.fail(a, ex, id, 400, "bad_request", "the query string holds a malformed %-escape"),
@@ -378,8 +384,9 @@ pub const App = struct {
             .bad => |m| return self.fail(a, ex, id, 400, "bad_param", m),
         };
         acc.params_mac = paramsMac(self.params_key, bound);
-        const key = try std.mem.concat(a, u8, &.{ ep.name, "\x00", bound });
-        const m = if (self.metrics) |ms| ms.of(i) else null;
+        const version = std.mem.toBytes(ep.hash);
+        const key = try std.mem.concat(a, u8, &.{ ep.name, "\x00", &version, bound });
+        const m = acc.gen.stats[i];
         if (self.cache) |c| {
             if (try c.get(a, key, t0)) |hit| {
                 acc.rows = hit.rows;
@@ -395,7 +402,7 @@ pub const App = struct {
 
         const q0 = clock.us();
         const q0n = clock.ns();
-        const k = self.pools.acquire(i, t0 + @as(i64, @intCast(self.cfg.queue_timeout_ms))) catch |e| {
+        const k = self.pools.acquire(acc.gen.pools[i], t0 + @as(i64, @intCast(self.cfg.queue_timeout_ms))) catch |e| {
             if (m) |me| me.queue.observe(@intCast(@max(clock.us() - q0, 0)));
             acc.queue_ns = .{ q0n, clock.ns() };
             if (e == error.Busy) return self.failWith(a, ex, id, 503, "busy", "every kernel for this endpoint is busy; retry shortly", &.{.{ .name = "Retry-After", .value = "1" }});
@@ -411,7 +418,7 @@ pub const App = struct {
         var out = Outcome{};
         const healthy = self.drive(a, ex, k, ep, bound, &out);
         acc.run_ns = .{ r0n, clock.ns() };
-        self.pools.release(i, k, healthy);
+        self.pools.release(acc.gen.pools[i], k, healthy);
 
         if (out.gone) {
             ex.status = 499;

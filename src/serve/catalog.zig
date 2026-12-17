@@ -9,7 +9,12 @@
 //! broken endpoint is found at start, not by a client; a transient one, such as
 //! a database that is down, is only reported), then `complete` and `hover` for
 //! the PARAMs it declares, with their types, defaults and doc comments. vent
-//! never parses SQL itself. Files are read once: a change needs a restart.
+//! never parses SQL itself.
+//!
+//! Each endpoint carries a hash of its text and of every module beside it (the
+//! `.sql` files a `_` or `.` name keeps private, which any file may include): a
+//! reload (live.zig) keeps what an endpoint holds, warm kernels and cached
+//! answers, only while that hash and its folder stay the same.
 
 const std = @import("std");
 const json = @import("../base/json.zig");
@@ -37,6 +42,8 @@ pub const Endpoint = struct {
     /// The file's text, already a JSON string for `run` requests.
     script_json: []const u8,
     params: []const Param,
+    /// Its text and every module's, hashed: equal across loads while neither changed.
+    hash: u64 = 0,
 
     pub fn param(self: *const Endpoint, name: []const u8) ?*const Param {
         for (self.params) |*p| if (std.mem.eql(u8, p.name, name)) return p;
@@ -128,11 +135,15 @@ pub fn load(gpa: std.mem.Allocator, root_path: []const u8, basalt: []const u8) !
 
     var problems: std.ArrayList(Problem) = .empty;
     var files: std.ArrayList([]const u8) = .empty;
+    var modules: std.ArrayList([]const u8) = .empty;
     var walker = try root.walk(gpa);
     defer walker.deinit();
     while (try walker.next()) |entry| {
-        if (hidden(entry.path)) continue;
         if (!std.mem.endsWith(u8, entry.basename, ".sql")) continue;
+        if (hidden(entry.path)) {
+            if (entry.kind == .file) try modules.append(a, try a.dupe(u8, entry.path));
+            continue;
+        }
         const rel = try a.dupe(u8, entry.path);
         std.mem.replaceScalar(u8, rel, std.fs.path.sep, '/');
         if (entry.kind != .file) {
@@ -147,6 +158,15 @@ pub fn load(gpa: std.mem.Allocator, root_path: []const u8, basalt: []const u8) !
         try files.append(a, rel);
     }
     std.mem.sort([]const u8, files.items, {}, lessStr);
+    std.mem.sort([]const u8, modules.items, {}, lessStr);
+    var mh = std.hash.Wyhash.init(0);
+    for (modules.items) |rel| {
+        mh.update(rel);
+        mh.update("\x00");
+        mh.update(root.readFileAlloc(a, rel, max_file) catch "\x00unreadable");
+        mh.update("\x00");
+    }
+    const modules_hash = mh.final();
 
     var eps: std.ArrayList(Endpoint) = .empty;
     var probes = std.StringHashMap(*kernel.Kernel).init(gpa);
@@ -171,7 +191,7 @@ pub fn load(gpa: std.mem.Allocator, root_path: []const u8, basalt: []const u8) !
             };
         }
         const probe = gop.value_ptr.*;
-        const ep = probeFile(a, probe, rel, path, dir, text, &problems) catch |e| {
+        const ep = probeFile(a, probe, rel, path, dir, text, std.hash.Wyhash.hash(modules_hash, text), &problems) catch |e| {
             try problems.append(a, .{ .file = rel, .msg = try std.fmt.allocPrint(a, "the kernel's answer could not be read: {s}", .{@errorName(e)}), .fatal = true });
             continue;
         } orelse continue;
@@ -183,7 +203,7 @@ pub fn load(gpa: std.mem.Allocator, root_path: []const u8, basalt: []const u8) !
     return cat;
 }
 
-fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, rel: []const u8, path: []const u8, dir: []const u8, text: []const u8, problems: *std.ArrayList(Problem)) !?Endpoint {
+fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, rel: []const u8, path: []const u8, dir: []const u8, text: []const u8, hash: u64, problems: *std.ArrayList(Problem)) !?Endpoint {
     const chk = try probe.ask(a, "check", text, null, probe_timeout_ms) orelse {
         try problems.append(a, .{ .file = rel, .msg = "the probe kernel did not answer `check`", .fatal = true });
         return null;
@@ -227,7 +247,40 @@ fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, rel: []const u8, path:
         .dir = dir,
         .script_json = try json.allocString(a, text),
         .params = params.items,
+        .hash = hash,
     };
+}
+
+/// What the folder's `.sql` files are now, endpoints and modules alike: their
+/// paths, sizes, change times and inodes, hashed. `--watch` reloads when it
+/// changes; reading it costs a stat a file, never a read.
+pub fn fingerprint(gpa: std.mem.Allocator, root_path: []const u8) !u64 {
+    var root = try std.fs.cwd().openDir(root_path, .{ .iterate = true });
+    defer root.close();
+    var walker = try root.walk(gpa);
+    defer walker.deinit();
+    var paths: std.ArrayList([]const u8) = .empty;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    while (try walker.next()) |entry| {
+        if (!std.mem.endsWith(u8, entry.basename, ".sql")) continue;
+        try paths.append(a, try a.dupe(u8, entry.path));
+    }
+    std.mem.sort([]const u8, paths.items, {}, lessStr);
+    var h = std.hash.Wyhash.init(0);
+    for (paths.items) |rel| {
+        h.update(rel);
+        const st = root.statFile(rel) catch {
+            h.update("\x00gone");
+            continue;
+        };
+        h.update(std.mem.asBytes(&st.size));
+        h.update(std.mem.asBytes(&st.mtime));
+        h.update(std.mem.asBytes(&st.ctime));
+        h.update(std.mem.asBytes(&st.inode));
+    }
+    return h.final();
 }
 
 fn hidden(path: []const u8) bool {
@@ -274,4 +327,26 @@ test "catalog.hidden: a dot or underscore segment hides the file" {
     try std.testing.expect(hidden("a/.git/x.sql"));
     try std.testing.expect(hidden("a/_private.sql"));
     try std.testing.expect(!hidden("a/b.sql"));
+}
+
+test "catalog.fingerprint: changes with a file's text or the files there, not with another kind of file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("_lib");
+    try tmp.dir.writeFile(.{ .sub_path = "a.sql", .data = "SELECT 1 AS a;" });
+    try tmp.dir.writeFile(.{ .sub_path = "_lib/m.sql", .data = "-- module" });
+    const path = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(path);
+    const f0 = try fingerprint(std.testing.allocator, path);
+    try std.testing.expectEqual(f0, try fingerprint(std.testing.allocator, path));
+    try tmp.dir.writeFile(.{ .sub_path = "notes.txt", .data = "not sql" });
+    try std.testing.expectEqual(f0, try fingerprint(std.testing.allocator, path));
+    try tmp.dir.writeFile(.{ .sub_path = "_lib/m.sql", .data = "-- module, longer now" });
+    const f1 = try fingerprint(std.testing.allocator, path);
+    try std.testing.expect(f1 != f0);
+    try tmp.dir.writeFile(.{ .sub_path = "b.sql", .data = "SELECT 2 AS b;" });
+    const f2 = try fingerprint(std.testing.allocator, path);
+    try std.testing.expect(f2 != f1);
+    try tmp.dir.deleteFile("b.sql");
+    try std.testing.expect(try fingerprint(std.testing.allocator, path) != f2);
 }

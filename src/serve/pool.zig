@@ -17,6 +17,15 @@
 //! oldest waiting request, a newcomer never passes one that waits, and only the
 //! oldest may start a kernel when room appears. Under load every request then
 //! waits about as long as the queue ahead of it, and none starves.
+//!
+//! A pool belongs to the generations of the served folder (live.zig) that hold
+//! its file at the same version: a reload that leaves a file as it was hands the
+//! new generation the same pool, warm kernels and all, and one that changes it
+//! opens a new pool. A pool is freed when no generation holds it any more
+//! (`unuse`), which is after the last request that could reach it ended: a
+//! request gives its kernel back before it lets go of its generation. The budget
+//! is one for every pool, open or on its way out. `list_mu` guards the list of
+//! pools and is never taken while a pool's `mu` is held.
 
 const std = @import("std");
 const clock = @import("../base/clock.zig");
@@ -38,11 +47,14 @@ pub const Limits = struct {
 const wait_slice_ns = 20 * std.time.ns_per_ms;
 const close_grace_ms = 2000;
 
-const Pool = struct {
+pub const Pool = struct {
     mu: std.Thread.Mutex = .{},
     idle: std.ArrayList(*kernel.Kernel) = .empty,
     live: usize = 0,
+    /// The endpoint's folder, the pool's own copy.
     dir: []const u8,
+    /// Generations holding the pool; under `Pools.list_mu`.
+    gens: usize = 1,
     /// Requests waiting for a kernel, oldest first.
     waiters: std.DoublyLinkedList = .{},
     /// Kernels started, and kernels lost: found dead, or killed after a run
@@ -67,38 +79,72 @@ const Waiter = struct {
 pub const Pools = struct {
     gpa: std.mem.Allocator,
     limits: Limits,
-    pools: []Pool,
+    list: std.ArrayList(*Pool) = .empty,
+    list_mu: std.Thread.Mutex = .{},
     mu: std.Thread.Mutex = .{},
     total: usize = 0,
 
-    /// One pool per endpoint folder in `dirs`, in endpoint order.
-    pub fn init(gpa: std.mem.Allocator, limits: Limits, dirs: []const []const u8) !Pools {
-        const pools = try gpa.alloc(Pool, dirs.len);
-        errdefer gpa.free(pools);
-        for (pools, dirs, 0..) |*p, d, i| {
-            p.* = .{ .dir = d };
-            p.idle.ensureTotalCapacity(gpa, limits.per_endpoint) catch |e| {
-                for (pools[0..i]) |*q| q.idle.deinit(gpa);
-                return e;
-            };
-        }
-        return .{ .gpa = gpa, .limits = limits, .pools = pools };
+    pub fn init(gpa: std.mem.Allocator, limits: Limits) Pools {
+        return .{ .gpa = gpa, .limits = limits };
     }
 
-    /// Closes every idle kernel; call once no request runs.
+    /// Closes every idle kernel and frees every pool; call once no request runs.
     pub fn deinit(self: *Pools) void {
-        for (self.pools) |*p| {
-            for (p.idle.items) |k| k.close(close_grace_ms);
-            p.idle.deinit(self.gpa);
+        for (self.list.items) |p| self.free(p);
+        self.list.deinit(self.gpa);
+    }
+
+    /// A new pool for the endpoint folder `dir`, held by one generation.
+    pub fn open(self: *Pools, dir: []const u8) !*Pool {
+        const p = try self.gpa.create(Pool);
+        errdefer self.gpa.destroy(p);
+        p.* = .{ .dir = try self.gpa.dupe(u8, dir) };
+        errdefer self.gpa.free(p.dir);
+        try p.idle.ensureTotalCapacity(self.gpa, self.limits.per_endpoint);
+        errdefer p.idle.deinit(self.gpa);
+        self.list_mu.lock();
+        defer self.list_mu.unlock();
+        try self.list.append(self.gpa, p);
+        return p;
+    }
+
+    /// One more generation holds `p`.
+    pub fn share(self: *Pools, p: *Pool) void {
+        self.list_mu.lock();
+        defer self.list_mu.unlock();
+        p.gens += 1;
+    }
+
+    /// A generation let go of `p`; the last one to do so closes its idle kernels
+    /// and frees it.
+    pub fn unuse(self: *Pools, p: *Pool) void {
+        self.list_mu.lock();
+        p.gens -= 1;
+        if (p.gens > 0) {
+            self.list_mu.unlock();
+            return;
         }
-        self.gpa.free(self.pools);
+        for (self.list.items, 0..) |q, j| if (q == p) {
+            _ = self.list.swapRemove(j);
+            break;
+        };
+        self.list_mu.unlock();
+        const n = p.idle.items.len;
+        self.free(p);
+        if (n > 0) self.unreserve(n);
+    }
+
+    fn free(self: *Pools, p: *Pool) void {
+        for (p.idle.items) |k| k.close(close_grace_ms);
+        p.idle.deinit(self.gpa);
+        self.gpa.free(p.dir);
+        self.gpa.destroy(p);
     }
 
     pub const AcquireError = error{Busy} || anyerror;
 
-    /// A kernel for endpoint `i`, before `deadline_ms`.
-    pub fn acquire(self: *Pools, i: usize, deadline_ms: i64) AcquireError!*kernel.Kernel {
-        const p = &self.pools[i];
+    /// A kernel of pool `p`, before `deadline_ms`.
+    pub fn acquire(self: *Pools, p: *Pool, deadline_ms: i64) AcquireError!*kernel.Kernel {
         p.mu.lock();
         if (p.waiters.first == null) {
             while (p.idle.pop()) |k| {
@@ -138,7 +184,7 @@ pub const Pools = struct {
                         return self.start(p);
                     }
                     p.mu.unlock();
-                    const evicted = self.evictIdle(i);
+                    const evicted = self.evictIdle(p);
                     p.mu.lock();
                     if (evicted) continue;
                 }
@@ -188,10 +234,9 @@ pub const Pools = struct {
         w.queued = false;
     }
 
-    /// Gives back the kernel endpoint `i` held: to the oldest waiting request when
-    /// there is one, else to the idle list. One that failed or broke is killed.
-    pub fn release(self: *Pools, i: usize, k: *kernel.Kernel, healthy: bool) void {
-        const p = &self.pools[i];
+    /// Gives back a kernel of pool `p`: to the oldest waiting request when there
+    /// is one, else to the idle list. One that failed or broke is killed.
+    pub fn release(self: *Pools, p: *Pool, k: *kernel.Kernel, healthy: bool) void {
         if (healthy and !k.exited and self.limits.isolation == .query) {
             k.idle_since_ms = clock.ms();
             p.mu.lock();
@@ -219,32 +264,35 @@ pub const Pools = struct {
         self.unreserve(1);
     }
 
-    /// What endpoint `i`'s pool holds now, for /metrics.
+    /// What pool `p` holds now, for /metrics.
     pub const Snapshot = struct { live: usize, idle: usize, waiting: usize, started: u64, lost: u64 };
 
-    pub fn snapshot(self: *Pools, i: usize) Snapshot {
-        const p = &self.pools[i];
+    pub fn snapshot(_: *Pools, p: *Pool) Snapshot {
         p.mu.lock();
         defer p.mu.unlock();
         return .{ .live = p.live, .idle = p.idle.items.len, .waiting = p.waiters.len(), .started = p.started.load(.monotonic), .lost = p.lost.load(.monotonic) };
     }
 
-    /// Closes the kernels idle since before `now_ms - idle_ms`.
+    /// Closes the kernels idle since before `now_ms - idle_ms`, at most a batch a
+    /// call; the rest go on the next.
     pub fn reap(self: *Pools, now_ms: i64) void {
         const cutoff = now_ms - @as(i64, @intCast(self.limits.idle_ms));
-        for (self.pools) |*p| {
-            var old: [64]*kernel.Kernel = undefined;
-            var n: usize = 0;
+        var old: [64]*kernel.Kernel = undefined;
+        var n: usize = 0;
+        self.list_mu.lock();
+        for (self.list.items) |p| {
             p.mu.lock();
             while (n < old.len and p.idle.items.len > 0 and p.idle.items[0].idle_since_ms < cutoff) {
                 old[n] = p.idle.orderedRemove(0);
                 n += 1;
+                p.live -= 1;
             }
-            p.live -= n;
             p.mu.unlock();
-            for (old[0..n]) |k| k.close(close_grace_ms);
-            if (n > 0) self.unreserve(n);
+            if (n == old.len) break;
         }
+        self.list_mu.unlock();
+        for (old[0..n]) |k| k.close(close_grace_ms);
+        if (n > 0) self.unreserve(n);
     }
 
     /// Live kernels across every pool.
@@ -266,7 +314,9 @@ pub const Pools = struct {
         self.mu.lock();
         self.total -= n;
         self.mu.unlock();
-        for (self.pools) |*p| {
+        self.list_mu.lock();
+        defer self.list_mu.unlock();
+        for (self.list.items) |p| {
             p.mu.lock();
             p.nudge();
             p.mu.unlock();
@@ -276,23 +326,29 @@ pub const Pools = struct {
     /// Closes the kernel idle longest across the pools other than `except` (each
     /// pool's idle list starts with its oldest); false when none is idle, or when
     /// the pool it was found in was emptied meanwhile, as the caller tries again.
-    fn evictIdle(self: *Pools, except: usize) bool {
-        var oldest: ?usize = null;
+    fn evictIdle(self: *Pools, except: *Pool) bool {
+        var oldest: ?*Pool = null;
         var since: i64 = std.math.maxInt(i64);
-        for (self.pools, 0..) |*p, j| {
-            if (j == except) continue;
+        self.list_mu.lock();
+        for (self.list.items) |p| {
+            if (p == except) continue;
             p.mu.lock();
             if (p.idle.items.len > 0 and p.idle.items[0].idle_since_ms < since) {
                 since = p.idle.items[0].idle_since_ms;
-                oldest = j;
+                oldest = p;
             }
             p.mu.unlock();
         }
-        const p = &self.pools[oldest orelse return false];
-        p.mu.lock();
-        const victim: ?*kernel.Kernel = if (p.idle.items.len > 0) p.idle.orderedRemove(0) else null;
-        if (victim != null) p.live -= 1;
-        p.mu.unlock();
+        var victim: ?*kernel.Kernel = null;
+        if (oldest) |p| {
+            p.mu.lock();
+            if (p.idle.items.len > 0) {
+                victim = p.idle.orderedRemove(0);
+                p.live -= 1;
+            }
+            p.mu.unlock();
+        }
+        self.list_mu.unlock();
         const k = victim orelse return false;
         k.close(close_grace_ms);
         self.unreserve(1);

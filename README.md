@@ -89,7 +89,14 @@ name files, hosts and tables the caller has no business seeing.
   `LET t = TABLE (...)`.
 - **Checked at start.** vent asks basalt to check every file before it listens and
   refuses to start on an error, so a broken endpoint is found by the operator, not
-  by a client. Files are read once; a change needs a restart.
+  by a client.
+- **Reloaded in place.** SIGHUP reloads the folder, and `--watch 10s` does when a
+  `.sql` file in it changes, is added or goes. The new files are served once
+  basalt accepts every one of them; a folder it refuses leaves the last good one
+  served, and the log says why. Requests already in finish on the files they began
+  with. An endpoint whose file and the folder's modules stayed the same keeps its
+  warm kernels and cached answers; any other gets new kernels, so no kernel that
+  ran one version of a file runs another.
 
 ## How it runs
 
@@ -106,7 +113,7 @@ name files, hosts and tables the caller has no business seeing.
   run in its kernel; a kernel that does not stop in time is killed. A kernel that
   dies, while busy or idle, is replaced.
 - **Caching.** `--cache-ttl 60s` keeps each answer for that long, keyed by the
-  endpoint and its params, within `--cache-size`. `--scan-cache 2GiB` (basalt
+  endpoint, its file's version and its params, within `--cache-size`. `--scan-cache 2GiB` (basalt
   0.17.2 or newer) has each kernel keep the files it read in memory, validated
   against the file's version on every read, so any params are served from memory:
   on TPC-H sf1 `lineitem`, a date-range revenue query goes from 25 ms to 5 ms after
@@ -136,8 +143,8 @@ address, in plain HTTP as exporters do; keep it on loopback or behind a firewall
 - **Connections and TLS:** connections open, idle, accepted, refused by limit,
   and the workers for them; handshakes by group and suite, failures by the alert
   sent.
-- **Process:** start time, memory, CPU, open files, version; SIGHUP reloads by
-  result; OTLP spans exported and dropped.
+- **Process:** start time, memory, CPU, open files, version; reloads of the keys
+  file, the certificate and the folder by result; OTLP spans exported and dropped.
 
 Labels come only from fixed sets: the folder's endpoints (`endpoint=""` for a
 request that names none), status codes, TLS groups, suites and alerts. A caller,

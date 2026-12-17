@@ -27,6 +27,7 @@ pub const otel_exporter = @import("otel/exporter.zig");
 pub const catalog = @import("serve/catalog.zig");
 pub const params = @import("serve/params.zig");
 pub const pool = @import("serve/pool.zig");
+pub const live = @import("serve/live.zig");
 pub const cache = @import("serve/cache.zig");
 pub const log = @import("serve/log.zig");
 pub const handler = @import("serve/handler.zig");

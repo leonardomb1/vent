@@ -10,7 +10,10 @@
 //! every endpoint is meant for anyone. SIGHUP reloads the certificate, the key
 //! and the keys file from the same paths: a renewed certificate or a new key is
 //! served without a restart, and a file that no longer loads keeps the one in use
-//! (the log says why). SIGHUP also reopens `--log-file`.
+//! (the log says why). SIGHUP also reopens `--log-file`, and reloads the folder
+//! (as `--watch` does when a file in it changes): the new files are served once
+//! basalt accepts every one, the requests already in finish on the old, and a
+//! folder basalt refuses leaves the last good one served (serve/live.zig).
 //!
 //! `--metrics-listen` serves Prometheus /metrics on its own address, in plain
 //! HTTP as exporters do, on any address the operator gives: it holds counts and
@@ -26,6 +29,7 @@ const args_mod = @import("args.zig");
 const catalog = @import("../serve/catalog.zig");
 const handler = @import("../serve/handler.zig");
 const pool = @import("../serve/pool.zig");
+const live = @import("../serve/live.zig");
 const cache = @import("../serve/cache.zig");
 const log = @import("../serve/log.zig");
 const server = @import("../http/server.zig");
@@ -238,19 +242,17 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
         };
     }
     defer lg.close();
+    if (opts.watch_ms) |w| if (w < std.time.ms_per_s) {
+        try err.writeAll("error: --watch takes 1s or more\n");
+        return 2;
+    };
     var cat = catalog.load(gpa, dir, basalt) catch |e| {
         try err.print("error: cannot read the folder `{s}`: {s}\n", .{ dir, @errorName(e) });
         return 1;
     };
-    defer cat.deinit();
-    for (cat.problems) |p| {
-        var l = lg.line(gpa, if (p.fatal) .@"error" else .warn);
-        _ = l.str("msg", if (p.fatal) "endpoint refused" else "endpoint warning").str("file", p.file);
-        if (p.line) |n| _ = l.int("line", n);
-        if (p.col) |n| _ = l.int("col", n);
-        _ = l.str("problem", p.msg);
-        l.done();
-    }
+    var cat_ours = true;
+    defer if (cat_ours) cat.deinit();
+    logProblems(gpa, &lg, &cat);
     if (cat.fatal()) {
         try err.writeAll("error: the folder has files basalt refuses (above); fix them, or move them under a `_` folder\n");
         return 1;
@@ -282,9 +284,7 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
         try err.print("error: this process may hold {d} open files, too few to serve with {d} kernels; raise the limit (ulimit -n)\n", .{ fds, max_total });
         return 2;
     }
-    const dirs = try arena.allocator().alloc([]const u8, cat.endpoints.len);
-    for (cat.endpoints, dirs) |ep, *d| d.* = ep.dir;
-    var pools = try pool.Pools.init(gpa, .{
+    var pools = pool.Pools.init(gpa, .{
         .max_total = max_total,
         .per_endpoint = @min(opts.per_query orelse max_total, max_total),
         .idle_ms = opts.kernel_idle_ms,
@@ -292,16 +292,21 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
         .basalt = basalt,
         .threads = opts.kernel_threads,
         .scan_cache = if (opts.scan_cache) |b| @as(u64, b) else null,
-    }, dirs);
+    });
     defer pools.deinit();
     var resp_cache = cache.Cache.init(gpa, opts.cache_ttl_ms, opts.cache_size);
     defer resp_cache.deinit();
     var params_key: [32]u8 = undefined;
     std.crypto.random.bytes(&params_key);
     defer std.crypto.secureZero(u8, &params_key);
-    var mets = try metrics.Metrics.init(gpa, &cat);
+    var mets = metrics.Metrics.init(gpa);
     defer mets.deinit();
     mets.pools = &pools;
+    const folder = try arena.allocator().dupe(u8, cat.root);
+    var watched = if (opts.watch_ms != null) catalog.fingerprint(gpa, folder) catch 0 else 0;
+    cat_ours = false;
+    var lv = try live.Live.init(gpa, &pools, &mets, cat);
+    defer lv.deinit();
     mets.max_kernels = max_total;
     mets.slots = opts.connections;
     var instance: [16]u8 = undefined;
@@ -326,7 +331,7 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
 
     var app = handler.App{
         .gpa = gpa,
-        .cat = &cat,
+        .live = &lv,
         .pools = &pools,
         .cache = if (opts.cache_ttl_ms > 0) &resp_cache else null,
         .cfg = .{ .max_rows = opts.max_rows, .timeout_ms = opts.timeout_ms, .queue_timeout_ms = opts.queue_timeout_ms, .max_response = opts.max_response },
@@ -392,7 +397,7 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
     var started = lg.line(gpa, .info);
     var abuf: [64]u8 = undefined;
     _ = started.str("msg", "listening").str("address", std.fmt.bufPrint(&abuf, "{f}", .{listener.address}) catch opts.listen)
-        .str("folder", cat.root).int("endpoints", cat.endpoints.len).str("basalt", basalt)
+        .str("folder", folder).int("endpoints", lv.cur.cat.endpoints.len).str("basalt", basalt)
         .int("max_kernels", max_total).str("isolation", @tagName(opts.isolation)).int("cache_ttl_ms", opts.cache_ttl_ms)
         .str("scheme", if (https) "https" else "http")
         .str("auth", if (keys != null) "keys" else if (opts.public) "public" else "none on loopback");
@@ -403,10 +408,12 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
     if (opts.metrics_listen) |m| _ = started.str("metrics", m);
     if (opts.otlp_endpoint) |u| _ = started.str("otlp_endpoint", u).str("service_instance_id", &instance_hex);
     if (opts.log_file) |f| _ = started.str("log_file", f);
+    if (opts.watch_ms) |w| _ = started.int("watch_ms", w);
     if (https) _ = started.flag("tls_pq_only", opts.tls_pq_only).str("tls_signature", @tagName(idents.items[0].id.scheme)).int("tls_cert_not_after", idents.items[0].id.not_after);
     started.done();
 
     var last_reap = clock.ms();
+    var last_watch = last_reap;
     while (!stop_requested.load(.acquire)) {
         std.Thread.sleep(100 * std.time.ns_per_ms);
         const now = clock.ms();
@@ -419,7 +426,17 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
                     mets.reload(.keys, true);
                 } else mets.reload(.keys, false);
             }
-        }
+            if (opts.watch_ms != null) watched = catalog.fingerprint(gpa, folder) catch watched;
+            mets.reload(.folder, reloadFolder(gpa, folder, basalt, &lv, &lg, "SIGHUP"));
+        } else if (opts.watch_ms) |w| if (now - last_watch >= w) {
+            last_watch = now;
+            const seen = catalog.fingerprint(gpa, folder) catch watched;
+            if (seen != watched) {
+                watched = seen;
+                mets.reload(.folder, reloadFolder(gpa, folder, basalt, &lv, &lg, "--watch"));
+            }
+        };
+        lv.collect();
         if (https) retire(gpa, &idents, &tls_cfg);
         if (now - last_reap >= 1000) {
             pools.reap(now);
@@ -437,6 +454,49 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
     }
     if (tracer) |*t| t.stop();
     return 0;
+}
+
+/// Logs what basalt said of the folder's files.
+fn logProblems(gpa: std.mem.Allocator, lg: *log.Log, cat: *const catalog.Catalog) void {
+    for (cat.problems) |p| {
+        var l = lg.line(gpa, if (p.fatal) .@"error" else .warn);
+        _ = l.str("msg", if (p.fatal) "endpoint refused" else "endpoint warning").str("file", p.file);
+        if (p.line) |n| _ = l.int("line", n);
+        if (p.col) |n| _ = l.int("col", n);
+        _ = l.str("problem", p.msg);
+        l.done();
+    }
+}
+
+/// Loads the folder again and serves it when basalt accepts every file in it;
+/// otherwise the log says why and the folder served stays. `why` names what
+/// asked for the reload.
+pub fn reloadFolder(gpa: std.mem.Allocator, dir: []const u8, basalt: []const u8, lv: *live.Live, lg: *log.Log, why: []const u8) bool {
+    var cat = catalog.load(gpa, dir, basalt) catch |e| {
+        var l = lg.line(gpa, .@"error");
+        _ = l.str("msg", "folder reload failed; still serving the folder loaded before").str("trigger", why).str("error", @errorName(e));
+        l.done();
+        return false;
+    };
+    logProblems(gpa, lg, &cat);
+    const refusal: ?[]const u8 = if (cat.fatal()) "basalt refuses files in it (above)" else if (cat.endpoints.len == 0) "it holds no .sql file to serve" else null;
+    if (refusal) |r| {
+        cat.deinit();
+        var l = lg.line(gpa, .@"error");
+        _ = l.str("msg", "folder reload refused; still serving the folder loaded before").str("trigger", why).str("reason", r);
+        l.done();
+        return false;
+    }
+    const c = lv.swap(cat) catch |e| {
+        var l = lg.line(gpa, .@"error");
+        _ = l.str("msg", "folder reload failed; still serving the folder loaded before").str("trigger", why).str("error", @errorName(e));
+        l.done();
+        return false;
+    };
+    var l = lg.line(gpa, .info);
+    _ = l.str("msg", "folder reloaded").str("trigger", why).int("endpoints", c.endpoints).int("added", c.added).int("changed", c.changed).int("removed", c.removed);
+    l.done();
+    return true;
 }
 
 /// Files vent holds besides connections and kernels (listeners, logs, epoll),

@@ -1,7 +1,9 @@
 //! The response cache: the rows an endpoint answered for one set of params, kept
 //! `ttl_ms` within `max_bytes`, the least recently used evicted first. It is off
 //! unless a TTL is set, since a hit may hold rows up to a TTL old. The key is the
-//! endpoint's name and its bound params (params.zig keeps their text canonical);
+//! endpoint's name, the version of its file (catalog.zig's hash, so a reload that
+//! changes the file never answers with the old file's rows, and one that does not
+//! keeps them) and its bound params (params.zig keeps their text canonical);
 //! what is kept is the rows' JSON, their count and whether they were cut, so each
 //! hit is still answered with its own trace id and stats. An entry larger than an
 //! eighth of the cache is not kept, so one big answer cannot flush the rest.

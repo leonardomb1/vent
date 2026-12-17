@@ -32,19 +32,20 @@ const Opts = struct {
     max_pending: usize = 64 << 20,
     /// Proxies whose X-Forwarded-For names the client.
     trusted: []const vent.ip.Cidr = &.{},
+    /// The folder served; tests/e2e/queries when null.
+    root: ?[]const u8 = null,
 };
 
 const Harness = struct {
     gpa: std.mem.Allocator,
     basalt: []const u8,
-    cat: vent.catalog.Catalog,
+    live: vent.live.Live,
     pools: vent.pool.Pools,
     cache: vent.cache.Cache,
     log: vent.log.Log,
     metrics: vent.metrics.Metrics,
     app: vent.handler.App,
     srv: vent.server.Server(vent.handler.App),
-    dirs: [][]const u8,
     port: u16,
     ident: ?vent.tls_identity.Identity = null,
     tls_cfg: vent.tls_server.Config = undefined,
@@ -54,30 +55,30 @@ const Harness = struct {
         errdefer gpa.destroy(h);
         h.gpa = gpa;
         h.basalt = try findBasalt(gpa);
-        h.cat = try vent.catalog.load(gpa, queries, h.basalt);
-        if (h.cat.fatal()) {
-            for (h.cat.problems) |p| std.debug.print("fixture problem: {s}: {s}\n", .{ p.file, p.msg });
+        var cat = try vent.catalog.load(gpa, opts.root orelse queries, h.basalt);
+        if (cat.fatal()) {
+            for (cat.problems) |p| std.debug.print("fixture problem: {s}: {s}\n", .{ p.file, p.msg });
+            cat.deinit();
             return error.FixtureRefused;
         }
-        h.dirs = try gpa.alloc([]const u8, h.cat.endpoints.len);
-        for (h.cat.endpoints, h.dirs) |ep, *d| d.* = ep.dir;
-        h.pools = try vent.pool.Pools.init(gpa, .{
+        h.pools = vent.pool.Pools.init(gpa, .{
             .max_total = opts.max_total,
             .per_endpoint = opts.per_endpoint,
             .idle_ms = 60_000,
             .isolation = opts.isolation,
             .basalt = h.basalt,
             .scan_cache = opts.scan_cache,
-        }, h.dirs);
+        });
         h.cache = vent.cache.Cache.init(gpa, opts.cache_ttl_ms, 8 << 20);
-        h.metrics = try vent.metrics.Metrics.init(gpa, &h.cat);
+        h.metrics = vent.metrics.Metrics.init(gpa);
         h.metrics.pools = &h.pools;
+        h.live = try vent.live.Live.init(gpa, &h.pools, &h.metrics, cat);
         h.metrics.max_kernels = opts.max_total;
         h.metrics.exporter = opts.tracer;
         h.log = .{ .fd = if (opts.log_fd) |fd| try posix.dup(fd) else try posix.open("/dev/null", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0) };
         h.app = .{
             .gpa = gpa,
-            .cat = &h.cat,
+            .live = &h.live,
             .pools = &h.pools,
             .cache = if (opts.cache_ttl_ms > 0) &h.cache else null,
             .cfg = .{ .timeout_ms = opts.timeout_ms, .cancel_grace_ms = 3000, .max_rows = opts.max_rows },
@@ -118,15 +119,26 @@ const Harness = struct {
         h.srv.stop();
         h.srv.wait();
         h.srv.listener.close();
+        h.live.deinit();
         h.pools.deinit();
         h.cache.deinit();
         h.metrics.deinit();
         if (h.ident) |*id| id.deinit();
         posix.close(h.log.fd);
-        h.gpa.free(h.dirs);
-        h.cat.deinit();
         h.gpa.free(h.basalt);
         h.gpa.destroy(h);
+    }
+
+    /// What the pool serving endpoint `name` holds now.
+    fn snap(h: *Harness, name: []const u8) vent.pool.Pools.Snapshot {
+        const g = h.live.cur;
+        return h.pools.snapshot(g.pools[g.cat.find(name).?]);
+    }
+
+    /// Loads the served folder again and swaps it in, as SIGHUP does.
+    fn reload(h: *Harness) !vent.live.Change {
+        const cat = try vent.catalog.load(h.gpa, h.live.cur.cat.root, h.basalt);
+        return h.live.swap(cat);
     }
 
     fn get(h: *Harness, a: std.mem.Allocator, target: []const u8) !Reply {
@@ -349,9 +361,154 @@ test "e2e: with every kernel spent, the one idle longest is closed, whatever its
         try std.testing.expectEqual(@as(u16, 200), r.status);
         std.Thread.sleep(20 * std.time.ns_per_ms);
     }
-    try std.testing.expectEqual(@as(usize, 1), h.pools.snapshot(h.cat.find("hello").?).idle);
-    try std.testing.expectEqual(@as(usize, 0), h.pools.snapshot(h.cat.find("slow").?).idle);
-    try std.testing.expectEqual(@as(usize, 1), h.pools.snapshot(h.cat.find("tenant").?).idle);
+    try std.testing.expectEqual(@as(usize, 1), h.snap("hello").idle);
+    try std.testing.expectEqual(@as(usize, 0), h.snap("slow").idle);
+    try std.testing.expectEqual(@as(usize, 1), h.snap("tenant").idle);
+}
+
+/// Writes `files` (path and text) under `tmp`; the folder's real path.
+fn folderWith(a: std.mem.Allocator, tmp: *std.testing.TmpDir, files: []const [2][]const u8) ![]const u8 {
+    for (files) |f| {
+        if (std.fs.path.dirname(f[0])) |d| try tmp.dir.makePath(d);
+        try tmp.dir.writeFile(.{ .sub_path = f[0], .data = f[1] });
+    }
+    return tmp.dir.realpathAlloc(a, ".");
+}
+
+fn expectRows(a: std.mem.Allocator, h: *Harness, target: []const u8, want: []const u8) !void {
+    const r = try h.get(a, target);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expectEqualStrings(want, try r.rows());
+}
+
+fn reloadNow(h: *Harness) bool {
+    return vent.cli.reloadFolder(h.gpa, h.live.cur.cat.root, h.basalt, &h.live, &h.log, "test");
+}
+
+test "e2e: a reload keeps the kernels of the files it left alone, and starts the changed ones afresh" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const root = try folderWith(a, &tmp, &.{ .{ "a.sql", "SELECT 'a1' AS v;" }, .{ "b.sql", "SELECT 'b1' AS v;" } });
+    const h = try Harness.start(std.testing.allocator, .{ .root = root, .per_endpoint = 1 });
+    defer h.stop();
+    try expectRows(a, h, "/v1/q/a", "{\"v\":\"a1\"}");
+    try expectRows(a, h, "/v1/q/b", "{\"v\":\"b1\"}");
+    const pool_a = h.live.cur.pools[h.live.cur.cat.find("a").?];
+
+    try tmp.dir.writeFile(.{ .sub_path = "b.sql", .data = "SELECT 'b2' AS v;" });
+    try tmp.dir.writeFile(.{ .sub_path = "c.sql", .data = "SELECT 'c1' AS v;" });
+    try std.testing.expect(reloadNow(h));
+    try std.testing.expectEqual(pool_a, h.live.cur.pools[h.live.cur.cat.find("a").?]);
+    try expectRows(a, h, "/v1/q/a", "{\"v\":\"a1\"}");
+    try std.testing.expectEqual(@as(u64, 1), h.snap("a").started);
+    try expectRows(a, h, "/v1/q/b", "{\"v\":\"b2\"}");
+    try expectRows(a, h, "/v1/q/c", "{\"v\":\"c1\"}");
+    try std.testing.expectEqual(@as(usize, 4), h.pools.live());
+    h.live.collect();
+    try std.testing.expectEqual(@as(usize, 3), h.pools.live());
+
+    try tmp.dir.deleteFile("c.sql");
+    try std.testing.expect(reloadNow(h));
+    h.live.collect();
+    try std.testing.expectEqual(@as(u16, 404), (try h.get(a, "/v1/q/c")).status);
+    try std.testing.expectEqual(@as(usize, 2), h.pools.live());
+    try std.testing.expectEqual(@as(usize, 2), h.live.cur.cat.endpoints.len);
+    var aw = std.Io.Writer.Allocating.init(a);
+    try h.metrics.write(&aw.writer);
+    const m = aw.written();
+    try std.testing.expect(std.mem.indexOf(u8, m, "vent_requests_total{endpoint=\"a\",code=\"200\"} 2\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m, "vent_requests_total{endpoint=\"c\",code=\"200\"} 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m, "vent_kernels{endpoint=\"a\",state=\"idle\"} 1\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m, "vent_kernels{endpoint=\"c\"") == null);
+}
+
+test "e2e: a folder basalt refuses on reload leaves the last good one served" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const root = try folderWith(a, &tmp, &.{.{ "a.sql", "SELECT 'a1' AS v;" }});
+    const h = try Harness.start(std.testing.allocator, .{ .root = root });
+    defer h.stop();
+    const before = h.live.cur;
+    try tmp.dir.writeFile(.{ .sub_path = "a.sql", .data = "SELECT 'a2' AS v;" });
+    try tmp.dir.writeFile(.{ .sub_path = "broken.sql", .data = "SELEC nonsense;" });
+    try std.testing.expect(!reloadNow(h));
+    try std.testing.expectEqual(before, h.live.cur);
+    try expectRows(a, h, "/v1/q/a", "{\"v\":\"a1\"}");
+    try tmp.dir.deleteFile("broken.sql");
+    try tmp.dir.deleteFile("a.sql");
+    try std.testing.expect(!reloadNow(h));
+    try expectRows(a, h, "/v1/q/a", "{\"v\":\"a1\"}");
+}
+
+test "e2e: a request in flight when the folder reloads is answered by the file it began with" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const root = try folderWith(a, &tmp, &.{.{ "slow.sql", "PARAM upto BIGINT DEFAULT 10;\nSELECT 'old' AS v, count(*) AS n FROM range($upto) a WHERE a.range % 7 = 3;" }});
+    const h = try Harness.start(std.testing.allocator, .{ .root = root, .timeout_ms = 30_000 });
+    defer h.stop();
+    const Slow = struct {
+        fn call(hh: *Harness, out: *[]const u8) void {
+            const r = hh.get(std.heap.page_allocator, "/v1/q/slow?upto=1500000000") catch return;
+            out.* = r.rows() catch "";
+        }
+    };
+    var slow: []const u8 = "";
+    const t = try std.Thread.spawn(.{}, Slow.call, .{ h, &slow });
+    std.Thread.sleep(300 * std.time.ns_per_ms);
+    try tmp.dir.writeFile(.{ .sub_path = "slow.sql", .data = "PARAM upto BIGINT DEFAULT 10;\nSELECT 'new' AS v, count(*) AS n FROM range($upto) a WHERE a.range % 7 = 3;" });
+    try std.testing.expect(reloadNow(h));
+    try expectRows(a, h, "/v1/q/slow?upto=10", "{\"v\":\"new\",\"n\":1}");
+    h.live.collect();
+    try std.testing.expectEqual(@as(usize, 1), h.live.old.items.len);
+    t.join();
+    try std.testing.expectEqualStrings("{\"v\":\"old\",\"n\":214285714}", slow);
+    h.live.collect();
+    try std.testing.expectEqual(@as(usize, 0), h.live.old.items.len);
+    try std.testing.expectEqual(@as(usize, 1), h.pools.live());
+}
+
+test "e2e: a cached answer lasts while its file and the modules stay, and a changed one never answers from it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const root = try folderWith(a, &tmp, &.{
+        .{ "a.sql", "SELECT 'a1' AS v;" },
+        .{ "b.sql", "SELECT 'b1' AS v;" },
+        .{ "m.sql", "@include '_lib/m.sql';\nSELECT tag() AS v;" },
+        .{ "_lib/m.sql", "EXPORT FUNCTION tag() AS 'm1';" },
+    });
+    const h = try Harness.start(std.testing.allocator, .{ .root = root, .cache_ttl_ms = 60_000 });
+    defer h.stop();
+    for ([_][]const u8{ "/v1/q/a", "/v1/q/b", "/v1/q/m" }) |t| _ = try h.get(a, t);
+    try expectCached(a, h, "/v1/q/b", "{\"v\":\"b1\"}", true);
+
+    try tmp.dir.writeFile(.{ .sub_path = "a.sql", .data = "SELECT 'a2' AS v;" });
+    try std.testing.expect(reloadNow(h));
+    try expectCached(a, h, "/v1/q/a", "{\"v\":\"a2\"}", false);
+    try expectCached(a, h, "/v1/q/b", "{\"v\":\"b1\"}", true);
+    try expectCached(a, h, "/v1/q/m", "{\"v\":\"m1\"}", true);
+
+    try tmp.dir.writeFile(.{ .sub_path = "_lib/m.sql", .data = "EXPORT FUNCTION tag() AS 'm2';" });
+    try std.testing.expect(reloadNow(h));
+    try expectCached(a, h, "/v1/q/m", "{\"v\":\"m2\"}", false);
+    try expectCached(a, h, "/v1/q/b", "{\"v\":\"b1\"}", false);
+}
+
+fn expectCached(a: std.mem.Allocator, h: *Harness, target: []const u8, want: []const u8, cached: bool) !void {
+    const r = try h.get(a, target);
+    try std.testing.expectEqualStrings(want, try r.rows());
+    try std.testing.expect(std.mem.indexOf(u8, r.body, if (cached) "\"cached\":true" else "\"cached\":false") != null);
 }
 
 test "e2e: a kernel killed mid-run answers 502, and the next request gets a new one" {

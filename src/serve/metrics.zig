@@ -1,8 +1,9 @@
 //! What vent counts, in Prometheus's text format (0.0.4), served by `Http` on
-//! `--metrics-listen`, apart from the API. Every label comes from a set fixed at
-//! start: the folder's endpoints (a request that names none counts under
-//! `endpoint=""`), the status codes vent answers (any other as `code="other"`),
-//! and the TLS groups, suites and alerts. A caller, a path or a param value is
+//! `--metrics-listen`, apart from the API. Every label comes from a set vent
+//! fixes, not a client: the folder's endpoints (a request that names none counts
+//! under `endpoint=""`; a reload adds the endpoints it brings and keeps the
+//! counters of every other, so no counter restarts), the status codes vent
+//! answers (any other as `code="other"`), and the TLS groups, suites and alerts. A caller, a path or a param value is
 //! never a label, so no client can grow the series and nothing here says who
 //! asked what. Counters are atomics bumped where the thing happens; gauges
 //! (kernels, queues, connections, memory) are read when scraped. A series that
@@ -15,7 +16,6 @@ const request = @import("../http/request.zig");
 const kex = @import("../tls/kex.zig");
 const schedule = @import("../tls/schedule.zig");
 const tls = @import("../tls/server.zig");
-const catalog = @import("catalog.zig");
 const pool = @import("pool.zig");
 const exporter = @import("../otel/exporter.zig");
 
@@ -61,7 +61,7 @@ fn codeIndex(status: u16) usize {
     return std.mem.indexOfScalar(u16, &codes, status) orelse codes.len;
 }
 
-const PerEndpoint = struct {
+pub const PerEndpoint = struct {
     requests: [codes.len + 1]Counter = [_]Counter{.{}} ** (codes.len + 1),
     duration: Histogram = .{},
     queue: Histogram = .{},
@@ -72,15 +72,26 @@ const PerEndpoint = struct {
     scan_misses: Counter = .{},
 };
 
-pub const Reload = enum { keys, tls };
+pub const Reload = enum { keys, tls, folder };
+
+/// An endpoint's counters under its name, and the pool serving it now: null once
+/// a reload took the endpoint away.
+const Named = struct {
+    name: []const u8,
+    c: PerEndpoint = .{},
+    pool: ?*pool.Pool = null,
+};
 
 const alerts = std.meta.fields(tls.Alert);
 
 pub const Metrics = struct {
     gpa: std.mem.Allocator,
-    names: []const []const u8,
-    /// One per endpoint, in catalog order, then one for requests that name none.
-    per: []PerEndpoint,
+    /// Every endpoint served since start, in the order first seen; under `eps_mu`,
+    /// which a scrape holds while it writes and a reload while it rebinds pools.
+    eps: std.ArrayList(*Named) = .empty,
+    eps_mu: std.Thread.Mutex = .{},
+    /// Requests that name no endpoint.
+    none: PerEndpoint = .{},
     tls_ok: std.EnumArray(kex.Group, std.EnumArray(schedule.Suite, Counter)) = .initFill(.initFill(.{})),
     /// By the alert vent sent, the last for a handshake that ended without one.
     tls_failed: [alerts.len + 1]Counter = [_]Counter{.{}} ** (alerts.len + 1),
@@ -92,28 +103,48 @@ pub const Metrics = struct {
     conns: ?*const server.Stats = null,
     slots: usize = 0,
 
-    pub fn init(gpa: std.mem.Allocator, cat: *const catalog.Catalog) !Metrics {
-        const names = try gpa.alloc([]const u8, cat.endpoints.len);
-        errdefer gpa.free(names);
-        for (cat.endpoints, names) |ep, *n| n.* = ep.name;
-        const per = try gpa.alloc(PerEndpoint, names.len + 1);
-        for (per) |*p| p.* = .{};
-        return .{ .gpa = gpa, .names = names, .per = per, .started_s = std.time.timestamp() };
+    pub fn init(gpa: std.mem.Allocator) Metrics {
+        return .{ .gpa = gpa, .started_s = std.time.timestamp() };
     }
 
     pub fn deinit(self: *Metrics) void {
-        self.gpa.free(self.per);
-        self.gpa.free(self.names);
+        for (self.eps.items) |e| {
+            self.gpa.free(e.name);
+            self.gpa.destroy(e);
+        }
+        self.eps.deinit(self.gpa);
     }
 
-    /// The counters of endpoint `i`, or of requests that name none.
-    pub fn of(self: *Metrics, i: ?usize) *PerEndpoint {
-        return &self.per[i orelse self.names.len];
+    /// The counters of the endpoint `name`, made on its first appearance.
+    pub fn counters(self: *Metrics, name: []const u8) !*PerEndpoint {
+        self.eps_mu.lock();
+        defer self.eps_mu.unlock();
+        return &(try self.named(name)).c;
     }
 
-    /// One answered request, and how long it took when it was served.
-    pub fn request(self: *Metrics, i: ?usize, status: u16, us: ?u64) void {
-        const e = self.of(i);
+    fn named(self: *Metrics, name: []const u8) !*Named {
+        for (self.eps.items) |e| if (std.mem.eql(u8, e.name, name)) return e;
+        const e = try self.gpa.create(Named);
+        errdefer self.gpa.destroy(e);
+        e.* = .{ .name = try self.gpa.dupe(u8, name) };
+        errdefer self.gpa.free(e.name);
+        try self.eps.append(self.gpa, e);
+        return e;
+    }
+
+    /// The pools serving `names` from now on, for the kernel gauges; every other
+    /// endpoint shows none. A pool replaced here may be freed once this returns.
+    pub fn show(self: *Metrics, names: []const []const u8, pools: []const *pool.Pool) !void {
+        self.eps_mu.lock();
+        defer self.eps_mu.unlock();
+        for (self.eps.items) |e| e.pool = null;
+        for (names, pools) |n, p| (try self.named(n)).pool = p;
+    }
+
+    /// One answered request, and how long it took when it was served; `e` null for
+    /// a request that names no endpoint.
+    pub fn request(self: *Metrics, e_: ?*PerEndpoint, status: u16, us: ?u64) void {
+        const e = e_ orelse &self.none;
         e.requests[codeIndex(status)].add(1);
         if (us) |t| e.duration.observe(t);
     }
@@ -136,6 +167,8 @@ pub const Metrics = struct {
 
     /// The exposition, as /metrics answers it.
     pub fn write(self: *Metrics, w: *std.Io.Writer) !void {
+        self.eps_mu.lock();
+        defer self.eps_mu.unlock();
         try head(w, "vent_build_info", "gauge", "vent's version, as a label");
         try w.print("vent_build_info{{version=\"{s}\"}} 1\n", .{build_options.version});
         try head(w, "process_start_time_seconds", "gauge", "When vent started, in seconds since the epoch");
@@ -150,7 +183,7 @@ pub const Metrics = struct {
         try w.print("process_open_fds {d}\n", .{openFds()});
 
         try head(w, "vent_requests_total", "counter", "Requests answered, by endpoint and status code");
-        for (self.per, 0..) |*e, i| for (&e.requests, 0..) |*c, j| {
+        for (0..self.eps.items.len + 1) |i| for (&self.at(i).requests, 0..) |*c, j| {
             const n = c.get();
             if (n == 0) continue;
             try w.writeAll("vent_requests_total{endpoint=");
@@ -159,21 +192,21 @@ pub const Metrics = struct {
         };
         try self.histograms(w, "vent_request_duration_seconds", "Time from a request's head to its answer, by endpoint", .duration);
         try self.histograms(w, "vent_queue_wait_seconds", "Time a request waited for a kernel, by endpoint", .queue);
-        try self.counters(w, "vent_rows_total", "Rows answered, by endpoint", .rows);
-        try self.counters(w, "vent_cache_hits_total", "Requests answered from the response cache, by endpoint", .cache_hits);
-        try self.counters(w, "vent_cache_misses_total", "Requests the response cache did not hold, by endpoint", .cache_misses);
-        try self.counters(w, "vent_scan_cache_hits_total", "File reads the kernels' scan cache served, by endpoint", .scan_hits);
-        try self.counters(w, "vent_scan_cache_misses_total", "File reads the kernels' scan cache did not hold, by endpoint", .scan_misses);
+        try self.sums(w, "vent_rows_total", "Rows answered, by endpoint", .rows);
+        try self.sums(w, "vent_cache_hits_total", "Requests answered from the response cache, by endpoint", .cache_hits);
+        try self.sums(w, "vent_cache_misses_total", "Requests the response cache did not hold, by endpoint", .cache_misses);
+        try self.sums(w, "vent_scan_cache_hits_total", "File reads the kernels' scan cache served, by endpoint", .scan_hits);
+        try self.sums(w, "vent_scan_cache_misses_total", "File reads the kernels' scan cache did not hold, by endpoint", .scan_misses);
 
         if (self.pools) |pools| {
             try head(w, "vent_kernels", "gauge", "Kernels alive, by endpoint and whether a request holds them");
-            for (self.names, 0..) |name, i| {
-                const s = pools.snapshot(i);
+            for (self.eps.items) |e| {
+                const s = pools.snapshot(e.pool orelse continue);
                 try w.writeAll("vent_kernels{endpoint=");
-                try label(w, name);
+                try label(w, e.name);
                 try w.print(",state=\"busy\"}} {d}\n", .{s.live - s.idle});
                 try w.writeAll("vent_kernels{endpoint=");
-                try label(w, name);
+                try label(w, e.name);
                 try w.print(",state=\"idle\"}} {d}\n", .{s.idle});
             }
             try self.snapshots(w, pools, "vent_queue_waiting", "gauge", "Requests waiting for a kernel, by endpoint", .waiting);
@@ -213,7 +246,7 @@ pub const Metrics = struct {
         }
         if (self.tls_failed[alerts.len].get() > 0) try w.print("vent_tls_handshake_failures_total{{alert=\"none\"}} {d}\n", .{self.tls_failed[alerts.len].get()});
 
-        try head(w, "vent_reloads_total", "counter", "SIGHUP reloads of the keys file and the TLS certificate, by result");
+        try head(w, "vent_reloads_total", "counter", "Reloads of the keys file, the TLS certificate and the served folder, by result");
         for (std.enums.values(Reload)) |what| for ([_]bool{ true, false }) |ok| {
             const n = self.reloads.getPtrConst(what)[@intFromBool(ok)].get();
             if (n > 0) try w.print("vent_reloads_total{{what=\"{s}\",result=\"{s}\"}} {d}\n", .{ @tagName(what), if (ok) "ok" else "failed", n });
@@ -224,14 +257,19 @@ pub const Metrics = struct {
         }
     }
 
+    /// Endpoint `i`'s name, the last one being requests that name none.
     fn nameOf(self: *const Metrics, i: usize) []const u8 {
-        return if (i < self.names.len) self.names[i] else "";
+        return if (i < self.eps.items.len) self.eps.items[i].name else "";
     }
 
-    fn counters(self: *Metrics, w: *std.Io.Writer, name: []const u8, text: []const u8, comptime field: std.meta.FieldEnum(PerEndpoint)) !void {
+    fn at(self: *Metrics, i: usize) *PerEndpoint {
+        return if (i < self.eps.items.len) &self.eps.items[i].c else &self.none;
+    }
+
+    fn sums(self: *Metrics, w: *std.Io.Writer, name: []const u8, text: []const u8, comptime field: std.meta.FieldEnum(PerEndpoint)) !void {
         try head(w, name, "counter", text);
-        for (self.per, 0..) |*e, i| {
-            const n = @field(e, @tagName(field)).get();
+        for (0..self.eps.items.len + 1) |i| {
+            const n = @field(self.at(i), @tagName(field)).get();
             if (n == 0) continue;
             try w.print("{s}{{endpoint=", .{name});
             try label(w, self.nameOf(i));
@@ -243,8 +281,8 @@ pub const Metrics = struct {
     /// cumulative buckets whose last is the count.
     fn histograms(self: *Metrics, w: *std.Io.Writer, name: []const u8, text: []const u8, comptime field: std.meta.FieldEnum(PerEndpoint)) !void {
         try head(w, name, "histogram", text);
-        for (self.per, 0..) |*e, i| {
-            const h = &@field(e, @tagName(field));
+        for (0..self.eps.items.len + 1) |i| {
+            const h = &@field(self.at(i), @tagName(field));
             var seen: [bounds_us.len + 1]u64 = undefined;
             var total: u64 = 0;
             for (&h.buckets, &seen) |*b, *v| {
@@ -274,10 +312,11 @@ pub const Metrics = struct {
 
     fn snapshots(self: *Metrics, w: *std.Io.Writer, pools: *pool.Pools, name: []const u8, kind: []const u8, text: []const u8, comptime field: std.meta.FieldEnum(pool.Pools.Snapshot)) !void {
         try head(w, name, kind, text);
-        for (self.names, 0..) |n, i| {
+        for (self.eps.items) |e| {
+            const p = e.pool orelse continue;
             try w.print("{s}{{endpoint=", .{name});
-            try label(w, n);
-            try w.print("}} {d}\n", .{@field(pools.snapshot(i), @tagName(field))});
+            try label(w, e.name);
+            try w.print("}} {d}\n", .{@field(pools.snapshot(p), @tagName(field))});
         }
     }
 };
@@ -389,16 +428,16 @@ test "metrics.label: quotes, backslashes and newlines are escaped" {
 }
 
 test "metrics.write: a histogram scraped while it is observed stays cumulative" {
-    var names = [_][]const u8{"e"};
-    var per = [_]PerEndpoint{ .{}, .{} };
-    var m = Metrics{ .gpa = std.testing.allocator, .names = &names, .per = &per, .started_s = 0 };
+    var m = Metrics.init(std.testing.allocator);
+    defer m.deinit();
+    const ep = try m.counters("e");
     var stop = std.atomic.Value(bool).init(false);
     const T = struct {
         fn spin(e: *PerEndpoint, s: *std.atomic.Value(bool)) void {
             while (!s.load(.monotonic)) e.duration.observe(50_000_000);
         }
     };
-    const t = try std.Thread.spawn(.{}, T.spin, .{ &per[0], &stop });
+    const t = try std.Thread.spawn(.{}, T.spin, .{ ep, &stop });
     defer {
         stop.store(true, .monotonic);
         t.join();
