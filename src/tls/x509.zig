@@ -4,8 +4,10 @@
 //! its buffer. `parse` walks the same fields as std's, each element checked to lie
 //! inside its parent, and returns std's `Parsed`, so std's verification can be
 //! used on it: `Parsed.verify` checks names, dates and signatures, and the RSA key
-//! it decodes there was checked here too. Every certificate vent reads goes
-//! through `parse`, its own included.
+//! it decodes there was checked here too, as are the subjectAltName names
+//! `verifyHostName` walks. A certificate `parse` accepts is one std's own parse
+//! also reads in bounds: the walk mirrors std's, every loop included. Every
+//! certificate vent reads goes through `parse`, its own included.
 //!
 //! `isCa` reads basicConstraints, which std ignores; with it a chain step can
 //! refuse an issuer that is no CA. Both come from basalt's src/net/trust.zig.
@@ -56,11 +58,15 @@ fn parseChecked(b: []const u8) !Certificate.Parsed {
         var ri = rdn.slice.start;
         while (ri < rdn.slice.end) {
             const atav = try element(b, ri, rdn.slice.end);
-            const ty = try element(b, atav.slice.start, atav.slice.end);
-            const val = try element(b, ty.slice.end, atav.slice.end);
-            if (Certificate.parseAttribute(b, ty)) |attr| {
-                if (attr == .commonName) common_name = val.slice;
-            } else |_| {}
+            var ai = atav.slice.start;
+            while (ai < atav.slice.end) {
+                const ty = try element(b, ai, atav.slice.end);
+                const val = try element(b, ty.slice.end, atav.slice.end);
+                ai = val.slice.end;
+                if (Certificate.parseAttribute(b, ty)) |attr| {
+                    if (attr == .commonName) common_name = val.slice;
+                } else |_| {}
+            }
             ri = atav.slice.end;
         }
         ni = rdn.slice.end;
@@ -83,7 +89,12 @@ fn parseChecked(b: []const u8) !Certificate.Parsed {
                 const critical = try element(b, oid.slice.end, ext.slice.end);
                 const value = if (critical.identifier.tag == .boolean) try element(b, critical.slice.end, ext.slice.end) else critical;
                 if (Certificate.parseExtensionId(b, oid)) |id| {
-                    if (id == .subject_alt_name) san = value.slice;
+                    if (id == .subject_alt_name) {
+                        const names = try element(b, value.slice.start, value.slice.end);
+                        var gi = names.slice.start;
+                        while (gi < names.slice.end) gi = (try element(b, gi, names.slice.end)).slice.end;
+                        san = value.slice;
+                    }
                 } else |_| {}
             }
         }
@@ -213,6 +224,27 @@ test "x509.parse: every truncation and many mutations are refused or parsed in b
         @memcpy(m, d);
         for (0..prng.random().uintLessThan(usize, 6) + 1) |_| m[prng.random().uintLessThan(usize, m.len)] = prng.random().int(u8);
         if (parse(m)) |p| _ = isCa(p);
+    }
+}
+
+test "x509.parse: on what it accepts, std's parse, verifyHostName and parseDer read in bounds" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var prng = std.Random.DefaultPrng.init(0x5a7);
+    const files = [_][]const u8{ "tests/tls/p256.crt", "tests/tls/p384.crt", "tests/tls/ed25519.crt", "tests/tls/rsa.crt", "tests/tls/clients/dave.crt", "tests/tls/clients/int.crt" };
+    for (files) |path| {
+        const d = try pemFirst(a, path);
+        const m = try a.alloc(u8, d.len);
+        for (0..10_000) |_| {
+            @memcpy(m, d);
+            for (0..prng.random().uintLessThan(usize, 6) + 1) |_| m[prng.random().uintLessThan(usize, m.len)] = prng.random().int(u8);
+            const mine = parse(m) orelse continue;
+            const theirs = (Certificate{ .buffer = m, .index = 0 }).parse() catch continue;
+            theirs.verifyHostName("localhost") catch {};
+            if (mine.pub_key_algo == .rsaEncryption) _ = Certificate.rsa.PublicKey.parseDer(mine.pubKey()) catch {};
+            _ = isCa(mine);
+        }
     }
 }
 
