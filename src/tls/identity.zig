@@ -12,7 +12,7 @@
 
 const std = @import("std");
 const crypto = std.crypto;
-const Certificate = crypto.Certificate;
+const x509 = @import("x509.zig");
 
 const P256 = crypto.sign.ecdsa.EcdsaP256Sha256;
 const P384 = crypto.sign.ecdsa.EcdsaP384Sha384;
@@ -144,7 +144,7 @@ pub fn load(gpa: std.mem.Allocator, cert_path: []const u8, key_path: []const u8,
     if (chain_bytes > max_chain) return refuse(why, "the chain in `{s}` is {d} bytes, past 24 KiB; send the leaf and its intermediates only", .{ cert_path, chain_bytes });
     id.chain = chain.items;
 
-    const leaf = (Certificate{ .buffer = chain.items[0], .index = 0 }).parse() catch return refuse(why, "the first certificate in `{s}` cannot be parsed", .{cert_path});
+    const leaf = x509.parse(chain.items[0]) orelse return refuse(why, "the first certificate in `{s}` cannot be parsed", .{cert_path});
     const now: u64 = @intCast(std.time.timestamp());
     if (now < leaf.validity.not_before or now > leaf.validity.not_after)
         return refuse(why, "the certificate in `{s}` is not valid now (valid from {d} to {d}, Unix seconds); renew it", .{ cert_path, leaf.validity.not_before, leaf.validity.not_after });

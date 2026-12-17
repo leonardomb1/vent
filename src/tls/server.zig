@@ -12,7 +12,10 @@
 //!     client with no hybrid group (insufficient_security);
 //!   - ALPN: http/1.1, or no_application_protocol when the client offers ALPN
 //!     without it;
-//!   - signature: the identity's one scheme, which the client must list.
+//!   - signature: the identity's one scheme, which the client must list;
+//!   - client certificates: with `client_ca` set vent asks for one
+//!     (CertificateRequest). A client may send none; one it sends must reach the
+//!     CA file (peer.zig) and prove its key, and its name is then `peerName`.
 //!
 //! Records are held to what RFC 8446 §5 allows at each step: plaintext handshake
 //! records only until the first keys, a ChangeCipherSpec only during the handshake
@@ -31,6 +34,8 @@ const kex = @import("kex.zig");
 const hello = @import("hello.zig");
 const identity = @import("identity.zig");
 const wire = @import("wire.zig");
+const peer = @import("peer.zig");
+const x509 = @import("x509.zig");
 
 pub const Config = struct {
     /// Guards `current` and every identity's `holders`.
@@ -41,6 +46,8 @@ pub const Config = struct {
     /// still sign with it, however long that handshake is held up.
     current: *identity.Identity,
     pq_only: bool = false,
+    /// The CAs a client certificate must reach; null asks for none.
+    client_ca: ?*const std.crypto.Certificate.Bundle = null,
 
     pub fn init(id: *identity.Identity, pq_only: bool) Config {
         return .{ .current = id, .pq_only = pq_only };
@@ -82,6 +89,10 @@ pub const Alert = enum(u8) {
     bad_record_mac = 20,
     record_overflow = 22,
     handshake_failure = 40,
+    bad_certificate = 42,
+    unsupported_certificate = 43,
+    certificate_expired = 45,
+    unknown_ca = 48,
     illegal_parameter = 47,
     decode_error = 50,
     decrypt_error = 51,
@@ -117,6 +128,10 @@ const Fatal = error{
     DecryptError,
     BadRecordMac,
     RecordOverflow,
+    BadCertificate,
+    UnsupportedCertificate,
+    CertificateExpired,
+    UnknownCa,
     Internal,
 };
 
@@ -133,6 +148,10 @@ fn alertFor(e: Fatal) Alert {
         error.DecryptError => .decrypt_error,
         error.BadRecordMac => .bad_record_mac,
         error.RecordOverflow => .record_overflow,
+        error.BadCertificate => .bad_certificate,
+        error.UnsupportedCertificate => .unsupported_certificate,
+        error.CertificateExpired => .certificate_expired,
+        error.UnknownCa => .unknown_ca,
         error.Internal => .internal_error,
     };
 }
@@ -170,6 +189,9 @@ pub const Conn = struct {
     empty: u32 = 0,
     key_updates: u32 = 0,
     asked_update: bool = false,
+    peer_name_buf: [128]u8 = undefined,
+    peer_name_len: usize = 0,
+    peer_leaf: [8 << 10]u8 = undefined,
 
     in: [2 * record_max]u8 = undefined,
     in_start: usize = 0,
@@ -213,6 +235,7 @@ pub const Conn = struct {
         self.empty = 0;
         self.key_updates = 0;
         self.asked_update = false;
+        self.peer_name_len = 0;
         self.in_start = 0;
         self.in_end = 0;
         self.plain_pos = 0;
@@ -231,6 +254,11 @@ pub const Conn = struct {
     pub fn read(self: *Conn, out: []u8, deadline_ms: i64) Error!usize {
         if (self.closed) return error.Closed;
         return self.readApp(out, deadline_ms) catch |e| return self.fatal(e);
+    }
+
+    /// The common name of the client's verified certificate; null when it sent none.
+    pub fn peerName(self: *const Conn) ?[]const u8 {
+        return if (self.peer_name_len == 0) null else self.peer_name_buf[0..self.peer_name_len];
     }
 
     /// Whether decrypted bytes wait to be read, so the socket need not be polled.
@@ -374,6 +402,20 @@ pub const Conn = struct {
         }
         try w.end(u16, exts);
         try w.end(u24, ee_len);
+        if (self.cfg.client_ca != null) {
+            try w.int(u8, 13);
+            const cr = try w.begin(u24);
+            try w.int(u8, 0);
+            const cr_exts = try w.begin(u16);
+            try w.int(u16, 13);
+            const sa = try w.begin(u16);
+            const sa_list = try w.begin(u16);
+            for (peer.schemes) |scheme| try w.int(u16, scheme);
+            try w.end(u16, sa_list);
+            try w.end(u16, sa);
+            try w.end(u16, cr_exts);
+            try w.end(u24, cr);
+        }
         try w.int(u8, 11);
         const cert_len = try w.begin(u24);
         try w.int(u8, 0);
@@ -426,12 +468,17 @@ pub const Conn = struct {
             off += n;
         }
 
-        var expect_buf: [48]u8 = undefined;
-        var expect: []const u8 = undefined;
         switch (self.session) {
             inline else => |*s| {
                 s.application();
                 s.write = @TypeOf(s.*).keys(s.s_ap);
+            },
+        }
+        if (self.cfg.client_ca) |ca| try self.clientAuth(ca, deadline);
+        var expect_buf: [48]u8 = undefined;
+        var expect: []const u8 = undefined;
+        switch (self.session) {
+            inline else => |*s| {
                 const e = s.finished(s.c_hs);
                 @memcpy(expect_buf[0..e.len], &e);
                 expect = expect_buf[0..e.len];
@@ -448,6 +495,60 @@ pub const Conn = struct {
                 inline for (.{ &s.handshake_secret, &s.master_secret, &s.c_hs, &s.s_hs }) |secret| std.crypto.secureZero(u8, secret);
             },
         }
+    }
+
+    /// Reads the client's Certificate and, when it is not empty, its
+    /// CertificateVerify (RFC 8446 §4.4.2-4.4.3), adding both to the transcript.
+    fn clientAuth(self: *Conn, ca: *const std.crypto.Certificate.Bundle, deadline: i64) !void {
+        const cm = try self.nextHandshake(deadline);
+        if (cm[0] != 11) return error.Unexpected;
+        var r = wire.Reader{ .buf = cm[4..] };
+        if ((try r.vec(u8)).len != 0) return error.IllegalParameter;
+        var list = wire.Reader{ .buf = try r.vec(u24) };
+        if (!r.done()) return error.Decode;
+        var ders: [peer.max_depth][]const u8 = undefined;
+        var n: usize = 0;
+        while (!list.done()) {
+            const d = try list.vec(u24);
+            _ = try list.vec(u16);
+            if (d.len == 0) return error.Decode;
+            if (n == ders.len) return error.BadCertificate;
+            ders[n] = d;
+            n += 1;
+        }
+        if (n == 0) {
+            self.session.add(cm);
+            self.hsConsume(cm.len);
+            return;
+        }
+        const leaf = try peer.verifyChain(ca, ders[0..n], std.time.timestamp());
+        const name = peer.name(leaf);
+        if (name.len == 0 or name.len > self.peer_name_buf.len or ders[0].len > self.peer_leaf.len) return error.BadCertificate;
+        @memcpy(self.peer_name_buf[0..name.len], name);
+        @memcpy(self.peer_leaf[0..ders[0].len], ders[0]);
+        const leaf_len = ders[0].len;
+        self.session.add(cm);
+        self.hsConsume(cm.len);
+
+        const vm = try self.nextHandshake(deadline);
+        if (vm[0] != 15) return error.Unexpected;
+        var vr = wire.Reader{ .buf = vm[4..] };
+        const scheme = try vr.int(u16);
+        const sig = try vr.vec(u16);
+        if (!vr.done()) return error.Decode;
+        if (std.mem.indexOfScalar(u16, &peer.schemes, scheme) == null) return error.IllegalParameter;
+        var th_buf: [48]u8 = undefined;
+        const th = self.session.hash(&th_buf);
+        var content: [64 + 34 + 48]u8 = undefined;
+        @memset(content[0..64], 0x20);
+        @memcpy(content[64..][0..33], "TLS 1.3, client CertificateVerify");
+        content[97] = 0;
+        @memcpy(content[98..][0..th.len], th);
+        const kept = x509.parse(self.peer_leaf[0..leaf_len]) orelse return error.BadCertificate;
+        try peer.verifySignature(kept, scheme, sig, content[0 .. 98 + th.len]);
+        self.session.add(vm);
+        self.hsConsume(vm.len);
+        self.peer_name_len = name.len;
     }
 
     fn readApp(self: *Conn, out: []u8, deadline: i64) !usize {
