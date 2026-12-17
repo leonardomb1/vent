@@ -36,13 +36,15 @@ pub const Serve = struct {
     log_max_size: ?usize = null,
     log_keep: ?usize = null,
     metrics_listen: ?[]const u8 = null,
+    otlp_endpoint: ?[]const u8 = null,
+    otlp_sample: ?f64 = null,
 };
 
 /// The log file's rotation when the flags leave it out.
 pub const default_log_max_size = 100 << 20;
 pub const default_log_keep = 5;
 
-const Kind = enum { text, count, duration, size, isolation, level, switch_ };
+const Kind = enum { text, count, duration, size, isolation, level, switch_, ratio };
 
 const Spec = struct { flag: []const u8, field: []const u8, kind: Kind, what: []const u8 };
 
@@ -75,6 +77,8 @@ pub const specs = [_]Spec{
     .{ .flag = "--log-max-size", .field = "log_max_size", .kind = .size, .what = "the size at which the log file is rotated, such as 100MiB (0 leaves it to SIGHUP)" },
     .{ .flag = "--log-keep", .field = "log_keep", .kind = .count, .what = "how many rotated log files are kept, a number from 1" },
     .{ .flag = "--metrics-listen", .field = "metrics_listen", .kind = .text, .what = "an address and port to serve Prometheus /metrics on, in plain HTTP, such as 127.0.0.1:9464" },
+    .{ .flag = "--otlp-endpoint", .field = "otlp_endpoint", .kind = .text, .what = "the http:// base URL of an OpenTelemetry collector to send traces to, such as http://127.0.0.1:4318" },
+    .{ .flag = "--otlp-sample", .field = "otlp_sample", .kind = .ratio, .what = "the share of requests traced, from 0 to 1, such as 0.1 (a caller's traceparent decides for its own)" },
 };
 
 /// Parses `args` (the command's own, after its name) into `out`; null after a
@@ -134,6 +138,7 @@ fn set(out: *Serve, spec: Spec, value: []const u8) bool {
                 .isolation => if (T == pool.Isolation) std.meta.stringToEnum(pool.Isolation, value) else null,
                 .level => if (T == log.Level) std.meta.stringToEnum(log.Level, value) else null,
                 .switch_ => if (T == bool) true else null,
+                .ratio => if (T == ?f64) ratioOf(value) else null,
             };
             if (v) |x| {
                 @field(out, f.name) = x;
@@ -143,6 +148,12 @@ fn set(out: *Serve, spec: Spec, value: []const u8) bool {
         }
     }
     return false;
+}
+
+fn ratioOf(value: []const u8) ??f64 {
+    const v = std.fmt.parseFloat(f64, value) catch return null;
+    if (!(v >= 0 and v <= 1)) return null;
+    return v;
 }
 
 fn countOf(comptime T: type, value: []const u8) ?T {
@@ -197,6 +208,10 @@ test "args.parseServe: both spellings, every kind" {
     try std.testing.expectEqualStrings("/var/log/vent.log", l.log_file.?);
     try std.testing.expectEqual(@as(?usize, 0), l.log_max_size);
     try std.testing.expectEqual(@as(?usize, 3), l.log_keep);
+    const o = try parseOk(&.{ "q", "--otlp-endpoint", "http://127.0.0.1:4318", "--otlp-sample=0.25" });
+    try std.testing.expectEqual(@as(?f64, 0.25), o.otlp_sample);
+    try std.testing.expectEqualStrings("error: --otlp-sample takes the share of requests traced, from 0 to 1, such as 0.1 (a caller's traceparent decides for its own), not `1.5`\n", try parseRefusal(&.{ "--otlp-sample", "1.5" }));
+    _ = try parseRefusal(&.{ "--otlp-sample", "nan" });
 }
 
 test "args.parseServe: refusals name the flag and what it takes" {

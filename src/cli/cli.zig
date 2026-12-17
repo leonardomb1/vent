@@ -15,7 +15,9 @@
 //! `--metrics-listen` serves Prometheus /metrics on its own address, in plain
 //! HTTP as exporters do, on any address the operator gives: it holds counts and
 //! endpoint names, never a param, a caller or a key, and is kept off the network
-//! by the operator's firewall, like any exporter.
+//! by the operator's firewall, like any exporter. `--otlp-endpoint` sends traces
+//! to an OpenTelemetry collector over plain HTTP (otel/exporter.zig says why not
+//! HTTPS); the spans still waiting are sent once more on the way out.
 
 const std = @import("std");
 const clock = @import("../base/clock.zig");
@@ -34,6 +36,7 @@ const peer = @import("../tls/peer.zig");
 const auth = @import("../serve/auth.zig");
 const key_cmd = @import("key.zig");
 const metrics = @import("../serve/metrics.zig");
+const exporter = @import("../otel/exporter.zig");
 
 const usage =
     \\vent: an HTTP JSON API over a folder of basalt SQL files
@@ -120,6 +123,10 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         try err.print("error: --metrics-listen takes an address and port, such as 127.0.0.1:9464, not `{s}`\n", .{m});
         return 2;
     } else null;
+    if (opts.otlp_sample != null and opts.otlp_endpoint == null) {
+        try err.writeAll("error: --otlp-sample samples the traces --otlp-endpoint sends; give it too\n");
+        return 2;
+    }
     if ((opts.tls_cert == null) != (opts.tls_key == null)) {
         try err.writeAll("error: HTTPS takes both --tls-cert and --tls-key\n");
         return 2;
@@ -246,6 +253,14 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         return 1;
     }
 
+    const otlp_ep: ?exporter.Endpoint = if (opts.otlp_endpoint) |u| exporter.parseEndpoint(arena.allocator(), u) catch |e| {
+        switch (e) {
+            error.NotHttp => try err.print("error: --otlp-endpoint takes an http:// URL, not `{s}`: vent sends traces in plain HTTP, to a collector agent beside it that forwards them over its own TLS\n", .{u}),
+            error.BadUrl => try err.print("error: --otlp-endpoint takes http://host[:port][/path], such as http://127.0.0.1:4318, not `{s}`\n", .{u}),
+            error.OutOfMemory => return e,
+        }
+        return 2;
+    } else null;
     const cpus = std.Thread.getCpuCount() catch 4;
     const max_total = opts.kernels orelse cpus;
     const dirs = try arena.allocator().alloc([]const u8, cat.endpoints.len);
@@ -270,6 +285,25 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     mets.pools = &pools;
     mets.max_kernels = max_total;
     mets.slots = opts.connections;
+    var instance: [16]u8 = undefined;
+    std.crypto.random.bytes(&instance);
+    const instance_hex = std.fmt.bytesToHex(instance, .lower);
+    const uts = std.posix.uname();
+    const host_name = std.mem.sliceTo(&uts.nodename, 0);
+    var otlp_report = OtlpReport{ .gpa = gpa, .lg = &lg };
+    var tracer: ?exporter.Exporter = null;
+    if (otlp_ep) |ep| {
+        tracer = try exporter.Exporter.init(gpa, ep, &.{
+            .{ "service.name", .{ .str = "vent" } },
+            .{ "service.version", .{ .str = build_options.version } },
+            .{ "service.instance.id", .{ .str = &instance_hex } },
+            .{ "host.name", .{ .str = host_name } },
+            .{ "process.pid", .{ .int = std.os.linux.getpid() } },
+        }, "vent", build_options.version);
+        tracer.?.report = .{ .ctx = &otlp_report, .f = OtlpReport.say };
+    }
+    defer if (tracer) |*t| t.deinit();
+    if (tracer) |*t| mets.exporter = t;
 
     var app = handler.App{
         .gpa = gpa,
@@ -282,6 +316,8 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         .keys = keys,
         .params_key = &params_key,
         .metrics = &mets,
+        .tracer = if (tracer) |*t| t else null,
+        .sample = opts.otlp_sample orelse 1,
     };
     const listener = server.Listener.open(addr) catch |e| {
         try err.print("error: cannot listen on {s}: {s}\n", .{ opts.listen, @errorName(e) });
@@ -314,6 +350,7 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
 
     try srv.start();
     if (mets_srv) |*ms| try ms.start();
+    if (tracer) |*t| try t.start();
     var started = lg.line(gpa, .info);
     var abuf: [64]u8 = undefined;
     _ = started.str("msg", "listening").str("address", std.fmt.bufPrint(&abuf, "{f}", .{listener.address}) catch opts.listen)
@@ -323,6 +360,7 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         .str("auth", if (keys != null) "keys" else if (opts.public) "public" else "none on loopback");
     if (keys) |k| _ = started.int("callers", k.callers.len).flag("client_certificates", opts.tls_client_ca != null);
     if (opts.metrics_listen) |m| _ = started.str("metrics", m);
+    if (opts.otlp_endpoint) |u| _ = started.str("otlp_endpoint", u).str("service_instance_id", &instance_hex);
     if (opts.log_file) |f| _ = started.str("log_file", f);
     if (https) _ = started.flag("tls_pq_only", opts.tls_pq_only).str("tls_signature", @tagName(idents.items[0].id.scheme)).int("tls_cert_not_after", idents.items[0].id.not_after);
     started.done();
@@ -356,8 +394,23 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         ms.stop();
         ms.wait();
     }
+    if (tracer) |*t| t.stop();
     return 0;
 }
+
+/// Logs when sending traces starts failing and when it works again.
+const OtlpReport = struct {
+    gpa: std.mem.Allocator,
+    lg: *log.Log,
+
+    fn say(ctx: *anyopaque, ok: bool, why: []const u8) void {
+        const self: *OtlpReport = @ptrCast(@alignCast(ctx));
+        var l = self.lg.line(self.gpa, if (ok) .info else .warn);
+        _ = l.str("msg", if (ok) "otlp export works again" else "otlp export failing; spans are dropped until it works");
+        if (!ok) _ = l.str("error", why);
+        l.done();
+    }
+};
 
 /// An identity vent loaded, and whether a reload replaced it.
 const Held = struct { id: *identity.Identity, replaced: bool = false };

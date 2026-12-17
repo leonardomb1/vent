@@ -23,6 +23,8 @@ const Opts = struct {
     log_fd: ?posix.fd_t = null,
     /// Callers and grants; null serves without auth.
     keys: ?*vent.auth.Keys = null,
+    /// Where spans go; null traces nothing.
+    tracer: ?*vent.otel_exporter.Exporter = null,
 };
 
 const Harness = struct {
@@ -64,6 +66,7 @@ const Harness = struct {
         h.metrics = try vent.metrics.Metrics.init(gpa, &h.cat);
         h.metrics.pools = &h.pools;
         h.metrics.max_kernels = opts.max_total;
+        h.metrics.exporter = opts.tracer;
         h.log = .{ .fd = if (opts.log_fd) |fd| try posix.dup(fd) else try posix.open("/dev/null", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0) };
         h.app = .{
             .gpa = gpa,
@@ -76,6 +79,7 @@ const Harness = struct {
             .keys = opts.keys,
             .params_key = &test_params_key,
             .metrics = &h.metrics,
+            .tracer = opts.tracer,
         };
         h.ident = null;
         if (opts.tls) {
@@ -622,4 +626,105 @@ test "e2e: /metrics counts requests by endpoint and code, latency, caches and ke
         const sp = std.mem.lastIndexOfScalar(u8, l, ' ') orelse return error.TestMalformedLine;
         _ = std.fmt.parseFloat(f64, l[sp + 1 ..]) catch return error.TestMalformedValue;
     }
+}
+
+/// A collector that keeps the body of every request it takes, until `done`.
+const Collector = struct {
+    srv: std.net.Server,
+    got: std.ArrayList(u8) = .empty,
+    posts: usize = 0,
+    thread: std.Thread = undefined,
+
+    fn run(c: *Collector) void {
+        while (true) {
+            const conn = c.srv.accept() catch return;
+            defer conn.stream.close();
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(std.testing.allocator);
+            var chunk: [1 << 16]u8 = undefined;
+            var want: ?usize = null;
+            var body_at: usize = 0;
+            while (true) {
+                const n = conn.stream.read(&chunk) catch break;
+                if (n == 0) break;
+                buf.appendSlice(std.testing.allocator, chunk[0..n]) catch return;
+                if (want == null) {
+                    const end = std.mem.indexOf(u8, buf.items, "\r\n\r\n") orelse continue;
+                    if (std.mem.startsWith(u8, buf.items, "QUIT")) return;
+                    const cl = std.mem.indexOf(u8, buf.items, "Content-Length: ") orelse return;
+                    const eol = std.mem.indexOfPos(u8, buf.items, cl, "\r\n").?;
+                    body_at = end + 4;
+                    want = body_at + (std.fmt.parseInt(usize, buf.items[cl + 16 .. eol], 10) catch return);
+                }
+                if (buf.items.len >= want.?) {
+                    c.got.appendSlice(std.testing.allocator, buf.items[body_at..want.?]) catch return;
+                    c.posts += 1;
+                    _ = conn.stream.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") catch {};
+                    break;
+                }
+            }
+        }
+    }
+
+    fn done(c: *Collector) void {
+        const s = std.net.tcpConnectToAddress(c.srv.listen_address) catch return;
+        _ = s.write("QUIT\r\n\r\n") catch {};
+        s.close();
+        c.thread.join();
+        c.srv.deinit();
+        c.got.deinit(std.testing.allocator);
+    }
+};
+
+test "e2e: traces: the caller's traceparent, a server span and the kernel's, no params" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var col = Collector{ .srv = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{ .reuse_address = true }) };
+    col.thread = try std.Thread.spawn(.{}, Collector.run, .{&col});
+    defer col.done();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{col.srv.listen_address.getPort()});
+    var ex = try vent.otel_exporter.Exporter.init(std.testing.allocator, try vent.otel_exporter.parseEndpoint(a, url), &.{.{ "service.name", .{ .str = "vent" } }}, "vent", "test");
+    defer ex.deinit();
+    try ex.start();
+    const h = try Harness.start(std.testing.allocator, .{ .tracer = &ex });
+    var stopped = false;
+    defer if (!stopped) {
+        ex.stop();
+        h.stop();
+    };
+
+    const tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    const r = try h.raw(a, "GET /v1/q/finance/revenue?desde=1995-01-01 HTTP/1.1\r\nHost: t\r\ntraceparent: " ++ tp ++ "\r\nConnection: close\r\n\r\n");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"trace_id\":\"4bf92f3577b34da6a3ce929d0e0e4736\"") != null);
+    const off = try h.raw(a, "GET /v1/q/hello HTTP/1.1\r\nHost: t\r\ntraceparent: 00-11111111111111111111111111111111-00f067aa0ba902b7-00\r\nConnection: close\r\n\r\n");
+    try std.testing.expectEqual(@as(u16, 200), off.status);
+    _ = try h.get(a, "/healthz");
+    _ = try h.get(a, "/v1/q/nope");
+    h.stop();
+    ex.stop();
+    stopped = true;
+
+    const body = col.got.items;
+    try std.testing.expectEqual(@as(usize, 1), col.posts);
+    var tid: [16]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&tid, "4bf92f3577b34da6a3ce929d0e0e4736");
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, body, &tid));
+    try std.testing.expect(std.mem.indexOf(u8, body, &[_]u8{ 0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7 }) != null);
+    for ([_][]const u8{ "GET /v1/q/finance/revenue", "kernel.acquire", "kernel.run", "http.route", "/v1/q/finance/revenue", "http.response.status_code", "vent.endpoint", "vent.kernel.pid", "service.name" }) |want| {
+        if (std.mem.indexOf(u8, body, want) == null) {
+            std.debug.print("no `{s}` in the spans\n", .{want});
+            return error.TestMissing;
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, body, "1995") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "desde") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "healthz") == null);
+    var other: [16]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&other, "11111111111111111111111111111111");
+    try std.testing.expect(std.mem.indexOf(u8, body, &other) == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\x2a\x03GET") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "nope") == null);
+    try std.testing.expectEqual(@as(u64, 4), ex.exported.load(.monotonic));
 }

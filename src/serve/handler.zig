@@ -22,6 +22,14 @@
 //! asked: a plain hash of a date or a small id could be guessed back, a keyed one
 //! cannot without the key, which never leaves the process.
 //!
+//! A request may carry a W3C `traceparent`; its trace id then becomes the
+//! request's, in the answer and the log too. With an OTLP exporter a request that
+//! is sampled (the caller's flag when it sent one, else `--otlp-sample` of trace
+//! ids) gives a server span, with `kernel.acquire` and `kernel.run` under it when
+//! a kernel ran; /healthz gives none. Its attributes follow OpenTelemetry's HTTP
+//! and TLS conventions, and add the caller, endpoint, rows and cache use: never
+//! a param, the query string or a key.
+//!
 //! A run is watched to its end: the kernel's frames, the request's deadline and
 //! the client's socket together. A client that hangs up or a deadline that
 //! passes cancels the run in the kernel; a kernel that does not stop within the
@@ -45,6 +53,9 @@ const cache = @import("cache.zig");
 const log = @import("log.zig");
 const auth = @import("auth.zig");
 const metrics = @import("metrics.zig");
+const proto = @import("../otel/proto.zig");
+const otlp = @import("../otel/otlp.zig");
+const exporter = @import("../otel/exporter.zig");
 
 pub const Config = struct {
     max_rows: u64 = 100_000,
@@ -68,7 +79,14 @@ const Access = struct {
     who: []const u8 = "",
     how: []const u8 = "",
     params_mac: ?[32]u8 = null,
+    /// Wall-clock nanoseconds of the wait for a kernel and of the run in it.
+    queue_ns: ?[2]u64 = null,
+    run_ns: ?[2]u64 = null,
 };
+
+fn wallNs() u64 {
+    return @intCast(@max(std.time.nanoTimestamp(), 0));
+}
 
 pub const App = struct {
     gpa: std.mem.Allocator,
@@ -86,15 +104,24 @@ pub const App = struct {
     /// The key of the access line's params HMAC, random per start.
     params_key: *const [32]u8,
     metrics: ?*metrics.Metrics = null,
+    tracer: ?*exporter.Exporter = null,
+    /// The share of trace ids traced when the caller sent no `traceparent`.
+    sample: f64 = 1,
 
     pub fn serve(self: *App, ex: *server.Exchange) void {
         const t0 = clock.ms();
         const t0_us = clock.us();
+        const w0 = wallNs();
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const id = trace.new();
         const head = ex.head.?;
+        var id = trace.new();
+        var parent: ?trace.Parent = null;
+        if (head.header("traceparent")) |tp| if (trace.parent(tp)) |p| {
+            parent = p;
+            id = p.trace;
+        };
         var acc = Access{};
         self.route(a, ex, head, &id, &acc) catch |e| {
             self.fail(a, ex, &id, 500, "internal", "the server could not answer this request");
@@ -113,6 +140,66 @@ pub const App = struct {
         if (acc.params_mac) |m| _ = l.str("params_hmac", &m);
         l.done();
         if (self.metrics) |m| m.request(acc.index, ex.status, @intCast(@max(clock.us() - t0_us, 0)));
+        if (self.tracer) |tr| if (!std.mem.eql(u8, head.path, "/healthz")) {
+            const keep = if (parent) |p| p.sampled else trace.sampled(&id, self.sample);
+            if (keep) self.spans(tr, a, ex, head, &id, parent, &acc, w0, wallNs()) catch {};
+        };
+    }
+
+    /// Hands the request's spans, encoded, to the exporter.
+    fn spans(self: *App, tr: *exporter.Exporter, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, parent: ?trace.Parent, acc: *const Access, start_ns: u64, end_ns: u64) !void {
+        var w = proto.Writer{ .gpa = a };
+        var tid: [16]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&tid, id);
+        const root = trace.spanId();
+        const http_route: ?[]const u8 = if (acc.index) |i| try std.fmt.allocPrint(a, "/v1/q/{s}", .{self.cat.endpoints[i].name}) else null;
+        const name = if (http_route) |r| try std.fmt.allocPrint(a, "{s} {s}", .{ head.method_text, r }) else head.method_text;
+        const s = try otlp.Span.begin(&w, .{ .trace = tid, .span = root, .parent = if (parent) |p| p.span else null, .remote_parent = parent != null }, name, .server, start_ns, end_ns);
+        try s.attr("http.request.method", .{ .str = head.method_text });
+        if (http_route) |r| try s.attr("http.route", .{ .str = r });
+        try s.attr("http.response.status_code", .{ .int = ex.status });
+        try s.attr("network.protocol.version", .{ .str = "1.1" });
+        const t = ex.tlsInfo();
+        try s.attr("url.scheme", .{ .str = if (t != null) "https" else "http" });
+        if (t) |info| {
+            try s.attr("tls.protocol.version", .{ .str = "1.3" });
+            try s.attr("tls.cipher", .{ .str = info.suite });
+            try s.attr("tls.curve", .{ .str = info.group });
+        }
+        if (acc.who.len > 0) {
+            try s.attr("vent.caller", .{ .str = acc.who });
+            try s.attr("vent.auth", .{ .str = acc.how });
+        }
+        if (acc.endpoint.len > 0) {
+            try s.attr("vent.endpoint", .{ .str = acc.endpoint });
+            try s.attr("vent.rows", .{ .int = @intCast(acc.rows) });
+            try s.attr("vent.cached", .{ .boolean = acc.cached });
+        }
+        const failed = ex.status >= 500;
+        if (failed) {
+            try s.attr("error.type", .{ .str = try std.fmt.allocPrint(a, "{d}", .{ex.status}) });
+            try s.fail("");
+        }
+        s.end();
+        var n: u64 = 1;
+        if (acc.queue_ns) |q| {
+            const c = try otlp.Span.begin(&w, .{ .trace = tid, .span = trace.spanId(), .parent = root }, "kernel.acquire", .internal, q[0], q[1]);
+            c.end();
+            n += 1;
+        }
+        if (acc.run_ns) |r| {
+            const c = try otlp.Span.begin(&w, .{ .trace = tid, .span = trace.spanId(), .parent = root }, "kernel.run", .internal, r[0], r[1]);
+            if (acc.pid != 0) try c.attr("vent.kernel.pid", .{ .int = acc.pid });
+            try c.attr("vent.rows", .{ .int = @intCast(acc.rows) });
+            if (acc.scan) |sc| {
+                try c.attr("vent.scan_cache.hits", .{ .int = @intCast(sc.hits) });
+                try c.attr("vent.scan_cache.misses", .{ .int = @intCast(sc.misses) });
+            }
+            if (failed) try c.fail("");
+            c.end();
+            n += 1;
+        }
+        tr.push(w.buf.items, n);
     }
 
     pub fn tlsDone(self: *App, t: *tls.Conn) void {
@@ -265,8 +352,10 @@ pub const App = struct {
         }
 
         const q0 = clock.us();
+        const q0w = wallNs();
         const k = self.pools.acquire(i, t0 + @as(i64, @intCast(self.cfg.queue_timeout_ms))) catch |e| {
             if (m) |me| me.queue.observe(@intCast(@max(clock.us() - q0, 0)));
+            acc.queue_ns = .{ q0w, wallNs() };
             if (e == error.Busy) return self.failWith(a, ex, id, 503, "busy", "every kernel for this endpoint is busy; retry shortly", &.{.{ .name = "Retry-After", .value = "1" }});
             var l = self.log.line(self.gpa, .@"error");
             _ = l.str("msg", "cannot start a kernel").str("trace_id", id).str("endpoint", ep.name).str("error", @errorName(e));
@@ -274,9 +363,12 @@ pub const App = struct {
             return self.fail(a, ex, id, 503, "unavailable", "the server cannot start a kernel for this endpoint");
         };
         if (m) |e| e.queue.observe(@intCast(@max(clock.us() - q0, 0)));
+        const r0w = wallNs();
+        acc.queue_ns = .{ q0w, r0w };
         acc.pid = k.pid();
         var out = Outcome{};
         const healthy = self.drive(a, ex, k, ep, bound, &out);
+        acc.run_ns = .{ r0w, wallNs() };
         self.pools.release(i, k, healthy);
 
         if (out.gone) {

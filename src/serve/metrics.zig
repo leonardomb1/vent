@@ -17,6 +17,7 @@ const schedule = @import("../tls/schedule.zig");
 const tls = @import("../tls/server.zig");
 const catalog = @import("catalog.zig");
 const pool = @import("pool.zig");
+const exporter = @import("../otel/exporter.zig");
 
 pub const Counter = struct {
     v: std.atomic.Value(u64) = .init(0),
@@ -84,8 +85,7 @@ pub const Metrics = struct {
     /// By the alert vent sent, the last for a handshake that ended without one.
     tls_failed: [alerts.len + 1]Counter = [_]Counter{.{}} ** (alerts.len + 1),
     reloads: std.EnumArray(Reload, [2]Counter) = .initFill(.{ .{}, .{} }),
-    spans_exported: Counter = .{},
-    spans_dropped: Counter = .{},
+    exporter: ?*const exporter.Exporter = null,
     started_s: i64,
     pools: ?*pool.Pools = null,
     max_kernels: usize = 0,
@@ -210,8 +210,10 @@ pub const Metrics = struct {
             const n = self.reloads.getPtrConst(what)[@intFromBool(ok)].get();
             if (n > 0) try w.print("vent_reloads_total{{what=\"{s}\",result=\"{s}\"}} {d}\n", .{ @tagName(what), if (ok) "ok" else "failed", n });
         };
-        try head(w, "vent_otlp_spans_total", "counter", "Trace spans sent to the OTLP collector, or dropped when it could not take them");
-        try w.print("vent_otlp_spans_total{{result=\"exported\"}} {d}\nvent_otlp_spans_total{{result=\"dropped\"}} {d}\n", .{ self.spans_exported.get(), self.spans_dropped.get() });
+        if (self.exporter) |e| {
+            try head(w, "vent_otlp_spans_total", "counter", "Trace spans sent to the OTLP collector, or dropped when it could not take them");
+            try w.print("vent_otlp_spans_total{{result=\"exported\"}} {d}\nvent_otlp_spans_total{{result=\"dropped\"}} {d}\n", .{ e.exported.load(.monotonic), e.dropped.load(.monotonic) });
+        }
     }
 
     fn nameOf(self: *const Metrics, i: usize) []const u8 {
