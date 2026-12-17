@@ -1,0 +1,381 @@
+//! The HTTP API:
+//!
+//!   GET  /healthz              `{"ok":true}`
+//!   GET  /v1/q                 every endpoint and its params
+//!   GET  /v1/q/<name>?k=v      runs <name>.sql, params from the query string
+//!   POST /v1/q/<name>          runs it, params from `{"params":{...}}`
+//!
+//! A run answers `{"rows":[...],"stats":{...},"trace_id":"..."}`, rows spliced
+//! from the kernel's NDJSON lines as they are, never decoded and encoded again.
+//! An error answers `{"error":{"status":...,"code":"...","msg":"..."},"trace_id":"..."}`.
+//! What a kernel says when a query fails goes to the log, not to the client: it
+//! can name files, hosts and tables a caller has no business seeing, so the
+//! client gets the trace id to ask about it with.
+//!
+//! A run is watched to its end: the kernel's frames, the request's deadline and
+//! the client's socket together. A client that hangs up or a deadline that
+//! passes cancels the run in the kernel; a kernel that does not stop within the
+//! grace is killed. An endpoint answers one result: a file whose run gives two is
+//! cancelled and reported, never answered with half of what it computed.
+
+const std = @import("std");
+const server = @import("../http/server.zig");
+const request = @import("../http/request.zig");
+const url = @import("../http/url.zig");
+const json = @import("../base/json.zig");
+const trace = @import("../base/trace.zig");
+const protocol = @import("../kernel/protocol.zig");
+const kernel = @import("../kernel/kernel.zig");
+const catalog = @import("catalog.zig");
+const params = @import("params.zig");
+const pool = @import("pool.zig");
+const cache = @import("cache.zig");
+const log = @import("log.zig");
+
+pub const Config = struct {
+    max_rows: u64 = 100_000,
+    timeout_ms: u64 = 30_000,
+    queue_timeout_ms: u64 = 5_000,
+    cancel_grace_ms: u64 = 5_000,
+    max_response: usize = 64 << 20,
+};
+
+const json_type = "application/json";
+
+/// What the access line reports of a request.
+const Access = struct {
+    endpoint: []const u8 = "",
+    rows: u64 = 0,
+    cached: bool = false,
+    pid: i64 = 0,
+    scan: ?protocol.ScanCache = null,
+};
+
+pub const App = struct {
+    gpa: std.mem.Allocator,
+    cat: *const catalog.Catalog,
+    pools: *pool.Pools,
+    cache: ?*cache.Cache,
+    cfg: Config,
+    log: *log.Log,
+
+    pub fn serve(self: *App, ex: *server.Exchange) void {
+        const t0 = std.time.milliTimestamp();
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const id = trace.new();
+        const head = ex.head.?;
+        var acc = Access{};
+        self.route(a, ex, head, &id, &acc) catch |e| {
+            self.fail(a, ex, &id, 500, "internal", "the server could not answer this request");
+            var l = self.log.line(self.gpa, .@"error");
+            _ = l.str("msg", "request failed inside vent").str("trace_id", &id).str("error", @errorName(e));
+            l.done();
+        };
+        var l = self.log.line(self.gpa, .info);
+        _ = l.str("msg", "request").str("trace_id", &id).str("method", head.method_text).str("path", head.path)
+            .int("status", ex.status).int("bytes", ex.sent).int("ms", @intCast(@max(std.time.milliTimestamp() - t0, 0)));
+        if (acc.endpoint.len > 0) _ = l.str("endpoint", acc.endpoint).int("rows", acc.rows).flag("cached", acc.cached);
+        if (acc.pid != 0) _ = l.int("kernel_pid", @intCast(acc.pid));
+        if (acc.scan) |s| _ = l.int("scan_hits", s.hits).int("scan_misses", s.misses).int("scan_bytes", s.bytes);
+        l.done();
+    }
+
+    pub fn refuse(self: *App, ex: *server.Exchange, p: request.Problem) void {
+        var buf: [1024]u8 = undefined;
+        var fba = std.heap.FixedBufferAllocator.init(&buf);
+        const id = trace.new();
+        self.fail(fba.allocator(), ex, &id, p.status, codeFor(p.status), p.msg);
+        var l = self.log.line(self.gpa, .info);
+        _ = l.str("msg", "request refused").str("trace_id", &id).int("status", p.status).str("reason", p.msg);
+        l.done();
+    }
+
+    fn route(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, acc: *Access) !void {
+        const path = head.path;
+        if (std.mem.eql(u8, path, "/healthz")) {
+            if (!onlyGet(self, a, ex, head, id)) return;
+            return ex.respond(200, json_type, &.{}, "{\"ok\":true}");
+        }
+        if (std.mem.eql(u8, path, "/v1/q") or std.mem.eql(u8, path, "/v1/q/")) {
+            if (!onlyGet(self, a, ex, head, id)) return;
+            var aw = std.Io.Writer.Allocating.init(a);
+            try self.cat.writeList(&aw.writer);
+            return ex.respond(200, json_type, &.{}, aw.written());
+        }
+        const prefix = "/v1/q/";
+        if (std.mem.startsWith(u8, path, prefix)) {
+            const name = path[prefix.len..];
+            if (catalog.validName(name)) {
+                if (self.cat.find(name)) |i| return self.run(a, ex, head, i, id, acc);
+            }
+            return self.fail(a, ex, id, 404, "not_found", try std.fmt.allocPrint(a, "no endpoint `{s}`; GET /v1/q lists them", .{name[0..@min(name.len, 128)]}));
+        }
+        return self.fail(a, ex, id, 404, "not_found", "no such path; endpoints are under /v1/q/");
+    }
+
+    fn onlyGet(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id) bool {
+        if (head.method == .GET) return true;
+        self.failWith(a, ex, id, 405, "method_not_allowed", "this path takes GET", &.{.{ .name = "Allow", .value = "GET" }});
+        return false;
+    }
+
+    fn run(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, i: usize, id: *const trace.Id, acc: *Access) !void {
+        const t0 = std.time.milliTimestamp();
+        const ep = &self.cat.endpoints[i];
+        acc.endpoint = ep.name;
+        const given = switch (head.method) {
+            .GET => try fromQuery(a, head.query) orelse return self.fail(a, ex, id, 400, "bad_request", "the query string holds a malformed %-escape"),
+            .POST => blk: {
+                if (head.query.len > 0) return self.fail(a, ex, id, 400, "bad_request", "a POST takes its params in the JSON body, not the query string");
+                break :blk switch (try fromBody(a, head, ex.body)) {
+                    .ok => |g| g,
+                    .bad => |b| return self.fail(a, ex, id, b.status, if (b.status == 415) "unsupported_media_type" else "bad_request", b.msg),
+                };
+            },
+            else => return self.failWith(a, ex, id, 405, "method_not_allowed", "an endpoint takes GET or POST", &.{.{ .name = "Allow", .value = "GET, POST" }}),
+        };
+        const bound = switch (try params.bind(a, ep, given)) {
+            .ok => |s| s,
+            .bad => |m| return self.fail(a, ex, id, 400, "bad_param", m),
+        };
+        const key = try std.mem.concat(a, u8, &.{ ep.name, "\x00", bound });
+        if (self.cache) |c| {
+            if (try c.get(a, key, t0)) |hit| {
+                acc.rows = hit.rows;
+                acc.cached = true;
+                return self.answer(a, ex, id, hit.rows_json, hit.rows, hit.truncated, t0, null, hit.age_ms);
+            }
+        }
+
+        const k = self.pools.acquire(i, t0 + @as(i64, @intCast(self.cfg.queue_timeout_ms))) catch |e| {
+            if (e == error.Busy) return self.failWith(a, ex, id, 503, "busy", "every kernel for this endpoint is busy; retry shortly", &.{.{ .name = "Retry-After", .value = "1" }});
+            var l = self.log.line(self.gpa, .@"error");
+            _ = l.str("msg", "cannot start a kernel").str("trace_id", id).str("endpoint", ep.name).str("error", @errorName(e));
+            l.done();
+            return self.fail(a, ex, id, 503, "unavailable", "the server cannot start a kernel for this endpoint");
+        };
+        acc.pid = k.pid();
+        var out = Outcome{};
+        const healthy = self.drive(a, ex, k, ep, bound, &out);
+        self.pools.release(i, k, healthy);
+
+        if (out.gone) {
+            ex.status = 499;
+            return;
+        }
+        if (out.exited) {
+            self.logKernel(id, ep.name, "the kernel exited during the run", null);
+            return self.fail(a, ex, id, 502, "kernel_failed", "the query's kernel stopped; the server log has the trace id");
+        }
+        if (out.timed_out) return self.fail(a, ex, id, 504, "timeout", "the query ran past --timeout and was cancelled");
+        if (out.too_large) {
+            self.logKernel(id, ep.name, "the result passed --max-response and was cancelled", null);
+            return self.fail(a, ex, id, 500, "result_too_large", "the result is larger than the server answers; narrow the query");
+        }
+        if (out.multi) {
+            self.logKernel(id, ep.name, "the file gave more than one result; an endpoint answers one (make the earlier ones CTEs or `LET t = TABLE (...)`)", null);
+            return self.fail(a, ex, id, 500, "endpoint_shape", "this endpoint's query gives more than one result; the server log says how to fix it");
+        }
+        const st = out.status orelse return self.fail(a, ex, id, 502, "kernel_failed", "the query's kernel gave no status");
+        acc.scan = st.scan_cache;
+        if (!st.ok) {
+            const err = st.@"error" orelse protocol.ErrorInfo{ .msg = "no message" };
+            self.logKernel(id, ep.name, err.msg, err.transient);
+            if (err.transient) return self.failWith(a, ex, id, 503, "unavailable", "a source of this query is unavailable; retry later", &.{.{ .name = "Retry-After", .value = "5" }});
+            return self.fail(a, ex, id, 500, "query_failed", "the query failed; the server log has the reason under this trace id");
+        }
+        const rows_json = spliceRows(out.rows.items);
+        const truncated = st.truncated or out.truncated;
+        acc.rows = out.n_rows;
+        if (self.cache) |c| c.put(key, rows_json, out.n_rows, truncated, std.time.milliTimestamp());
+        return self.answer(a, ex, id, rows_json, out.n_rows, truncated, t0, st.elapsed_ms, null);
+    }
+
+    const Outcome = struct {
+        rows: std.ArrayList(u8) = .empty,
+        n_rows: u64 = 0,
+        results: u32 = 0,
+        truncated: bool = false,
+        status: ?protocol.Status = null,
+        multi: bool = false,
+        too_large: bool = false,
+        timed_out: bool = false,
+        gone: bool = false,
+        exited: bool = false,
+    };
+
+    /// Runs `ep` in `k` to its status frame; false when the kernel must not be reused.
+    fn drive(self: *App, a: std.mem.Allocator, ex: *server.Exchange, k: *kernel.Kernel, ep: *const catalog.Endpoint, bound: []const u8, out: *Outcome) bool {
+        const run_id = k.nextId();
+        var aw = std.Io.Writer.Allocating.init(a);
+        protocol.writeRun(&aw.writer, run_id, ep.script_json, bound, self.cfg.max_rows) catch return false;
+        if (!k.send(aw.written())) {
+            out.exited = true;
+            return false;
+        }
+        var idbuf: [24]u8 = undefined;
+        const want = std.fmt.bufPrint(&idbuf, "{d}", .{run_id}) catch unreachable;
+        var deadline = std.time.milliTimestamp() + @as(i64, @intCast(self.cfg.timeout_ms));
+        var cancelled = false;
+        var watch: ?std.posix.fd_t = ex.fd();
+        while (true) {
+            switch (k.wait(deadline, watch)) {
+                .data => |d| {
+                    if (cancelled) continue;
+                    if (out.rows.items.len + d.len > self.cfg.max_response) {
+                        out.too_large = true;
+                        cancelled = self.cancel(k, run_id, &deadline);
+                        continue;
+                    }
+                    out.rows.appendSlice(a, d) catch {
+                        out.too_large = true;
+                        cancelled = self.cancel(k, run_id, &deadline);
+                    };
+                },
+                .header => |h| switch (protocol.kindOf(a, h) catch .other) {
+                    .result => {
+                        out.results += 1;
+                        if (out.results > 1) {
+                            out.multi = true;
+                            if (!cancelled) cancelled = self.cancel(k, run_id, &deadline);
+                            continue;
+                        }
+                        const r = protocol.parse(protocol.Result, a, h) catch continue;
+                        out.n_rows = r.rows;
+                        out.truncated = r.truncated;
+                    },
+                    .status => {
+                        const s = protocol.parse(protocol.Status, a, h) catch return false;
+                        if (s.id == null or !std.mem.eql(u8, s.id.?, want)) continue;
+                        out.status = s;
+                        return true;
+                    },
+                    .other => {},
+                },
+                .timeout => {
+                    if (cancelled) return false;
+                    out.timed_out = true;
+                    cancelled = self.cancel(k, run_id, &deadline);
+                },
+                .client_gone => {
+                    out.gone = true;
+                    watch = null;
+                    if (!cancelled) cancelled = self.cancel(k, run_id, &deadline);
+                },
+                .exited => {
+                    out.exited = true;
+                    return false;
+                },
+            }
+        }
+    }
+
+    fn cancel(self: *App, k: *kernel.Kernel, run_id: u64, deadline: *i64) bool {
+        var buf: [64]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        protocol.writeCancel(&w, run_id) catch {};
+        _ = k.send(w.buffered());
+        deadline.* = std.time.milliTimestamp() + @as(i64, @intCast(self.cfg.cancel_grace_ms));
+        return true;
+    }
+
+    fn answer(self: *App, a: std.mem.Allocator, ex: *server.Exchange, id: *const trace.Id, rows_json: []const u8, n_rows: u64, truncated: bool, t0: i64, query_ms: ?u64, age_ms: ?u64) !void {
+        _ = self;
+        var aw = std.Io.Writer.Allocating.init(a);
+        try aw.ensureTotalCapacity(rows_json.len + 256);
+        const w = &aw.writer;
+        try w.writeAll("{\"rows\":[");
+        try w.writeAll(rows_json);
+        try w.print("],\"stats\":{{\"rows\":{d},\"truncated\":{},\"elapsed_ms\":{d}", .{ n_rows, truncated, @max(std.time.milliTimestamp() - t0, 0) });
+        if (query_ms) |q| try w.print(",\"query_ms\":{d}", .{q});
+        try w.print(",\"cached\":{}", .{age_ms != null});
+        if (age_ms) |age| try w.print(",\"cache_age_s\":{d}", .{age / 1000});
+        try w.print("}},\"trace_id\":\"{s}\"}}", .{id});
+        ex.respond(200, json_type, &.{}, aw.written());
+    }
+
+    fn fail(self: *App, a: std.mem.Allocator, ex: *server.Exchange, id: *const trace.Id, status: u16, code: []const u8, msg: []const u8) void {
+        self.failWith(a, ex, id, status, code, msg, &.{});
+    }
+
+    fn failWith(self: *App, a: std.mem.Allocator, ex: *server.Exchange, id: *const trace.Id, status: u16, code: []const u8, msg: []const u8, extra: []const @import("../http/response.zig").Extra) void {
+        _ = self;
+        var aw = std.Io.Writer.Allocating.init(a);
+        const w = &aw.writer;
+        w.print("{{\"error\":{{\"status\":{d},\"code\":\"{s}\",\"msg\":", .{ status, code }) catch {};
+        json.string(w, msg) catch {};
+        w.print("}},\"trace_id\":\"{s}\"}}", .{id}) catch {};
+        ex.respond(status, json_type, extra, aw.written());
+    }
+
+    fn logKernel(self: *App, id: *const trace.Id, endpoint: []const u8, msg: []const u8, transient: ?bool) void {
+        var l = self.log.line(self.gpa, .warn);
+        _ = l.str("msg", "query failed").str("trace_id", id).str("endpoint", endpoint).str("error", msg);
+        if (transient) |t| _ = l.flag("transient", t);
+        l.done();
+    }
+};
+
+fn codeFor(status: u16) []const u8 {
+    return switch (status) {
+        408 => "timeout",
+        413 => "too_large",
+        414 => "uri_too_long",
+        417 => "expectation_failed",
+        431 => "head_too_large",
+        501 => "not_implemented",
+        505 => "http_version",
+        else => "bad_request",
+    };
+}
+
+/// The kernel's NDJSON rows as the inside of a JSON array, in place: a row holds
+/// no raw newline (JSON escapes it), so each line break becomes a comma.
+fn spliceRows(bytes: []u8) []u8 {
+    var s = bytes;
+    while (s.len > 0 and s[s.len - 1] == '\n') s = s[0 .. s.len - 1];
+    std.mem.replaceScalar(u8, s, '\n', ',');
+    return s;
+}
+
+fn fromQuery(a: std.mem.Allocator, query: []const u8) !?[]params.Given {
+    const ps = try url.pairs(a, query) orelse return null;
+    const out = try a.alloc(params.Given, ps.len);
+    for (ps, out) |p, *g| g.* = .{ .name = p.key, .value = .{ .text = p.value } };
+    return out;
+}
+
+const BodyOutcome = union(enum) {
+    ok: []params.Given,
+    bad: struct { status: u16, msg: []const u8 },
+};
+
+fn fromBody(a: std.mem.Allocator, head: *const request.Head, body: []const u8) !BodyOutcome {
+    if (body.len == 0) return .{ .ok = &.{} };
+    const ct = head.header("content-type") orelse "";
+    const semi = std.mem.indexOfScalar(u8, ct, ';') orelse ct.len;
+    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, ct[0..semi], " "), json_type))
+        return .{ .bad = .{ .status = 415, .msg = "the body must be application/json: {\"params\":{...}}" } };
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false }) catch
+        return .{ .bad = .{ .status = 400, .msg = "the body is not JSON, or holds a key twice" } };
+    if (v != .object) return .{ .bad = .{ .status = 400, .msg = "the body must be a JSON object: {\"params\":{...}}" } };
+    var it = v.object.iterator();
+    while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "params"))
+        return .{ .bad = .{ .status = 400, .msg = try std.fmt.allocPrint(a, "the body takes only `params`, not `{s}`", .{e.key_ptr.*[0..@min(e.key_ptr.len, 64)]}) } };
+    const ps = v.object.get("params") orelse return .{ .ok = &.{} };
+    if (ps != .object) return .{ .bad = .{ .status = 400, .msg = "`params` must be a JSON object of name: value" } };
+    const out = try a.alloc(params.Given, ps.object.count());
+    var pit = ps.object.iterator();
+    var n: usize = 0;
+    while (pit.next()) |e| : (n += 1) out[n] = .{ .name = e.key_ptr.*, .value = .{ .json = e.value_ptr.* } };
+    return .{ .ok = out };
+}
+
+test "handler.spliceRows: NDJSON lines become array elements" {
+    var buf = "{\"a\":1}\n{\"a\":2}\n".*;
+    try std.testing.expectEqualStrings("{\"a\":1},{\"a\":2}", spliceRows(&buf));
+    var empty = "".*;
+    try std.testing.expectEqualStrings("", spliceRows(&empty));
+}

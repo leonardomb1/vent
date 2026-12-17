@@ -1,0 +1,51 @@
+name: CI
+
+# Formatting, then the unit and end-to-end tests. The e2e tests drive real
+# `basalt kernel` processes: the pinned basalt release's baseline asset (it runs
+# on any runner CPU), checked against the sha256 below before it runs.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+      - '.gitignore'
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BASALT_VERSION: v0.17.1
+  BASALT_SHA256: b589748263a3c17372de9349194fad0e80944b22f7586775247cf0d002947aa5
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-zig
+
+      - name: Check formatting
+        run: zig fmt --check src tests build.zig
+
+      - name: basalt
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/basalt" "https://github.com/leonardomb1/basalt/releases/download/$BASALT_VERSION/basalt-x86_64-linux-baseline"
+          echo "$BASALT_SHA256  $RUNNER_TEMP/basalt" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/basalt"
+          echo "VENT_BASALT=$RUNNER_TEMP/basalt" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: zig build test
+
+      - name: Release-flag build
+        run: zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dstrip=true

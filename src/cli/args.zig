@@ -1,0 +1,168 @@
+//! The flags of `vent serve` and `vent check`. Each takes `--flag value` or
+//! `--flag=value`; a bad value is refused with what the flag takes, and the
+//! command exits 2.
+
+const std = @import("std");
+const units = @import("../base/units.zig");
+const pool = @import("../serve/pool.zig");
+const log = @import("../serve/log.zig");
+
+pub const Serve = struct {
+    dir: ?[]const u8 = null,
+    listen: []const u8 = "127.0.0.1:8080",
+    basalt: ?[]const u8 = null,
+    kernels: ?usize = null,
+    per_query: ?usize = null,
+    isolation: pool.Isolation = .query,
+    kernel_threads: ?u32 = null,
+    kernel_idle_ms: u64 = 5 * std.time.ms_per_min,
+    timeout_ms: u64 = 30 * std.time.ms_per_s,
+    queue_timeout_ms: u64 = 5 * std.time.ms_per_s,
+    max_rows: u64 = 100_000,
+    max_response: usize = 64 << 20,
+    max_body: usize = 1 << 20,
+    connections: usize = 64,
+    cache_ttl_ms: u64 = 0,
+    cache_size: usize = 256 << 20,
+    scan_cache: ?usize = null,
+    log_level: log.Level = .info,
+};
+
+const Kind = enum { text, count, duration, size, isolation, level };
+
+const Spec = struct { flag: []const u8, field: []const u8, kind: Kind, what: []const u8 };
+
+/// Every flag, the field it sets, and what it takes.
+pub const specs = [_]Spec{
+    .{ .flag = "--listen", .field = "listen", .kind = .text, .what = "an address and port, such as 127.0.0.1:8080 or [::1]:8080" },
+    .{ .flag = "--basalt", .field = "basalt", .kind = .text, .what = "the path of the basalt binary" },
+    .{ .flag = "--kernels", .field = "kernels", .kind = .count, .what = "the most kernels alive at once, a number from 1" },
+    .{ .flag = "--per-query", .field = "per_query", .kind = .count, .what = "the most kernels one endpoint holds, a number from 1" },
+    .{ .flag = "--isolation", .field = "isolation", .kind = .isolation, .what = "query (warm kernels per SQL file) or request (a fresh kernel per request)" },
+    .{ .flag = "--kernel-threads", .field = "kernel_threads", .kind = .count, .what = "the threads each kernel runs a query on, a number from 1" },
+    .{ .flag = "--kernel-idle", .field = "kernel_idle_ms", .kind = .duration, .what = "how long an idle kernel is kept, such as 5m" },
+    .{ .flag = "--timeout", .field = "timeout_ms", .kind = .duration, .what = "how long a query may run, such as 30s" },
+    .{ .flag = "--queue-timeout", .field = "queue_timeout_ms", .kind = .duration, .what = "how long a request waits for a kernel, such as 5s" },
+    .{ .flag = "--max-rows", .field = "max_rows", .kind = .count, .what = "the most rows an answer holds, a number from 1" },
+    .{ .flag = "--max-response", .field = "max_response", .kind = .size, .what = "the largest answer, a size such as 64MiB" },
+    .{ .flag = "--max-body", .field = "max_body", .kind = .size, .what = "the largest request body, a size such as 1MiB" },
+    .{ .flag = "--connections", .field = "connections", .kind = .count, .what = "the connections served at once, a number from 1" },
+    .{ .flag = "--cache-ttl", .field = "cache_ttl_ms", .kind = .duration, .what = "how long an answer is cached, such as 60s (0 turns the cache off)" },
+    .{ .flag = "--cache-size", .field = "cache_size", .kind = .size, .what = "the response cache's memory, a size such as 256MiB" },
+    .{ .flag = "--scan-cache", .field = "scan_cache", .kind = .size, .what = "the memory each kernel keeps of the files it read, such as 2GiB (needs a basalt newer than 0.17.1)" },
+    .{ .flag = "--log-level", .field = "log_level", .kind = .level, .what = "debug, info, warn or error" },
+};
+
+/// Parses `args` (the command's own, after its name) into `out`; null after a
+/// refusal was written to `err`.
+pub fn parseServe(args: []const []const u8, out: *Serve, err: *std.Io.Writer) !?void {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (!std.mem.startsWith(u8, a, "--")) {
+            if (out.dir != null) {
+                try err.print("error: one folder of SQL files is served, and `{s}` is a second; see `vent help`\n", .{a});
+                return null;
+            }
+            out.dir = a;
+            continue;
+        }
+        const eq = std.mem.indexOfScalar(u8, a, '=');
+        const flag = a[0 .. eq orelse a.len];
+        const spec = for (specs) |s| {
+            if (std.mem.eql(u8, s.flag, flag)) break s;
+        } else {
+            try err.print("error: unknown option `{s}`; see `vent help`\n", .{flag});
+            return null;
+        };
+        const value = if (eq) |e| a[e + 1 ..] else blk: {
+            i += 1;
+            if (i == args.len) {
+                try err.print("error: {s} takes {s}\n", .{ flag, spec.what });
+                return null;
+            }
+            break :blk args[i];
+        };
+        if (!set(out, spec, value)) {
+            try err.print("error: {s} takes {s}, not `{s}`\n", .{ flag, spec.what, value });
+            return null;
+        }
+    }
+}
+
+fn set(out: *Serve, spec: Spec, value: []const u8) bool {
+    inline for (std.meta.fields(Serve)) |f| {
+        if (std.mem.eql(u8, f.name, spec.field)) {
+            const T = f.type;
+            const v: ?T = switch (spec.kind) {
+                .text => if (T == []const u8 or T == ?[]const u8) value else null,
+                .count => if (@typeInfo(T) == .int or (@typeInfo(T) == .optional and @typeInfo(@typeInfo(T).optional.child) == .int)) countOf(T, value) else null,
+                .duration => if (T == u64) units.duration(value) else null,
+                .size => if (T == usize or T == ?usize) if (units.size(value)) |n| @as(?T, @as(usize, @intCast(n))) else null else null,
+                .isolation => if (T == pool.Isolation) std.meta.stringToEnum(pool.Isolation, value) else null,
+                .level => if (T == log.Level) std.meta.stringToEnum(log.Level, value) else null,
+            };
+            if (v) |x| {
+                @field(out, f.name) = x;
+                return true;
+            }
+            return false;
+        }
+    }
+    return false;
+}
+
+fn countOf(comptime T: type, value: []const u8) ?T {
+    const I = switch (@typeInfo(T)) {
+        .optional => |o| o.child,
+        else => T,
+    };
+    const n = std.fmt.parseInt(I, value, 10) catch return null;
+    if (n == 0) return null;
+    return n;
+}
+
+fn parseOk(args: []const []const u8) !Serve {
+    var s = Serve{};
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    (try parseServe(args, &s, &w)) orelse {
+        std.debug.print("{s}", .{w.buffered()});
+        return error.TestUnexpectedRefusal;
+    };
+    return s;
+}
+
+fn parseRefusal(args: []const []const u8) ![]const u8 {
+    var s = Serve{};
+    const S = struct {
+        var buf: [256]u8 = undefined;
+    };
+    var w = std.Io.Writer.fixed(&S.buf);
+    if ((try parseServe(args, &s, &w)) != null) return error.TestExpectedRefusal;
+    return w.buffered();
+}
+
+test "args.parseServe: both spellings, every kind" {
+    const s = try parseOk(&.{ "queries", "--listen", "[::1]:9000", "--kernels=8", "--isolation", "request", "--timeout=2m", "--max-body", "4KiB", "--cache-ttl", "60s", "--kernel-threads", "2", "--log-level=warn" });
+    try std.testing.expectEqualStrings("queries", s.dir.?);
+    try std.testing.expectEqualStrings("[::1]:9000", s.listen);
+    try std.testing.expectEqual(@as(?usize, 8), s.kernels);
+    try std.testing.expectEqual(pool.Isolation.request, s.isolation);
+    try std.testing.expectEqual(@as(u64, 120_000), s.timeout_ms);
+    try std.testing.expectEqual(@as(usize, 4096), s.max_body);
+    try std.testing.expectEqual(@as(u64, 60_000), s.cache_ttl_ms);
+    try std.testing.expectEqual(@as(?u32, 2), s.kernel_threads);
+    try std.testing.expectEqual(log.Level.warn, s.log_level);
+    try std.testing.expectEqual(@as(?usize, null), s.scan_cache);
+    const c = try parseOk(&.{ "q", "--scan-cache", "2GiB" });
+    try std.testing.expectEqual(@as(?usize, 2 << 30), c.scan_cache);
+}
+
+test "args.parseServe: refusals name the flag and what it takes" {
+    try std.testing.expectEqualStrings("error: unknown option `--nope`; see `vent help`\n", try parseRefusal(&.{"--nope"}));
+    try std.testing.expectEqualStrings("error: --kernels takes the most kernels alive at once, a number from 1, not `0`\n", try parseRefusal(&.{ "--kernels", "0" }));
+    try std.testing.expectEqualStrings("error: --timeout takes how long a query may run, such as 30s, not `30`\n", try parseRefusal(&.{"--timeout=30"}));
+    try std.testing.expectEqualStrings("error: --listen takes an address and port, such as 127.0.0.1:8080 or [::1]:8080\n", try parseRefusal(&.{"--listen"}));
+    try std.testing.expectEqualStrings("error: one folder of SQL files is served, and `b` is a second; see `vent help`\n", try parseRefusal(&.{ "a", "b" }));
+}

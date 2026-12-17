@@ -1,0 +1,3 @@
+PARAM s STRING DEFAULT 'abc';
+
+SELECT CAST($s AS INT) AS v;

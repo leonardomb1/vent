@@ -1,0 +1,371 @@
+//! End to end: vent serving tests/e2e/queries over real `basalt kernel`
+//! processes (the binary `VENT_BASALT` names, else `basalt` on the PATH), asked
+//! by a plain HTTP client over loopback. Each test starts its own server on a
+//! free port, with its log sent to /dev/null.
+
+const std = @import("std");
+const vent = @import("vent");
+
+const posix = std.posix;
+const queries = "tests/e2e/queries";
+
+const Opts = struct {
+    timeout_ms: u64 = 10_000,
+    cache_ttl_ms: u64 = 0,
+    per_endpoint: usize = 4,
+    max_total: usize = 4,
+    isolation: vent.pool.Isolation = .query,
+    max_rows: u64 = 100_000,
+};
+
+const Harness = struct {
+    gpa: std.mem.Allocator,
+    basalt: []const u8,
+    cat: vent.catalog.Catalog,
+    pools: vent.pool.Pools,
+    cache: vent.cache.Cache,
+    log: vent.log.Log,
+    app: vent.handler.App,
+    srv: vent.server.Server(vent.handler.App),
+    dirs: [][]const u8,
+    port: u16,
+
+    fn start(gpa: std.mem.Allocator, opts: Opts) !*Harness {
+        const h = try gpa.create(Harness);
+        errdefer gpa.destroy(h);
+        h.gpa = gpa;
+        h.basalt = try findBasalt(gpa);
+        h.cat = try vent.catalog.load(gpa, queries, h.basalt);
+        if (h.cat.fatal()) {
+            for (h.cat.problems) |p| std.debug.print("fixture problem: {s}: {s}\n", .{ p.file, p.msg });
+            return error.FixtureRefused;
+        }
+        h.dirs = try gpa.alloc([]const u8, h.cat.endpoints.len);
+        for (h.cat.endpoints, h.dirs) |ep, *d| d.* = ep.dir;
+        h.pools = try vent.pool.Pools.init(gpa, .{
+            .max_total = opts.max_total,
+            .per_endpoint = opts.per_endpoint,
+            .idle_ms = 60_000,
+            .isolation = opts.isolation,
+            .basalt = h.basalt,
+        }, h.dirs);
+        h.cache = vent.cache.Cache.init(gpa, opts.cache_ttl_ms, 8 << 20);
+        h.log = .{ .fd = try posix.open("/dev/null", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0) };
+        h.app = .{
+            .gpa = gpa,
+            .cat = &h.cat,
+            .pools = &h.pools,
+            .cache = if (opts.cache_ttl_ms > 0) &h.cache else null,
+            .cfg = .{ .timeout_ms = opts.timeout_ms, .cancel_grace_ms = 3000, .max_rows = opts.max_rows },
+            .log = &h.log,
+        };
+        const listener = try vent.server.Listener.open(try std.net.Address.parseIp("127.0.0.1", 0));
+        h.port = listener.address.getPort();
+        h.srv = .{ .gpa = gpa, .listener = listener, .cfg = .{ .workers = 8, .idle_timeout_ms = 2000 }, .handler = &h.app };
+        try h.srv.start();
+        return h;
+    }
+
+    fn stop(h: *Harness) void {
+        h.srv.stop();
+        h.srv.wait();
+        h.srv.listener.close();
+        h.pools.deinit();
+        h.cache.deinit();
+        posix.close(h.log.fd);
+        h.gpa.free(h.dirs);
+        h.cat.deinit();
+        h.gpa.free(h.basalt);
+        h.gpa.destroy(h);
+    }
+
+    fn get(h: *Harness, a: std.mem.Allocator, target: []const u8) !Reply {
+        return h.raw(a, try std.fmt.allocPrint(a, "GET {s} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", .{target}));
+    }
+
+    fn post(h: *Harness, a: std.mem.Allocator, target: []const u8, body: []const u8) !Reply {
+        return h.raw(a, try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ target, body.len, body }));
+    }
+
+    /// Sends `bytes` and reads until the server closes.
+    fn raw(h: *Harness, a: std.mem.Allocator, bytes: []const u8) !Reply {
+        const all = try h.exchange(a, bytes);
+        return Reply.parse(all);
+    }
+
+    fn exchange(h: *Harness, a: std.mem.Allocator, bytes: []const u8) ![]u8 {
+        const s = try std.net.tcpConnectToAddress(try std.net.Address.parseIp("127.0.0.1", h.port));
+        defer s.close();
+        const tv = posix.timeval{ .sec = 30, .usec = 0 };
+        try posix.setsockopt(s.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv));
+        try s.writeAll(bytes);
+        var out: std.ArrayList(u8) = .empty;
+        var buf: [16 << 10]u8 = undefined;
+        while (true) {
+            const n = try posix.read(s.handle, &buf);
+            if (n == 0) break;
+            try out.appendSlice(a, buf[0..n]);
+        }
+        return out.items;
+    }
+};
+
+const Reply = struct {
+    status: u16,
+    head: []const u8,
+    body: []const u8,
+
+    fn parse(all: []const u8) !Reply {
+        const end = std.mem.indexOf(u8, all, "\r\n\r\n") orelse return error.NoHead;
+        if (all.len < 12) return error.NoHead;
+        return .{ .status = try std.fmt.parseInt(u16, all[9..12], 10), .head = all[0..end], .body = all[end + 4 ..] };
+    }
+
+    fn rows(self: Reply) ![]const u8 {
+        const start = std.mem.indexOf(u8, self.body, "\"rows\":[") orelse return error.NoRows;
+        const stop = std.mem.indexOf(u8, self.body, "],\"stats\"") orelse return error.NoRows;
+        return self.body[start + 8 .. stop];
+    }
+
+    fn code(self: Reply, a: std.mem.Allocator) ![]const u8 {
+        const v = try std.json.parseFromSliceLeaky(struct { @"error": struct { code: []const u8, msg: []const u8, status: u16 }, trace_id: []const u8 }, a, self.body, .{});
+        return v.@"error".code;
+    }
+};
+
+fn findBasalt(gpa: std.mem.Allocator) ![]const u8 {
+    if (posix.getenv("VENT_BASALT")) |p| return gpa.dupe(u8, p);
+    var it = std.mem.tokenizeScalar(u8, posix.getenv("PATH") orelse "", ':');
+    while (it.next()) |d| {
+        const cand = try std.fs.path.join(gpa, &.{ d, "basalt" });
+        posix.access(cand, posix.X_OK) catch {
+            gpa.free(cand);
+            continue;
+        };
+        return cand;
+    }
+    std.debug.print("e2e: no basalt binary: set VENT_BASALT or put basalt on the PATH\n", .{});
+    return error.NoBasalt;
+}
+
+const revenue_1995 =
+    "{\"l_shipmode\":\"AIR\",\"revenue\":\"290.00\",\"n\":2}," ++
+    "{\"l_shipmode\":\"MAIL\",\"revenue\":\"25.00\",\"n\":1}," ++
+    "{\"l_shipmode\":\"SHIP\",\"revenue\":\"38.00\",\"n\":1}," ++
+    "{\"l_shipmode\":\"TRUCK\",\"revenue\":\"10.00\",\"n\":1}";
+
+test "e2e: the revenue endpoint answers the hand-computed rows, GET and POST alike" {
+    const h = try Harness.start(std.testing.allocator, .{});
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const g = try h.get(a, "/v1/q/finance/revenue?desde=1995-01-01");
+    try std.testing.expectEqual(@as(u16, 200), g.status);
+    try std.testing.expectEqualStrings(revenue_1995, try g.rows());
+    const p = try h.post(a, "/v1/q/finance/revenue", "{\"params\":{\"desde\":\"1995-01-01\",\"ate\":\"1995-12-31\"}}");
+    try std.testing.expectEqual(@as(u16, 200), p.status);
+    try std.testing.expectEqualStrings(revenue_1995, try p.rows());
+    const narrow = try h.get(a, "/v1/q/finance/revenue?desde=1995-06-01&ate=1995-06-30");
+    try std.testing.expectEqualStrings("{\"l_shipmode\":\"AIR\",\"revenue\":\"200.00\",\"n\":1}", try narrow.rows());
+    try std.testing.expect(std.mem.indexOf(u8, g.head, "Cache-Control: no-store") != null);
+}
+
+test "e2e: params are checked before a kernel sees them" {
+    const h = try Harness.start(std.testing.allocator, .{});
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "/v1/q/finance/revenue", "bad_param" },
+        .{ "/v1/q/finance/revenue?desde=1995-02-30", "bad_param" },
+        .{ "/v1/q/finance/revenue?desde=1995-01-01&evil=1", "bad_param" },
+        .{ "/v1/q/finance/revenue?desde=1995-01-01&desde=1996-01-01", "bad_param" },
+        .{ "/v1/q/finance/revenue?desde=%zz", "bad_request" },
+        .{ "/v1/q/typed?i=1.5", "bad_param" },
+    };
+    for (cases) |c| {
+        const r = try h.get(a, c[0]);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        try std.testing.expectEqualStrings(c[1], try r.code(a));
+    }
+    const typed = try h.post(a, "/v1/q/typed", "{\"params\":{\"i\":41,\"d\":1234567890123456.25,\"b\":true,\"s\":\"a \\\"q\\\" \\u2713\"}}");
+    try std.testing.expectEqual(@as(u16, 200), typed.status);
+    try std.testing.expectEqualStrings("{\"i\":42,\"f\":3,\"d\":\"1234567890123456.25\",\"b\":false,\"s\":\"a \\\"q\\\" ✓\"}", try typed.rows());
+    const dup = try h.post(a, "/v1/q/typed", "{\"params\":{\"i\":1,\"i\":2}}");
+    try std.testing.expectEqual(@as(u16, 400), dup.status);
+    const extra = try h.post(a, "/v1/q/typed", "{\"params\":{\"i\":1},\"sql\":\"DROP\"}");
+    try std.testing.expectEqual(@as(u16, 400), extra.status);
+}
+
+test "e2e: a warm kernel gives each request its own values, never the last one's" {
+    const h = try Harness.start(std.testing.allocator, .{ .per_endpoint = 1 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{ "alice", "bob", "carol", "alice" }) |t| {
+        const r = try h.get(a, try std.fmt.allocPrint(a, "/v1/q/tenant?tenant={s}", .{t}));
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{{\"v\":\"{s}-data\"}}", .{t}), try r.rows());
+    }
+    const hello = try h.get(a, "/v1/q/hello");
+    try std.testing.expectEqualStrings("{\"one\":1,\"name\":\"vent\",\"cents\":250}", try hello.rows());
+}
+
+test "e2e: failures are answered without the kernel's text, and the kernel serves on" {
+    const h = try Harness.start(std.testing.allocator, .{ .per_endpoint = 1, .timeout_ms = 800 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const f = try h.get(a, "/v1/q/fails");
+    try std.testing.expectEqual(@as(u16, 500), f.status);
+    try std.testing.expectEqualStrings("query_failed", try f.code(a));
+    try std.testing.expect(std.mem.indexOf(u8, f.body, "abc") == null);
+    const two = try h.get(a, "/v1/q/two");
+    try std.testing.expectEqualStrings("endpoint_shape", try two.code(a));
+    const slow = try h.get(a, "/v1/q/slow");
+    try std.testing.expectEqual(@as(u16, 504), slow.status);
+    const quick = try h.get(a, "/v1/q/slow?upto=100");
+    try std.testing.expectEqual(@as(u16, 200), quick.status);
+    try std.testing.expectEqualStrings("{\"n\":14}", try quick.rows());
+}
+
+test "e2e: a client that hangs up cancels its run, and the kernel is free at once" {
+    const h = try Harness.start(std.testing.allocator, .{ .per_endpoint = 1, .max_total = 1 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    {
+        const s = try std.net.tcpConnectToAddress(try std.net.Address.parseIp("127.0.0.1", h.port));
+        try s.writeAll("GET /v1/q/slow HTTP/1.1\r\nHost: t\r\n\r\n");
+        std.Thread.sleep(300 * std.time.ns_per_ms);
+        s.close();
+    }
+    const t0 = std.time.milliTimestamp();
+    const r = try h.get(a, "/v1/q/slow?upto=100");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.time.milliTimestamp() - t0 < 3000);
+}
+
+/// The pids of this process's children named `basalt`: its kernels.
+fn kernelPids(a: std.mem.Allocator) ![]posix.pid_t {
+    const me = std.os.linux.getpid();
+    var out: std.ArrayList(posix.pid_t) = .empty;
+    var proc = try std.fs.openDirAbsolute("/proc", .{ .iterate = true });
+    defer proc.close();
+    var it = proc.iterate();
+    while (try it.next()) |e| {
+        const pid = std.fmt.parseInt(posix.pid_t, e.name, 10) catch continue;
+        var buf: [512]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "{d}/stat", .{pid});
+        var sbuf: [1024]u8 = undefined;
+        const stat = proc.readFile(path, &sbuf) catch continue;
+        const close_paren = std.mem.lastIndexOfScalar(u8, stat, ')') orelse continue;
+        if (!std.mem.endsWith(u8, stat[0..close_paren], "(basalt")) continue;
+        var fields = std.mem.tokenizeScalar(u8, stat[close_paren + 2 ..], ' ');
+        _ = fields.next();
+        const ppid = std.fmt.parseInt(posix.pid_t, fields.next() orelse continue, 10) catch continue;
+        if (ppid == me) try out.append(a, pid);
+    }
+    return out.items;
+}
+
+test "e2e: a kernel killed while idle is replaced, not handed to a request" {
+    const h = try Harness.start(std.testing.allocator, .{ .per_endpoint = 1 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    _ = try h.get(a, "/v1/q/hello");
+    const pids = try kernelPids(a);
+    try std.testing.expectEqual(@as(usize, 1), pids.len);
+    try posix.kill(pids[0], posix.SIG.KILL);
+    std.Thread.sleep(100 * std.time.ns_per_ms);
+    const r = try h.get(a, "/v1/q/hello");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+}
+
+test "e2e: a kernel killed mid-run answers 502, and the next request gets a new one" {
+    const h = try Harness.start(std.testing.allocator, .{ .per_endpoint = 1 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Slow = struct {
+        fn call(hh: *Harness, out: *Reply) void {
+            var sa = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer sa.deinit();
+            const r = hh.get(sa.allocator(), "/v1/q/slow") catch return;
+            out.* = .{ .status = r.status, .head = "", .body = "" };
+        }
+    };
+    var slow = Reply{ .status = 0, .head = "", .body = "" };
+    const t = try std.Thread.spawn(.{}, Slow.call, .{ h, &slow });
+    std.Thread.sleep(500 * std.time.ns_per_ms);
+    const pids = try kernelPids(a);
+    try std.testing.expectEqual(@as(usize, 1), pids.len);
+    try posix.kill(pids[0], posix.SIG.KILL);
+    t.join();
+    try std.testing.expectEqual(@as(u16, 502), slow.status);
+    const r = try h.get(a, "/v1/q/slow?upto=100");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+}
+
+test "e2e: the response cache answers a repeat, keyed by the params" {
+    const h = try Harness.start(std.testing.allocator, .{ .cache_ttl_ms = 60_000 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const first = try h.get(a, "/v1/q/finance/revenue?desde=1995-01-01");
+    try std.testing.expect(std.mem.indexOf(u8, first.body, "\"cached\":false") != null);
+    const again = try h.post(a, "/v1/q/finance/revenue", "{\"params\":{\"desde\":\"1995-01-01\"}}");
+    try std.testing.expect(std.mem.indexOf(u8, again.body, "\"cached\":true") != null);
+    try std.testing.expectEqualStrings(revenue_1995, try again.rows());
+    const other = try h.get(a, "/v1/q/finance/revenue?desde=1995-06-01");
+    try std.testing.expect(std.mem.indexOf(u8, other.body, "\"cached\":false") != null);
+}
+
+test "e2e: request isolation starts a fresh kernel per request" {
+    const h = try Harness.start(std.testing.allocator, .{ .isolation = .request });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{ "alice", "bob" }) |t| {
+        const r = try h.get(a, try std.fmt.allocPrint(a, "/v1/q/tenant?tenant={s}", .{t}));
+        try std.testing.expectEqualStrings(try std.fmt.allocPrint(a, "{{\"v\":\"{s}-data\"}}", .{t}), try r.rows());
+    }
+    try std.testing.expectEqual(@as(usize, 0), h.pools.live());
+}
+
+test "e2e: HTTP refusals, routes, and pipelined requests" {
+    const h = try Harness.start(std.testing.allocator, .{});
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const te = try h.raw(a, "POST /v1/q/hello HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+    try std.testing.expectEqual(@as(u16, 501), te.status);
+    const nohost = try h.raw(a, "GET /v1/q/hello HTTP/1.1\r\n\r\n");
+    try std.testing.expectEqual(@as(u16, 400), nohost.status);
+    const lib = try h.get(a, "/v1/q/_lib/money");
+    try std.testing.expectEqual(@as(u16, 404), lib.status);
+    const trav = try h.get(a, "/v1/q/../../etc/passwd");
+    try std.testing.expectEqual(@as(u16, 404), trav.status);
+    const del = try h.raw(a, "DELETE /v1/q/hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    try std.testing.expectEqual(@as(u16, 405), del.status);
+    try std.testing.expect(std.mem.indexOf(u8, del.head, "Allow: GET, POST") != null);
+    const health = try h.get(a, "/healthz");
+    try std.testing.expectEqualStrings("{\"ok\":true}", health.body);
+    const list = try h.get(a, "/v1/q");
+    try std.testing.expect(std.mem.indexOf(u8, list.body, "\"name\":\"finance/revenue\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list.body, "_lib") == null);
+
+    const both = try h.exchange(a, "GET /healthz HTTP/1.1\r\nHost: t\r\n\r\nGET /v1/q/hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    const second = std.mem.indexOf(u8, both[10..], "HTTP/1.1 200 OK") orelse return error.SecondMissing;
+    try std.testing.expect(std.mem.indexOf(u8, both[10 + second ..], "\"name\":\"vent\"") != null);
+}

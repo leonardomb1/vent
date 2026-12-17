@@ -1,0 +1,273 @@
+//! The endpoints: every `.sql` file under the served folder, named by its path
+//! without the extension (`finance/revenue.sql` is `finance/revenue`). A file or
+//! folder whose name starts with `_` or `.` is no endpoint, so a module other
+//! files `@include` stays private. Only regular files are served; a symlink is
+//! skipped, so the folder alone decides what is exposed.
+//!
+//! Loading asks basalt about each file, in a probe kernel started in the file's
+//! folder: `check` for its problems (an error refuses the whole folder, so a
+//! broken endpoint is found at start, not by a client; a transient one, such as
+//! a database that is down, is only reported), then `complete` and `hover` for
+//! the PARAMs it declares, with their types, defaults and doc comments. vent
+//! never parses SQL itself. Files are read once: a change needs a restart.
+
+const std = @import("std");
+const json = @import("../base/json.zig");
+const kernel = @import("../kernel/kernel.zig");
+const protocol = @import("../kernel/protocol.zig");
+
+pub const max_file = 1 << 20;
+const probe_timeout_ms = 60_000;
+
+pub const Param = struct {
+    name: []const u8,
+    type_name: []const u8,
+    default: ?[]const u8,
+    doc: ?[]const u8,
+
+    pub fn required(self: Param) bool {
+        return self.default == null;
+    }
+};
+
+pub const Endpoint = struct {
+    name: []const u8,
+    path: []const u8,
+    dir: []const u8,
+    /// The file's text, already a JSON string for `run` requests.
+    script_json: []const u8,
+    params: []const Param,
+
+    pub fn param(self: *const Endpoint, name: []const u8) ?*const Param {
+        for (self.params) |*p| if (std.mem.eql(u8, p.name, name)) return p;
+        return null;
+    }
+};
+
+pub const Problem = struct {
+    file: []const u8,
+    line: ?u64 = null,
+    col: ?u64 = null,
+    msg: []const u8,
+    fatal: bool,
+};
+
+pub const Catalog = struct {
+    arena: std.heap.ArenaAllocator,
+    root: []const u8,
+    endpoints: []Endpoint,
+    problems: []const Problem,
+
+    pub fn deinit(self: *Catalog) void {
+        self.arena.deinit();
+    }
+
+    /// The index of the endpoint `name`, endpoints being sorted by name.
+    pub fn find(self: *const Catalog, name: []const u8) ?usize {
+        var lo: usize = 0;
+        var hi: usize = self.endpoints.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            switch (std.mem.order(u8, self.endpoints[mid].name, name)) {
+                .eq => return mid,
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        return null;
+    }
+
+    pub fn fatal(self: *const Catalog) bool {
+        for (self.problems) |p| if (p.fatal) return true;
+        return false;
+    }
+
+    /// Every endpoint and its params as JSON: what `GET /v1/q` answers.
+    pub fn writeList(self: *const Catalog, w: *std.Io.Writer) !void {
+        try w.writeAll("{\"endpoints\":[");
+        for (self.endpoints, 0..) |ep, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.writeAll("{\"name\":");
+            try json.string(w, ep.name);
+            try w.writeAll(",\"params\":[");
+            for (ep.params, 0..) |p, j| {
+                if (j > 0) try w.writeByte(',');
+                try w.writeAll("{\"name\":");
+                try json.string(w, p.name);
+                try w.writeAll(",\"type\":");
+                try json.string(w, p.type_name);
+                try w.print(",\"required\":{}", .{p.required()});
+                if (p.default) |d| {
+                    try w.writeAll(",\"default\":");
+                    try json.string(w, d);
+                }
+                if (p.doc) |d| {
+                    try w.writeAll(",\"doc\":");
+                    try json.string(w, d);
+                }
+                try w.writeByte('}');
+            }
+            try w.writeAll("]}");
+        }
+        try w.writeAll("]}");
+    }
+};
+
+/// Loads every endpoint under `root`, asking `basalt` about each file.
+pub fn load(gpa: std.mem.Allocator, root_path: []const u8, basalt: []const u8) !Catalog {
+    var cat = Catalog{ .arena = .init(gpa), .root = "", .endpoints = &.{}, .problems = &.{} };
+    errdefer cat.deinit();
+    const a = cat.arena.allocator();
+    cat.root = try std.fs.cwd().realpathAlloc(a, root_path);
+    var root = try std.fs.openDirAbsolute(cat.root, .{ .iterate = true });
+    defer root.close();
+
+    var problems: std.ArrayList(Problem) = .empty;
+    var files: std.ArrayList([]const u8) = .empty;
+    var walker = try root.walk(gpa);
+    defer walker.deinit();
+    while (try walker.next()) |entry| {
+        if (hidden(entry.path)) continue;
+        if (!std.mem.endsWith(u8, entry.basename, ".sql")) continue;
+        const rel = try a.dupe(u8, entry.path);
+        std.mem.replaceScalar(u8, rel, std.fs.path.sep, '/');
+        if (entry.kind != .file) {
+            try problems.append(a, .{ .file = rel, .msg = "skipped: only regular files are served, not symlinks", .fatal = false });
+            continue;
+        }
+        const name = rel[0 .. rel.len - ".sql".len];
+        if (!validName(name)) {
+            try problems.append(a, .{ .file = rel, .msg = "an endpoint name takes letters, digits, `-` and `_` in each folder and file name; rename the file", .fatal = true });
+            continue;
+        }
+        try files.append(a, rel);
+    }
+    std.mem.sort([]const u8, files.items, {}, lessStr);
+
+    var eps: std.ArrayList(Endpoint) = .empty;
+    var probes = std.StringHashMap(*kernel.Kernel).init(gpa);
+    defer {
+        var it = probes.valueIterator();
+        while (it.next()) |k| k.*.close(2000);
+        probes.deinit();
+    }
+    for (files.items) |rel| {
+        const path = try std.fs.path.join(a, &.{ cat.root, rel });
+        const dir = std.fs.path.dirname(path) orelse cat.root;
+        const text = root.readFileAlloc(a, rel, max_file) catch |e| {
+            try problems.append(a, .{ .file = rel, .msg = if (e == error.FileTooBig) "larger than 1 MiB" else @errorName(e), .fatal = true });
+            continue;
+        };
+        const gop = try probes.getOrPut(dir);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = kernel.Kernel.spawn(gpa, .{ .basalt = basalt, .cwd = dir }) catch |e| {
+                _ = probes.remove(dir);
+                try problems.append(a, .{ .file = rel, .msg = try std.fmt.allocPrint(a, "cannot start `{s} kernel`: {s}", .{ basalt, @errorName(e) }), .fatal = true });
+                continue;
+            };
+        }
+        const probe = gop.value_ptr.*;
+        const ep = probeFile(a, probe, rel, path, dir, text, &problems) catch |e| {
+            try problems.append(a, .{ .file = rel, .msg = try std.fmt.allocPrint(a, "the kernel's answer could not be read: {s}", .{@errorName(e)}), .fatal = true });
+            continue;
+        } orelse continue;
+        try eps.append(a, ep);
+    }
+    std.mem.sort(Endpoint, eps.items, {}, lessEndpoint);
+    cat.endpoints = eps.items;
+    cat.problems = problems.items;
+    return cat;
+}
+
+fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, rel: []const u8, path: []const u8, dir: []const u8, text: []const u8, problems: *std.ArrayList(Problem)) !?Endpoint {
+    const chk = try probe.ask(a, "check", text, null, probe_timeout_ms) orelse {
+        try problems.append(a, .{ .file = rel, .msg = "the probe kernel did not answer `check`", .fatal = true });
+        return null;
+    };
+    const st = try protocol.parse(protocol.Status, a, chk);
+    var bad = false;
+    for (st.diagnostics orelse &.{}) |d| {
+        if (!std.mem.eql(u8, d.level, "error")) continue;
+        const transient = d.class != null and std.mem.eql(u8, d.class.?, "transient");
+        const where = if (d.file != null and !std.mem.eql(u8, d.file.?, "script")) try std.fmt.allocPrint(a, "{s} (included from {s})", .{ d.file.?, rel }) else rel;
+        try problems.append(a, .{ .file = where, .line = d.line, .col = d.col, .msg = d.msg, .fatal = !transient });
+        if (!transient) bad = true;
+    }
+    if (bad) return null;
+
+    const probe_text = try std.mem.concat(a, u8, &.{ text, "\n;\nSELECT $" });
+    const cl = try probe.ask(a, "complete", probe_text, probe_text.len, probe_timeout_ms) orelse {
+        try problems.append(a, .{ .file = rel, .msg = "the probe kernel did not answer `complete`", .fatal = true });
+        return null;
+    };
+    const cs = try protocol.parse(protocol.Status, a, cl);
+    var params: std.ArrayList(Param) = .empty;
+    for (if (cs.complete) |c| c.items else &.{}) |item| {
+        if (!std.mem.eql(u8, item.kind, "param") or item.text.len < 2 or item.text[0] != '$') continue;
+        const ht = try std.mem.concat(a, u8, &.{ text, "\n;\nSELECT ", item.text, ";" });
+        const hl = try probe.ask(a, "hover", ht, ht.len - 2, probe_timeout_ms) orelse continue;
+        const hs = try protocol.parse(protocol.Status, a, hl);
+        const h = hs.hover orelse continue;
+        if (h.kind == null or !std.mem.eql(u8, h.kind.?, "param")) continue;
+        try params.append(a, .{
+            .name = h.name orelse item.text[1..],
+            .type_name = h.type orelse "string",
+            .default = h.default,
+            .doc = h.doc,
+        });
+    }
+    std.mem.sort(Param, params.items, {}, lessParam);
+    return .{
+        .name = rel[0 .. rel.len - ".sql".len],
+        .path = path,
+        .dir = dir,
+        .script_json = try json.allocString(a, text),
+        .params = params.items,
+    };
+}
+
+fn hidden(path: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, path, "/\\");
+    while (it.next()) |seg| if (seg[0] == '.' or seg[0] == '_') return true;
+    return false;
+}
+
+/// Letters, digits, `-` and `_` per segment, segments joined by `/`.
+pub fn validName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    var it = std.mem.splitScalar(u8, name, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0) return false;
+        for (seg) |c| if (!(std.ascii.isAlphanumeric(c) or c == '-' or c == '_')) return false;
+    }
+    return true;
+}
+
+fn lessStr(_: void, x: []const u8, y: []const u8) bool {
+    return std.mem.order(u8, x, y) == .lt;
+}
+
+fn lessEndpoint(_: void, x: Endpoint, y: Endpoint) bool {
+    return std.mem.order(u8, x.name, y.name) == .lt;
+}
+
+fn lessParam(_: void, x: Param, y: Param) bool {
+    return std.mem.order(u8, x.name, y.name) == .lt;
+}
+
+test "catalog.validName: segments of letters, digits, - and _" {
+    try std.testing.expect(validName("finance/revenue_by-mode"));
+    try std.testing.expect(validName("a1"));
+    try std.testing.expect(!validName(""));
+    try std.testing.expect(!validName("a//b"));
+    try std.testing.expect(!validName("a b"));
+    try std.testing.expect(!validName("../etc/passwd"));
+    try std.testing.expect(!validName("a.b"));
+}
+
+test "catalog.hidden: a dot or underscore segment hides the file" {
+    try std.testing.expect(hidden("_lib/x.sql"));
+    try std.testing.expect(hidden("a/.git/x.sql"));
+    try std.testing.expect(hidden("a/_private.sql"));
+    try std.testing.expect(!hidden("a/b.sql"));
+}

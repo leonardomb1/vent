@@ -1,0 +1,146 @@
+//! What vent reads in and writes to the kernel protocol (basalt's
+//! `docs/tools/kernel.md`): the requests as NDJSON lines, and the header frames
+//! decoded with unknown fields ignored, as the protocol asks of a frontend.
+
+const std = @import("std");
+const json = @import("../base/json.zig");
+
+pub const ErrorInfo = struct {
+    msg: []const u8 = "",
+    transient: bool = false,
+};
+
+pub const Diagnostic = struct {
+    level: []const u8 = "",
+    msg: []const u8 = "",
+    file: ?[]const u8 = null,
+    line: ?u64 = null,
+    col: ?u64 = null,
+    class: ?[]const u8 = null,
+};
+
+pub const Item = struct {
+    text: []const u8 = "",
+    kind: []const u8 = "",
+};
+
+pub const Complete = struct {
+    items: []const Item = &.{},
+};
+
+pub const Hover = struct {
+    kind: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    signature: ?[]const u8 = null,
+    type: ?[]const u8 = null,
+    doc: ?[]const u8 = null,
+    default: ?[]const u8 = null,
+};
+
+/// The frame types vent tells apart; the rest (`progress`, `load`) it skips.
+pub const Kind = enum { result, status, other };
+
+pub const Head = struct {
+    type: []const u8 = "",
+    id: ?[]const u8 = null,
+};
+
+pub const Result = struct {
+    statement: u64 = 0,
+    kind: []const u8 = "",
+    rows: u64 = 0,
+    truncated: bool = false,
+};
+
+/// What a kernel started with `--scan-cache` reports on each run: `hits` and
+/// `misses` are this script's reads, `bytes` and `entries` what the cache holds
+/// after it.
+pub const ScanCache = struct {
+    hits: u64 = 0,
+    misses: u64 = 0,
+    bytes: u64 = 0,
+    entries: u64 = 0,
+};
+
+pub const Status = struct {
+    id: ?[]const u8 = null,
+    ok: bool = false,
+    cancelled: bool = false,
+    truncated: bool = false,
+    elapsed_ms: ?u64 = null,
+    rows_read: ?u64 = null,
+    @"error": ?ErrorInfo = null,
+    diagnostics: ?[]const Diagnostic = null,
+    complete: ?Complete = null,
+    hover: ?Hover = null,
+    scan_cache: ?ScanCache = null,
+};
+
+const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+
+pub fn kindOf(arena: std.mem.Allocator, line: []const u8) !Kind {
+    const h = try std.json.parseFromSliceLeaky(Head, arena, line, opts);
+    if (std.mem.eql(u8, h.type, "result")) return .result;
+    if (std.mem.eql(u8, h.type, "status")) return .status;
+    return .other;
+}
+
+pub fn parse(comptime T: type, arena: std.mem.Allocator, line: []const u8) !T {
+    return std.json.parseFromSliceLeaky(T, arena, line, opts);
+}
+
+/// A `run` request: `script_json` is the script already as a JSON string, and
+/// `params_json` the params object.
+pub fn writeRun(w: *std.Io.Writer, id: u64, script_json: []const u8, params_json: []const u8, max_rows: u64) !void {
+    try w.print("{{\"op\":\"run\",\"id\":\"{d}\",\"format\":\"json\",\"max_rows\":{d},\"params\":{s},\"script\":{s}}}\n", .{ id, max_rows, params_json, script_json });
+}
+
+pub fn writeCancel(w: *std.Io.Writer, id: u64) !void {
+    try w.print("{{\"op\":\"cancel\",\"id\":\"{d}\"}}\n", .{id});
+}
+
+/// A `check`, `complete` or `hover` request over `script`; `pos` for the last two.
+pub fn writeAsk(w: *std.Io.Writer, op: []const u8, id: u64, script: []const u8, pos: ?usize) !void {
+    try w.print("{{\"op\":\"{s}\",\"id\":\"{d}\"", .{ op, id });
+    if (pos) |p| try w.print(",\"pos\":{d}", .{p});
+    try w.writeAll(",\"script\":");
+    try json.string(w, script);
+    try w.writeAll("}\n");
+}
+
+test "protocol: requests are one JSON line each" {
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeRun(&w, 7, "\"SELECT 1;\"", "{\"a\":1}", 100);
+    try writeCancel(&w, 7);
+    try writeAsk(&w, "hover", 8, "SELECT \"x\";", 3);
+    var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
+    var n: usize = 0;
+    while (lines.next()) |l| {
+        if (l.len == 0) continue;
+        const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, l, .{});
+        v.deinit();
+        n += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), n);
+}
+
+test "protocol: a status frame decodes with its error, unknown fields ignored" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const line = "{\"type\":\"status\",\"id\":\"r1\",\"ok\":false,\"cancelled\":false,\"truncated\":false,\"elapsed_ms\":0,\"declared\":[{\"kind\":\"param\",\"name\":\"desde\"}],\"results\":[],\"error\":{\"msg\":\"boom\",\"transient\":true}}";
+    try std.testing.expectEqual(Kind.status, try kindOf(ar.allocator(), line));
+    const s = try parse(Status, ar.allocator(), line);
+    try std.testing.expect(!s.ok);
+    try std.testing.expectEqualStrings("boom", s.@"error".?.msg);
+    try std.testing.expect(s.@"error".?.transient);
+}
+
+test "protocol: a hover with a null type and a default" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const s = try parse(Status, ar.allocator(), "{\"type\":\"status\",\"id\":\"h\",\"ok\":true,\"hover\":{\"start\":1,\"kind\":\"param\",\"name\":\"ate\",\"type\":\"date\",\"doc\":null,\"default\":\"'1999-01-01'\"}}");
+    try std.testing.expectEqualStrings("ate", s.hover.?.name.?);
+    try std.testing.expect(s.hover.?.doc == null);
+    try std.testing.expectEqualStrings("'1999-01-01'", s.hover.?.default.?);
+}
