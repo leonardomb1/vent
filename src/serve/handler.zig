@@ -588,11 +588,11 @@ fn redact(a: std.mem.Allocator, msg: []const u8, bound: []const u8, refused: ?[]
         if (val.len == 0 or (val.len < 3 and !named)) continue;
         values.append(a, val) catch return withheld;
     }
-    std.mem.sort([]const u8, values.items, {}, struct {
-        fn longer(_: void, x: []const u8, y: []const u8) bool {
-            return x.len > y.len;
-        }
-    }.longer);
+    const vs = values.items;
+    for (1..vs.len) |i| {
+        var j = i;
+        while (j > 0 and vs[j - 1].len < vs[j].len) : (j -= 1) std.mem.swap([]const u8, &vs[j - 1], &vs[j]);
+    }
     const keep = if (refused) |r| "PARAM `".len + r.len + 2 else 0;
     var tail = msg[@min(keep, msg.len)..];
     for (values.items) |val| tail = std.mem.replaceOwned(u8, a, tail, val, "…") catch return withheld;
