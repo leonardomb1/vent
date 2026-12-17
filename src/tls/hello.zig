@@ -188,8 +188,9 @@ pub fn parse(body: []const u8) Error!Hello {
         }
         if (!e.done()) return error.Decode;
     }
-    var shared = share_seen.iterator(.{});
-    while (shared.next()) |g| if (!h.offersGroup(@intCast(g))) return error.IllegalParameter;
+    var gs = wire.Reader{ .buf = h.groups };
+    while (!gs.done()) share_seen.unset(gs.int(u16) catch break);
+    if (share_seen.count() != 0) return error.IllegalParameter;
     fixed.final(&h.fixed);
     return h;
 }
@@ -321,4 +322,32 @@ test "hello.parse: every share counts, and one for a group the client does not l
     try std.testing.expectEqual(@as(usize, 2), h.share_count);
     try std.testing.expectEqual(@as(usize, 1), h.n_shares);
     try std.testing.expectError(error.IllegalParameter, parse(helloWith(&buf, &.{0}, &(versions ++ groups ++ [_]u8{ 0, 51, 0, 14, 0, 12, 0x40, 0x00, 0, 2, 9, 9, 0, 0x1d, 0, 2, 7, 7 }))));
+}
+
+test "hello.parse: thousands of groups and shares are checked in one pass each" {
+    const gpa = std.testing.allocator;
+    const n_groups = 20000;
+    const n_shares = 4500;
+    const exts = try gpa.alloc(u8, 7 + 6 + 2 * n_groups + 6 + 5 * n_shares);
+    defer gpa.free(exts);
+    var w = wire.Writer{ .buf = exts };
+    try w.put(&.{ 0, 43, 0, 3, 2, 3, 4 });
+    try w.int(u16, 10);
+    try w.int(u16, @intCast(2 + 2 * n_groups));
+    try w.int(u16, @intCast(2 * n_groups));
+    for (0..n_groups) |i| try w.int(u16, @intCast(0x8000 + i));
+    try w.int(u16, 51);
+    try w.int(u16, @intCast(2 + 5 * n_shares));
+    try w.int(u16, @intCast(5 * n_shares));
+    for (0..n_shares) |i| {
+        try w.int(u16, @intCast(0x8000 + n_groups - 1 - i));
+        try w.put(&.{ 0, 1, 7 });
+    }
+    const body = try gpa.alloc(u8, w.written().len + 64);
+    defer gpa.free(body);
+    const t0 = std.time.milliTimestamp();
+    const h = try parse(helloWith(body, &.{0}, w.written()));
+    const ms = std.time.milliTimestamp() - t0;
+    try std.testing.expectEqual(@as(usize, n_shares), h.share_count);
+    try std.testing.expect(ms < 200);
 }
