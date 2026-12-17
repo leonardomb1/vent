@@ -187,10 +187,14 @@ pub const Metrics = struct {
         if (self.conns) |c| {
             try head(w, "vent_connections_open", "gauge", "Client connections being served");
             try w.print("vent_connections_open {d}\n", .{c.open.load(.monotonic)});
-            try head(w, "vent_connection_slots", "gauge", "Connections served at once (--connections); more wait in the listen backlog");
+            try head(w, "vent_connection_slots", "gauge", "Requests served at once (--connections, the worker threads)");
             try w.print("vent_connection_slots {d}\n", .{self.slots});
             try head(w, "vent_connections_accepted_total", "counter", "Client connections accepted");
             try w.print("vent_connections_accepted_total {d}\n", .{c.accepted.load(.monotonic)});
+            try head(w, "vent_connections_idle", "gauge", "Connections waiting for their first or next request, held by no worker");
+            try w.print("vent_connections_idle {d}\n", .{c.idle.load(.monotonic)});
+            try head(w, "vent_connections_refused_total", "counter", "Connections closed at accept, by the limit they passed");
+            try w.print("vent_connections_refused_total{{reason=\"max_connections\"}} {d}\nvent_connections_refused_total{{reason=\"per_ip\"}} {d}\nvent_connections_refused_total{{reason=\"per_ip_rate\"}} {d}\n", .{ c.refused_full.load(.monotonic), c.refused_per_ip.load(.monotonic), c.refused_rate.load(.monotonic) });
         }
 
         try head(w, "vent_tls_handshakes_total", "counter", "TLS handshakes finished, by key exchange group and cipher suite");

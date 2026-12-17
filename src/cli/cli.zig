@@ -270,6 +270,18 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     } else null;
     const cpus = std.Thread.getCpuCount() catch 4;
     const max_total = opts.kernels orelse cpus;
+    const fds = raiseFdLimit();
+    const others = fd_reserve + fds_per_kernel * max_total;
+    const room = if (fds > others) fds - others else 0;
+    if (opts.max_connections) |m| if (m > room) {
+        try err.print("error: --max-connections {d} needs about {d} open files and this process may hold {d}; lower it, or raise the limit (ulimit -n)\n", .{ m, m + others, fds });
+        return 2;
+    };
+    const max_conns = opts.max_connections orelse @min(default_max_connections, room);
+    if (max_conns < 16) {
+        try err.print("error: this process may hold {d} open files, too few to serve with {d} kernels; raise the limit (ulimit -n)\n", .{ fds, max_total });
+        return 2;
+    }
     const dirs = try arena.allocator().alloc([]const u8, cat.endpoints.len);
     for (cat.endpoints, dirs) |ep, *d| d.* = ep.dir;
     var pools = try pool.Pools.init(gpa, .{
@@ -334,7 +346,14 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     var srv = server.Server(handler.App){
         .gpa = gpa,
         .listener = listener,
-        .cfg = .{ .workers = opts.connections, .max_body = opts.max_body, .tls = if (https) &tls_cfg else null },
+        .cfg = .{
+            .workers = opts.connections,
+            .max_body = opts.max_body,
+            .tls = if (https) &tls_cfg else null,
+            .max_connections = max_conns,
+            .per_ip = @intCast(@min(opts.per_ip, std.math.maxInt(u32))),
+            .accept_rate = @intCast(@min(opts.per_ip_rate, std.math.maxInt(u32))),
+        },
         .handler = &app,
     };
     mets.conns = &srv.stats;
@@ -375,6 +394,8 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         .str("scheme", if (https) "https" else "http")
         .str("auth", if (keys != null) "keys" else if (opts.public) "public" else "none on loopback");
     if (keys) |k| _ = started.int("callers", k.callers.len).flag("client_certificates", opts.tls_client_ca != null);
+    _ = started.int("max_connections", max_conns).int("per_ip", opts.per_ip).int("per_ip_rate", opts.per_ip_rate);
+    if (opts.max_connections == null and max_conns < default_max_connections) _ = started.str("note", "max_connections lowered to fit the open-file limit");
     if (opts.metrics_listen) |m| _ = started.str("metrics", m);
     if (opts.otlp_endpoint) |u| _ = started.str("otlp_endpoint", u).str("service_instance_id", &instance_hex);
     if (opts.log_file) |f| _ = started.str("log_file", f);
@@ -412,6 +433,24 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     }
     if (tracer) |*t| t.stop();
     return 0;
+}
+
+/// Files vent holds besides connections and kernels (listeners, logs, epoll),
+/// the pipes it holds of each kernel, and the connections it holds by default
+/// when the file limit allows.
+const fd_reserve = 64;
+const fds_per_kernel = 4;
+const default_max_connections = 4096;
+
+/// Raises the open-file limit to its hard limit; the limit now in force.
+fn raiseFdLimit() usize {
+    var lim = std.posix.getrlimit(.NOFILE) catch return 1024;
+    if (lim.cur < lim.max) {
+        lim.cur = lim.max;
+        std.posix.setrlimit(.NOFILE, lim) catch {};
+        lim = std.posix.getrlimit(.NOFILE) catch return 1024;
+    }
+    return @intCast(@min(lim.cur, std.math.maxInt(u32)));
 }
 
 /// Logs when sending traces starts failing and when it works again.

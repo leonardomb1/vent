@@ -130,8 +130,9 @@ address, in plain HTTP as exporters do; keep it on loopback or behind a firewall
   endpoint), `vent_rows_total`, response-cache and scan-cache hits and misses.
 - **Kernels:** busy and idle by endpoint, requests waiting, kernels started and
   lost, the limit, and the kernels' resident memory together.
-- **Connections and TLS:** connections open, accepted and the slots for them;
-  handshakes by group and suite, failures by the alert sent.
+- **Connections and TLS:** connections open, idle, accepted, refused by limit,
+  and the workers for them; handshakes by group and suite, failures by the alert
+  sent.
 - **Process:** start time, memory, CPU, open files, version; SIGHUP reloads by
   result; OTLP spans exported and dropped.
 
@@ -250,9 +251,18 @@ public CAs do not take them yet.
 - The TLS record layer refuses what RFC 8446 forbids at each step (a plaintext
   record after the keys, a handshake message across a key change, an oversized
   record, a run of empty records) with the matching alert.
-
-Planned: OpenTelemetry traces, Prometheus metrics and log rotation; epoll for
-idle and handshaking connections with per-IP limits.
+- **Connections that wait cost no worker.** One epoll thread holds every
+  connection that is not being served: a new one until its first bytes, an idle
+  one between requests (an idle TLS connection keeps only its keys, under 1 KiB).
+  `--connections` (64) is the requests served at once; `--max-connections` (4096,
+  lowered to fit the open-file limit, which vent raises to its hard limit) the
+  connections open at once.
+- **Per address** (an IPv6 /64 counts as one; loopback is exempt): at most
+  `--per-ip` (32) connections and `--per-ip-rate` (20) new ones a second, twice
+  that at once. A connection past a limit is closed at accept, unanswered, and
+  counted in `vent_connections_refused_total`. At most half the workers
+  handshake at once, so a flood of handshakes leaves workers for the clients
+  already in.
 
 ## Development
 

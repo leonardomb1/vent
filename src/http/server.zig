@@ -1,7 +1,17 @@
-//! The HTTP/1.1 server: one listening socket and a fixed set of worker threads,
-//! each accepting and serving one connection at a time (keep-alive, pipelined
-//! requests in order). A fixed set keeps threads, memory and descriptors bounded;
-//! a connection past it waits in the listen backlog.
+//! The HTTP/1.1 server: one listening socket, one poller thread, and a fixed set
+//! of worker threads that serve requests (keep-alive, pipelined requests in
+//! order). The poller holds, in epoll, every connection no worker needs: a new
+//! one until its first bytes arrive, an idle one between requests. A worker gets
+//! a connection only once it has something to read, and gives it back once its
+//! answer is sent and nothing more waits, an idle TLS connection keeping only
+//! its keys (`tls.Saved`), so connections that wait cost no worker.
+//!
+//! Limits, checked at accept, where refusing costs least: `max_connections`
+//! open at once; `per_ip` per address (an IPv6 /64 counts as one) and
+//! `accept_rate` new connections a second per address, twice that at once,
+//! loopback exempt unless `exempt_loopback` is off. A refused connection is
+//! closed unanswered. At most half the workers handshake at once, so a flood of
+//! handshakes leaves workers for the clients already in.
 //!
 //! Every read has a deadline: a request head must arrive whole within
 //! `head_timeout_ms` of its first byte, so a client dripping bytes is cut; an
@@ -34,12 +44,26 @@ pub const Config = struct {
     body_timeout_ms: u32 = 30_000,
     write_timeout_ms: u32 = 30_000,
     tls: ?*tls.Config = null,
+    max_connections: usize = 4096,
+    /// How long a worker waits for the next request after an answer before it
+    /// gives the connection back to the poller: a client that asks again at once
+    /// is served without the round trip through epoll, one that does not costs
+    /// the worker no more than this.
+    linger_ms: u32 = 1,
+    per_ip: u32 = 32,
+    accept_rate: u32 = 20,
+    exempt_loopback: bool = true,
 };
 
-/// Connections accepted and served now, which /metrics reads.
+/// Connections accepted, open, idle in the poller, and refused by each limit,
+/// which /metrics reads.
 pub const Stats = struct {
     accepted: std.atomic.Value(u64) = .init(0),
     open: std.atomic.Value(u64) = .init(0),
+    idle: std.atomic.Value(u64) = .init(0),
+    refused_full: std.atomic.Value(u64) = .init(0),
+    refused_per_ip: std.atomic.Value(u64) = .init(0),
+    refused_rate: std.atomic.Value(u64) = .init(0),
 };
 
 /// How long one poll waits before the loop looks at `stopping` again.
@@ -178,17 +202,42 @@ pub fn Server(comptime H: type) type {
         handler: *H,
         stopping: std.atomic.Value(bool) = .init(false),
         threads: []std.Thread = &.{},
+        poller: ?std.Thread = null,
         stats: Stats = .{},
+        epfd: posix.fd_t = -1,
+        wake_fd: posix.fd_t = -1,
+        entries: []Entry = &.{},
+        slots: Slots = .{},
+        ips: Ips = .{},
+        q: Queue = .{},
 
-        /// Starts the workers on an open listener.
+        /// Starts the poller and the workers on an open listener.
         pub fn start(self: *Self) !void {
+            const flags = try posix.fcntl(self.listener.fd, posix.F.GETFL, 0);
+            _ = try posix.fcntl(self.listener.fd, posix.F.SETFL, flags | @as(usize, 1 << @bitOffsetOf(posix.O, "NONBLOCK")));
+            self.entries = try self.gpa.alloc(Entry, self.cfg.max_connections);
+            errdefer self.gpa.free(self.entries);
+            for (self.entries, 0..) |*e, i| e.* = .{ .next = @intCast(i + 1) };
+            self.slots = .{ .free = 0 };
+            try self.q.init(self.gpa, self.cfg.max_connections, if (self.cfg.tls != null) @max(1, self.cfg.workers / 2) else std.math.maxInt(usize));
+            errdefer self.q.deinit(self.gpa);
+            self.epfd = try posix.epoll_create1(linux.EPOLL.CLOEXEC);
+            errdefer posix.close(self.epfd);
+            self.wake_fd = try posix.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+            errdefer posix.close(self.wake_fd);
+            try self.watch(.ADD, self.listener.fd, tag_listener, linux.EPOLL.IN);
+            try self.watch(.ADD, self.wake_fd, tag_wake, linux.EPOLL.IN);
             self.threads = try self.gpa.alloc(std.Thread, self.cfg.workers);
             var started: usize = 0;
             errdefer {
                 self.stop();
                 for (self.threads[0..started]) |t| t.join();
+                if (self.poller) |p| p.join();
+                self.poller = null;
                 self.gpa.free(self.threads);
+                self.threads = &.{};
             }
+            self.poller = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, pollLoop, .{self});
             while (started < self.threads.len) : (started += 1) {
                 self.threads[started] = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, worker, .{self});
             }
@@ -197,18 +246,184 @@ pub fn Server(comptime H: type) type {
         /// Stops accepting; connections finish the request they are serving.
         pub fn stop(self: *Self) void {
             self.stopping.store(true, .release);
-            posix.shutdown(self.listener.fd, .both) catch {};
+            self.wake();
+            self.q.mu.lock();
+            self.q.cond.broadcast();
+            self.q.mu.unlock();
         }
 
-        /// Waits for every worker to end, after `stop`.
+        /// Waits for the poller and every worker to end, after `stop`, then closes
+        /// the connections still open.
         pub fn wait(self: *Self) void {
+            if (self.poller) |p| p.join();
+            self.poller = null;
             for (self.threads) |t| t.join();
             self.gpa.free(self.threads);
             self.threads = &.{};
+            for (self.entries, 0..) |*e, i| if (e.fd >= 0) self.close(@intCast(i));
+            self.q.deinit(self.gpa);
+            self.ips.deinit(self.gpa);
+            self.gpa.free(self.entries);
+            self.entries = &.{};
+            posix.close(self.epfd);
+            posix.close(self.wake_fd);
+            self.epfd = -1;
+            self.wake_fd = -1;
         }
 
         fn stopped(self: *Self) bool {
             return self.stopping.load(.acquire);
+        }
+
+        fn wake(self: *Self) void {
+            if (self.wake_fd < 0) return;
+            _ = posix.write(self.wake_fd, &std.mem.toBytes(@as(u64, 1))) catch {};
+        }
+
+        fn watch(self: *Self, op: enum { ADD, MOD }, fd: posix.fd_t, tag: u64, events: u32) !void {
+            var ev = linux.epoll_event{ .events = events, .data = .{ .u64 = tag } };
+            try posix.epoll_ctl(self.epfd, if (op == .ADD) linux.EPOLL.CTL_ADD else linux.EPOLL.CTL_MOD, fd, &ev);
+        }
+
+        /// Waits in epoll on the listener and on every connection no worker holds:
+        /// a new one until its first bytes, an idle one until its next request.
+        /// Each that becomes readable goes to the workers; each past its deadline
+        /// is closed.
+        fn pollLoop(self: *Self) void {
+            var evs: [128]linux.epoll_event = undefined;
+            var last_sweep = clock.ms();
+            var paused_until: ?i64 = null;
+            while (!self.stopped()) {
+                const n = posix.epoll_wait(self.epfd, &evs, sweep_ms);
+                const now = clock.ms();
+                for (evs[0..n]) |ev| switch (ev.data.u64) {
+                    tag_listener => if (!self.acceptAll(now)) {
+                        _ = posix.epoll_ctl(self.epfd, linux.EPOLL.CTL_DEL, self.listener.fd, null) catch {};
+                        paused_until = now + 50;
+                    },
+                    tag_wake => {
+                        var b: [8]u8 = undefined;
+                        _ = posix.read(self.wake_fd, &b) catch {};
+                    },
+                    else => |v| self.ready(@intCast(v - tag_base)),
+                };
+                self.takeBack(now);
+                if (now - last_sweep >= sweep_ms) {
+                    last_sweep = now;
+                    self.sweep(now);
+                    self.ips.prune(now, self.cfg.accept_rate);
+                    if (paused_until) |p| if (now >= p) {
+                        self.watch(.ADD, self.listener.fd, tag_listener, linux.EPOLL.IN) catch {};
+                        paused_until = null;
+                    };
+                }
+            }
+        }
+
+        /// Accepts every waiting connection the limits let in; false when the
+        /// process is out of descriptors, so the poller pauses accepting.
+        fn acceptAll(self: *Self, now: i64) bool {
+            while (true) {
+                var addr: posix.sockaddr.storage = undefined;
+                var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+                const fd = posix.accept(self.listener.fd, @ptrCast(&addr), &len, posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK) catch |e| switch (e) {
+                    error.WouldBlock => return true,
+                    error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => return false,
+                    else => return true,
+                };
+                _ = self.stats.accepted.fetchAdd(1, .monotonic);
+                const key = ipKey(&addr, self.cfg.exempt_loopback);
+                if (self.stats.open.load(.monotonic) >= self.cfg.max_connections) {
+                    _ = self.stats.refused_full.fetchAdd(1, .monotonic);
+                    posix.close(fd);
+                    continue;
+                }
+                if (key) |k| switch (self.ips.admit(self.gpa, k, now, self.cfg.per_ip, self.cfg.accept_rate, self.cfg.max_connections)) {
+                    .ok => {},
+                    .per_ip => {
+                        _ = self.stats.refused_per_ip.fetchAdd(1, .monotonic);
+                        posix.close(fd);
+                        continue;
+                    },
+                    .rate => {
+                        _ = self.stats.refused_rate.fetchAdd(1, .monotonic);
+                        posix.close(fd);
+                        continue;
+                    },
+                    .full => {
+                        _ = self.stats.refused_full.fetchAdd(1, .monotonic);
+                        posix.close(fd);
+                        continue;
+                    },
+                };
+                const i = self.slots.take(self.entries) orelse {
+                    if (key) |k| self.ips.leave(k);
+                    _ = self.stats.refused_full.fetchAdd(1, .monotonic);
+                    posix.close(fd);
+                    continue;
+                };
+                posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
+                const e = &self.entries[i];
+                e.* = .{ .fd = fd, .ip = key orelse 0, .limited = key != null, .fresh = true, .deadline = now + self.cfg.head_timeout_ms, .waiting = true, .next = e.next };
+                _ = self.stats.open.fetchAdd(1, .monotonic);
+                _ = self.stats.idle.fetchAdd(1, .monotonic);
+                self.watch(.ADD, fd, tag_base + i, linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.ONESHOT) catch {
+                    _ = self.stats.idle.fetchSub(1, .monotonic);
+                    e.waiting = false;
+                    self.close(i);
+                };
+            }
+        }
+
+        /// Gives a connection whose bytes arrived to the workers.
+        fn ready(self: *Self, i: u32) void {
+            const e = &self.entries[i];
+            if (!e.waiting) return;
+            e.waiting = false;
+            _ = self.stats.idle.fetchSub(1, .monotonic);
+            self.q.push(i, e.fresh and self.cfg.tls != null);
+        }
+
+        /// Waits again on the connections workers handed back idle.
+        fn takeBack(self: *Self, now: i64) void {
+            var back: [128]u32 = undefined;
+            while (true) {
+                const n = self.q.takeBack(&back);
+                if (n == 0) return;
+                for (back[0..n]) |i| {
+                    const e = &self.entries[i];
+                    e.deadline = now + self.cfg.idle_timeout_ms;
+                    e.waiting = true;
+                    _ = self.stats.idle.fetchAdd(1, .monotonic);
+                    self.watch(.MOD, e.fd, tag_base + i, linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.ONESHOT) catch {
+                        _ = self.stats.idle.fetchSub(1, .monotonic);
+                        e.waiting = false;
+                        self.close(i);
+                    };
+                }
+            }
+        }
+
+        /// Closes the waiting connections past their deadline.
+        fn sweep(self: *Self, now: i64) void {
+            for (self.entries, 0..) |*e, i| if (e.waiting and e.deadline <= now) {
+                e.waiting = false;
+                _ = self.stats.idle.fetchSub(1, .monotonic);
+                self.close(@intCast(i));
+            };
+        }
+
+        /// Closes entry `i`'s socket and gives its room back: to the slab, and to
+        /// its address's count.
+        fn close(self: *Self, i: u32) void {
+            const e = &self.entries[i];
+            posix.close(e.fd);
+            e.fd = -1;
+            e.saved.wipe();
+            if (e.limited) self.ips.leave(e.ip);
+            e.limited = false;
+            _ = self.stats.open.fetchSub(1, .monotonic);
+            self.slots.give(self.entries, i);
         }
 
         fn worker(self: *Self) void {
@@ -223,43 +438,8 @@ pub fn Server(comptime H: type) type {
                 t.wipe();
                 self.gpa.destroy(t);
             };
-            while (!self.stopped()) {
-                const fd = posix.accept(self.listener.fd, null, null, posix.SOCK.CLOEXEC) catch |e| switch (e) {
-                    error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => {
-                        std.Thread.sleep(50 * std.time.ns_per_ms);
-                        continue;
-                    },
-                    else => {
-                        if (self.stopped()) return;
-                        continue;
-                    },
-                };
-                posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
-                _ = self.stats.accepted.fetchAdd(1, .monotonic);
-                _ = self.stats.open.fetchAdd(1, .monotonic);
-                defer _ = self.stats.open.fetchSub(1, .monotonic);
-                conn.fd = fd;
-                conn.len = 0;
-                conn.broken = false;
-                conn.tls = null;
-                if (tconn) |t| {
-                    t.reset(fd);
-                    if (t.handshake(clock.ms() + self.cfg.head_timeout_ms)) {
-                        conn.tls = t;
-                        if (@hasDecl(H, "tlsDone")) H.tlsDone(self.handler, t);
-                    } else |e| {
-                        if (@hasDecl(H, "tlsFailed")) H.tlsFailed(self.handler, t, e);
-                        t.wipe();
-                        posix.close(fd);
-                        continue;
-                    }
-                }
-                self.serveConn(&conn);
-                if (conn.tls) |t| {
-                    t.close();
-                    t.wipe();
-                }
-                posix.close(fd);
+            while (self.q.take(&self.stopping)) |job| {
+                self.serveEntry(job.i, job.handshake, &conn, tconn);
                 if (conn.body.capacity > self.cfg.max_body) {
                     conn.body.deinit(self.gpa);
                     conn.body = .empty;
@@ -267,10 +447,54 @@ pub fn Server(comptime H: type) type {
             }
         }
 
-        fn serveConn(self: *Self, conn: *Conn) void {
+        fn serveEntry(self: *Self, i: u32, handshake: bool, conn: *Conn, tconn: ?*tls.Conn) void {
+            const e = &self.entries[i];
+            conn.fd = e.fd;
+            conn.len = 0;
+            conn.broken = false;
+            conn.tls = null;
+            if (tconn) |t| {
+                if (e.fresh) {
+                    t.reset(e.fd);
+                    const ok = t.handshake(e.deadline);
+                    if (handshake) self.q.handshakeDone();
+                    if (ok) |_| {
+                        if (@hasDecl(H, "tlsDone")) H.tlsDone(self.handler, t);
+                    } else |err| {
+                        if (@hasDecl(H, "tlsFailed")) H.tlsFailed(self.handler, t, err);
+                        t.wipe();
+                        return self.close(i);
+                    }
+                } else t.restore(&e.saved, e.fd);
+                conn.tls = t;
+            }
+            e.fresh = false;
+            const outcome = self.serveConn(conn);
+            if (outcome == .idle and !self.stopped()) {
+                if (conn.tls) |t| t.save(&e.saved);
+                self.q.handBack(i);
+                self.wake();
+                return;
+            }
+            if (conn.tls) |t| {
+                t.close();
+                t.wipe();
+            }
+            self.close(i);
+        }
+
+        const Outcome = enum { idle, done };
+
+        /// Serves the requests the connection sends; `idle` once one is answered
+        /// and nothing more waits, so the poller may hold the connection.
+        fn serveConn(self: *Self, conn: *Conn) Outcome {
+            var first = true;
             while (!self.stopped() and !conn.broken) {
-                const first_wait = if (conn.len == 0) self.cfg.idle_timeout_ms else self.cfg.head_timeout_ms;
-                if (conn.len == 0 and !self.readMore(conn, first_wait)) return;
+                if (conn.len == 0) {
+                    if (!first and (conn.tls == null or conn.tls.?.idle()) and !waitFd(conn.fd, posix.POLL.IN, @intCast(self.cfg.linger_ms))) return .idle;
+                    if (!self.readMore(conn, self.cfg.head_timeout_ms)) return .done;
+                }
+                first = false;
                 const head_deadline = clock.ms() + self.cfg.head_timeout_ms;
                 var head: request.Head = undefined;
                 while (true) {
@@ -282,7 +506,7 @@ pub fn Server(comptime H: type) type {
                         .bad => |p| {
                             var ex = Exchange{ .conn = conn, .head = null, .body = "", .keep_alive = false, .write_timeout_ms = self.cfg.write_timeout_ms };
                             H.refuse(self.handler, &ex, p);
-                            return;
+                            return .done;
                         },
                         .partial => {
                             const left = head_deadline - clock.ms();
@@ -291,7 +515,7 @@ pub fn Server(comptime H: type) type {
                                     var ex = Exchange{ .conn = conn, .head = null, .body = "", .keep_alive = false, .write_timeout_ms = self.cfg.write_timeout_ms };
                                     H.refuse(self.handler, &ex, .{ .status = 408, .msg = "the request head did not arrive in time" });
                                 }
-                                return;
+                                return .done;
                             }
                         },
                     }
@@ -299,7 +523,7 @@ pub fn Server(comptime H: type) type {
                 if (head.content_length > self.cfg.max_body) {
                     var ex = Exchange{ .conn = conn, .head = &head, .body = "", .keep_alive = false, .write_timeout_ms = self.cfg.write_timeout_ms };
                     H.refuse(self.handler, &ex, .{ .status = 413, .msg = "the request body is larger than --max-body" });
-                    return;
+                    return .done;
                 }
                 const in_buf = conn.len - head.len >= head.content_length;
                 const body = self.readBody(conn, &head) orelse {
@@ -307,16 +531,17 @@ pub fn Server(comptime H: type) type {
                         var ex = Exchange{ .conn = conn, .head = &head, .body = "", .keep_alive = false, .write_timeout_ms = self.cfg.write_timeout_ms };
                         H.refuse(self.handler, &ex, .{ .status = 408, .msg = "the request body did not arrive in time" });
                     }
-                    return;
+                    return .done;
                 };
                 var ex = Exchange{ .conn = conn, .head = &head, .body = body, .keep_alive = head.keep_alive and !self.stopped(), .write_timeout_ms = self.cfg.write_timeout_ms };
                 H.serve(self.handler, &ex);
                 if (ex.status == 0) H.refuse(self.handler, &ex, .{ .status = 500, .msg = "the handler sent no response" });
-                if (!ex.keep_alive) return;
+                if (!ex.keep_alive) return .done;
                 const consumed = head.len + if (in_buf) body.len else 0;
                 std.mem.copyForwards(u8, conn.buf[0 .. conn.len - consumed], conn.buf[consumed..conn.len]);
                 conn.len -= consumed;
             }
+            return .done;
         }
 
         /// The body of `head`: in `conn.buf` when it arrived with the head, else read
@@ -391,4 +616,280 @@ pub fn Server(comptime H: type) type {
             return false;
         }
     };
+}
+
+const linux = std.os.linux;
+
+/// epoll tags: the listener, the wake-up eventfd, then entry i as base + i.
+const tag_listener = 0;
+const tag_wake = 1;
+const tag_base = 2;
+/// How often the poller closes connections past their deadline.
+const sweep_ms = 250;
+
+/// One open connection. While `waiting` the poller holds it; otherwise a worker,
+/// or a queue between them, does. `saved` keeps an idle TLS connection's keys.
+const Entry = struct {
+    fd: posix.socket_t = -1,
+    ip: u128 = 0,
+    limited: bool = false,
+    fresh: bool = false,
+    waiting: bool = false,
+    deadline: i64 = 0,
+    next: u32 = 0,
+    saved: tls.Saved = .{},
+};
+
+/// The entries not in use, as a list through `Entry.next`.
+const Slots = struct {
+    mu: std.Thread.Mutex = .{},
+    free: u32 = 0,
+
+    fn take(self: *Slots, entries: []Entry) ?u32 {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.free >= entries.len) return null;
+        const i = self.free;
+        self.free = entries[i].next;
+        return i;
+    }
+
+    fn give(self: *Slots, entries: []Entry, i: u32) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        entries[i].next = self.free;
+        self.free = i;
+    }
+};
+
+/// A FIFO of entry indexes; an entry is in at most one ring at a time, so a
+/// ring as long as the entries never fills.
+const Ring = struct {
+    buf: []u32 = &.{},
+    head: usize = 0,
+    len: usize = 0,
+
+    fn push(self: *Ring, v: u32) void {
+        std.debug.assert(self.len < self.buf.len);
+        self.buf[(self.head + self.len) % self.buf.len] = v;
+        self.len += 1;
+    }
+
+    fn pop(self: *Ring) ?u32 {
+        if (self.len == 0) return null;
+        const v = self.buf[self.head];
+        self.head = (self.head + 1) % self.buf.len;
+        self.len -= 1;
+        return v;
+    }
+};
+
+/// What passes between the poller and the workers: connections with bytes to
+/// read (`ready`), new TLS ones whose handshake waits for a slot (`fresh`), and
+/// idle ones a worker gave back (`back`). At most `hs_slots` workers handshake at
+/// once, so a flood of handshakes leaves workers for the clients already in.
+const Queue = struct {
+    mu: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    ready: Ring = .{},
+    fresh: Ring = .{},
+    back: Ring = .{},
+    hs_busy: usize = 0,
+    hs_slots: usize = 0,
+
+    const Job = struct { i: u32, handshake: bool };
+
+    fn init(self: *Queue, gpa: std.mem.Allocator, cap: usize, slots: usize) !void {
+        self.ready.buf = try gpa.alloc(u32, cap);
+        errdefer gpa.free(self.ready.buf);
+        self.fresh.buf = try gpa.alloc(u32, cap);
+        errdefer gpa.free(self.fresh.buf);
+        self.back.buf = try gpa.alloc(u32, cap);
+        self.hs_slots = slots;
+    }
+
+    fn deinit(self: *Queue, gpa: std.mem.Allocator) void {
+        gpa.free(self.ready.buf);
+        gpa.free(self.fresh.buf);
+        gpa.free(self.back.buf);
+        self.* = .{};
+    }
+
+    fn push(self: *Queue, i: u32, handshake: bool) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (handshake) self.fresh.push(i) else self.ready.push(i);
+        self.cond.signal();
+    }
+
+    /// The next connection for a worker; null once stopping and none waits.
+    fn take(self: *Queue, stopping: *const std.atomic.Value(bool)) ?Job {
+        self.mu.lock();
+        defer self.mu.unlock();
+        while (true) {
+            if (self.ready.pop()) |i| return .{ .i = i, .handshake = false };
+            if (self.hs_busy < self.hs_slots) if (self.fresh.pop()) |i| {
+                self.hs_busy += 1;
+                return .{ .i = i, .handshake = true };
+            };
+            if (stopping.load(.acquire)) return null;
+            self.cond.wait(&self.mu);
+        }
+    }
+
+    fn handshakeDone(self: *Queue) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.hs_busy -= 1;
+        self.cond.signal();
+    }
+
+    fn handBack(self: *Queue, i: u32) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.back.push(i);
+    }
+
+    fn takeBack(self: *Queue, out: []u32) usize {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var n: usize = 0;
+        while (n < out.len) : (n += 1) out[n] = self.back.pop() orelse break;
+        return n;
+    }
+};
+
+/// Connections per address and a token bucket of new ones: `rate` a second,
+/// `2 * rate` at once. An address that holds none and whose bucket is full again
+/// is forgotten; past `max_entries` addresses a new one is refused.
+const Ips = struct {
+    mu: std.Thread.Mutex = .{},
+    map: std.AutoHashMapUnmanaged(u128, Ip) = .empty,
+
+    const Ip = struct { open: u32 = 0, tokens: f32, last_ms: i64 };
+    const Admit = enum { ok, per_ip, rate, full };
+
+    fn admit(self: *Ips, gpa: std.mem.Allocator, key: u128, now: i64, per_ip: u32, rate: u32, max_entries: usize) Admit {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const burst: f32 = @floatFromInt(@as(u64, rate) * 2);
+        const gop = self.map.getOrPut(gpa, key) catch return .full;
+        if (!gop.found_existing) {
+            if (self.map.count() > max_entries) {
+                _ = self.map.remove(key);
+                return .full;
+            }
+            gop.value_ptr.* = .{ .tokens = burst, .last_ms = now };
+        }
+        const ip = gop.value_ptr;
+        refill(ip, now, rate, burst);
+        if (ip.open >= per_ip) return .per_ip;
+        if (ip.tokens < 1) return .rate;
+        ip.tokens -= 1;
+        ip.open += 1;
+        return .ok;
+    }
+
+    fn leave(self: *Ips, key: u128) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.map.getPtr(key)) |ip| ip.open -|= 1;
+    }
+
+    fn prune(self: *Ips, now: i64, rate: u32) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const burst: f32 = @floatFromInt(@as(u64, rate) * 2);
+        var gone: [256]u128 = undefined;
+        var n: usize = 0;
+        var it = self.map.iterator();
+        while (it.next()) |kv| {
+            if (n == gone.len) break;
+            refill(kv.value_ptr, now, rate, burst);
+            if (kv.value_ptr.open == 0 and kv.value_ptr.tokens >= burst) {
+                gone[n] = kv.key_ptr.*;
+                n += 1;
+            }
+        }
+        for (gone[0..n]) |k| _ = self.map.remove(k);
+    }
+
+    fn deinit(self: *Ips, gpa: std.mem.Allocator) void {
+        self.map.deinit(gpa);
+        self.* = .{};
+    }
+
+    fn refill(ip: *Ip, now: i64, rate: u32, burst: f32) void {
+        const dt: f32 = @floatFromInt(@max(now - ip.last_ms, 0));
+        ip.tokens = @min(burst, ip.tokens + dt * @as(f32, @floatFromInt(rate)) / 1000);
+        ip.last_ms = now;
+    }
+};
+
+/// The address a connection is counted under: an IPv4 address, or an IPv6 /64,
+/// which one holder usually has whole; null for loopback when it is exempt.
+fn ipKey(addr: *const posix.sockaddr.storage, exempt_loopback: bool) ?u128 {
+    switch (addr.family) {
+        posix.AF.INET => {
+            const a: *const posix.sockaddr.in = @ptrCast(@alignCast(addr));
+            const b = std.mem.asBytes(&a.addr);
+            if (exempt_loopback and b[0] == 127) return null;
+            return 0xffff_0000_0000 | @as(u128, std.mem.readInt(u32, b[0..4], .big));
+        },
+        posix.AF.INET6 => {
+            const a: *const posix.sockaddr.in6 = @ptrCast(@alignCast(addr));
+            const b = a.addr;
+            if (std.mem.allEqual(u8, b[0..10], 0) and b[10] == 0xff and b[11] == 0xff) {
+                if (exempt_loopback and b[12] == 127) return null;
+                return 0xffff_0000_0000 | @as(u128, std.mem.readInt(u32, b[12..16], .big));
+            }
+            if (exempt_loopback and std.mem.allEqual(u8, b[0..15], 0) and b[15] == 1) return null;
+            return std.mem.readInt(u128, &b, .big) & ~@as(u128, std.math.maxInt(u64));
+        },
+        else => return null,
+    }
+}
+
+test "server: a waiting connection costs one small entry, its keys included" {
+    try std.testing.expect(@sizeOf(Entry) <= 2048);
+}
+
+test "server.ipKey: IPv4, an IPv6 /64, and loopback exempt or not" {
+    var st: posix.sockaddr.storage = undefined;
+    const v4: *posix.sockaddr.in = @ptrCast(@alignCast(&st));
+    v4.* = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x0a000005) };
+    try std.testing.expectEqual(@as(?u128, 0xffff_0a00_0005), ipKey(&st, true));
+    v4.addr = std.mem.nativeToBig(u32, 0x7f000001);
+    try std.testing.expectEqual(@as(?u128, null), ipKey(&st, true));
+    try std.testing.expect(ipKey(&st, false) != null);
+    const v6: *posix.sockaddr.in6 = @ptrCast(@alignCast(&st));
+    v6.* = .{ .port = 0, .flowinfo = 0, .scope_id = 0, .addr = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22 } };
+    const a = ipKey(&st, true).?;
+    v6.addr[15] = 0x99;
+    try std.testing.expectEqual(a, ipKey(&st, true).?);
+    v6.addr[7] = 2;
+    try std.testing.expect(a != ipKey(&st, true).?);
+    v6.addr = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, 0, 0, 5 };
+    try std.testing.expectEqual(@as(?u128, 0xffff_0a00_0005), ipKey(&st, true));
+    v6.addr = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    try std.testing.expectEqual(@as(?u128, null), ipKey(&st, true));
+}
+
+test "server.Ips: per-address count and token bucket, refilled with time and forgotten when quiet" {
+    const gpa = std.testing.allocator;
+    var ips = Ips{};
+    defer ips.deinit(gpa);
+    for (0..4) |_| try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 1, 0, 10, 2, 100));
+    try std.testing.expectEqual(Ips.Admit.rate, ips.admit(gpa, 1, 0, 10, 2, 100));
+    try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 1, 500, 10, 2, 100));
+    try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 2, 0, 1, 2, 100));
+    try std.testing.expectEqual(Ips.Admit.per_ip, ips.admit(gpa, 2, 0, 1, 2, 100));
+    ips.leave(2);
+    try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 2, 0, 1, 2, 100));
+    ips.leave(2);
+    for (0..5) |_| ips.leave(1);
+    ips.prune(10_000, 2);
+    try std.testing.expectEqual(@as(usize, 0), ips.map.count());
+    try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 3, 0, 10, 2, 1));
+    try std.testing.expectEqual(Ips.Admit.full, ips.admit(gpa, 4, 0, 10, 2, 1));
 }

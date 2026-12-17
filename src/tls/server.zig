@@ -172,6 +172,25 @@ pub const read_limit: u64 = 2 * rekey_after;
 pub const max_key_updates = 128;
 const alpn_http11 = "http/1.1";
 
+/// What an established connection keeps while it waits for its next request:
+/// its keys and counters, apart from the buffers a worker serves it with.
+pub const Saved = struct {
+    session: schedule.Any = undefined,
+    group: ?kex.Group = null,
+    suite: ?schedule.Suite = null,
+    peer_alert: ?u8 = null,
+    eof: bool = false,
+    empty: u32 = 0,
+    key_updates: u32 = 0,
+    asked_update: bool = false,
+    peer_name_buf: [128]u8 = undefined,
+    peer_name_len: usize = 0,
+
+    pub fn wipe(self: *Saved) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(self));
+    }
+};
+
 pub const Conn = struct {
     fd: posix.socket_t = -1,
     cfg: *Config,
@@ -219,6 +238,61 @@ pub const Conn = struct {
         self.plain_len = 0;
         self.hs_len = 0;
         self.peer_name_len = 0;
+    }
+
+    /// Whether nothing of the client's waits in the connection: no ciphertext,
+    /// no plaintext, no piece of a handshake message, the handshake over. Only
+    /// then may it be `save`d.
+    pub fn idle(self: *const Conn) bool {
+        return !self.in_handshake and !self.closed and self.in_start == self.in_end and self.plain_pos == self.plain_len and self.hs_len == 0;
+    }
+
+    /// Moves what an idle connection needs between requests into `out`, so this
+    /// one, with its buffers, may serve another socket; its keys are zeroed here.
+    pub fn save(self: *Conn, out: *Saved) void {
+        std.debug.assert(self.idle());
+        out.* = .{
+            .session = self.session,
+            .group = self.group,
+            .suite = self.suite,
+            .peer_alert = self.peer_alert,
+            .eof = self.eof,
+            .empty = self.empty,
+            .key_updates = self.key_updates,
+            .asked_update = self.asked_update,
+            .peer_name_buf = self.peer_name_buf,
+            .peer_name_len = self.peer_name_len,
+        };
+        std.crypto.secureZero(u8, std.mem.asBytes(&self.session));
+        self.suite = null;
+        self.closed = true;
+    }
+
+    /// Serves `fd` from the state `save` kept, which is zeroed after. The
+    /// buffers are not wiped, as `reset` does once per connection: what another
+    /// connection left there lies past the lengths set here, never read.
+    pub fn restore(self: *Conn, from: *Saved, fd: posix.socket_t) void {
+        self.fd = fd;
+        self.retried = false;
+        self.sent_alert = null;
+        self.closed = false;
+        self.in_start = 0;
+        self.in_end = 0;
+        self.plain_pos = 0;
+        self.plain_len = 0;
+        self.hs_len = 0;
+        self.session = from.session;
+        self.group = from.group;
+        self.suite = from.suite;
+        self.peer_alert = from.peer_alert;
+        self.eof = from.eof;
+        self.empty = from.empty;
+        self.key_updates = from.key_updates;
+        self.asked_update = from.asked_update;
+        self.peer_name_buf = from.peer_name_buf;
+        self.peer_name_len = from.peer_name_len;
+        self.in_handshake = false;
+        from.wipe();
     }
 
     /// Readies the connection for a new socket, keeping its buffers.
@@ -982,6 +1056,86 @@ fn stdClientRoundTrip(cert: []const u8, key: []const u8, pq_only: bool) !void {
     }
     conn.wipe();
     try std.testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&conn.session), 0));
+}
+
+/// Answers two requests on one client's connection, the second from a second
+/// `Conn` that took the first's saved state, as another worker would.
+const Handoff = struct {
+    cfg: Config,
+    a: *Conn,
+    b: *Conn,
+    err: ?anyerror = null,
+    idle_seen: bool = false,
+    zeroed: bool = false,
+
+    fn serve(self: *Handoff, listen_fd: posix.socket_t) void {
+        self.run(listen_fd) catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn run(self: *Handoff, listen_fd: posix.socket_t) !void {
+        const fd = try posix.accept(listen_fd, null, null, posix.SOCK.CLOEXEC);
+        defer posix.close(fd);
+        self.a.reset(fd);
+        try self.a.handshake(clock.ms() + 5000);
+        var buf: [64]u8 = undefined;
+        const n = try self.a.read(&buf, clock.ms() + 5000);
+        try self.a.write(&.{ "one:", buf[0..n] }, clock.ms() + 5000);
+        self.idle_seen = self.a.idle();
+        var saved = Saved{};
+        self.a.save(&saved);
+        self.zeroed = std.mem.allEqual(u8, std.mem.asBytes(&self.a.session), 0);
+        self.b.restore(&saved, fd);
+        const m = try self.b.read(&buf, clock.ms() + 5000);
+        try self.b.write(&.{ "two:", buf[0..m] }, clock.ms() + 5000);
+        self.b.close();
+    }
+};
+
+test "server: an idle connection's state moves to another Conn and serves on" {
+    const gpa = std.testing.allocator;
+    var why = identity.Refusal{};
+    var id = try identity.load(gpa, "tests/tls/p256.crt", "tests/tls/p256.key", &why);
+    defer id.deinit();
+    const a = try gpa.create(Conn);
+    defer gpa.destroy(a);
+    const b = try gpa.create(Conn);
+    defer gpa.destroy(b);
+    var ho = Handoff{ .cfg = .init(&id, false), .a = a, .b = b };
+    a.* = .{ .cfg = &ho.cfg };
+    b.* = .{ .cfg = &ho.cfg };
+    const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    var listener = try addr.listen(.{});
+    defer listener.deinit();
+    const t = try std.Thread.spawn(.{}, Handoff.serve, .{ &ho, listener.stream.handle });
+    var joined = false;
+    defer if (!joined) t.join();
+    const stream = try std.net.tcpConnectToAddress(listener.listen_address);
+    defer stream.close();
+    var rbuf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var wbuf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var sr = stream.reader(&rbuf);
+    var sw = stream.writer(&wbuf);
+    var crb: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var cwb: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var client = try std.crypto.tls.Client.init(sr.interface(), &sw.interface, .{ .host = .no_verification, .ca = .no_verification, .read_buffer = &crb, .write_buffer = &cwb });
+    var got: [64]u8 = undefined;
+    try client.writer.writeAll("first");
+    try client.writer.flush();
+    try sw.interface.flush();
+    try std.testing.expectEqualStrings("one:first", got[0..try client.reader.readSliceShort(got[0.."one:first".len])]);
+    try client.writer.writeAll("second");
+    try client.writer.flush();
+    try sw.interface.flush();
+    try std.testing.expectEqualStrings("two:second", got[0..try client.reader.readSliceShort(got[0.."two:second".len])]);
+    t.join();
+    joined = true;
+    if (ho.err) |e| return e;
+    try std.testing.expect(ho.idle_seen);
+    try std.testing.expect(ho.zeroed);
+    a.wipe();
+    b.wipe();
 }
 
 test "server: Zig std's TLS client completes a hybrid post-quantum handshake (ECDSA keys: std 0.15.2's client cannot verify Ed25519)" {

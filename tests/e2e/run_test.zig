@@ -25,6 +25,10 @@ const Opts = struct {
     keys: ?*vent.auth.Keys = null,
     /// Where spans go; null traces nothing.
     tracer: ?*vent.otel_exporter.Exporter = null,
+    workers: usize = 8,
+    per_ip: u32 = 32,
+    accept_rate: u32 = 20,
+    exempt_loopback: bool = true,
 };
 
 const Harness = struct {
@@ -90,13 +94,17 @@ const Harness = struct {
         const listener = try vent.server.Listener.open(try std.net.Address.parseIp("127.0.0.1", 0));
         h.port = listener.address.getPort();
         h.srv = .{ .gpa = gpa, .listener = listener, .cfg = .{
-            .workers = 8,
+            .workers = opts.workers,
             .idle_timeout_ms = 2000,
             .head_timeout_ms = opts.head_timeout_ms,
             .tls = if (opts.tls) &h.tls_cfg else null,
+            .max_connections = 256,
+            .per_ip = opts.per_ip,
+            .accept_rate = opts.accept_rate,
+            .exempt_loopback = opts.exempt_loopback,
         }, .handler = &h.app };
         h.metrics.conns = &h.srv.stats;
-        h.metrics.slots = 8;
+        h.metrics.slots = opts.workers;
         try h.srv.start();
         return h;
     }
@@ -754,4 +762,135 @@ test "e2e: a param value basalt refuses is the client's 400, and never in the lo
     const logged = try tmp.dir.readFileAlloc(a, "log", 1 << 20);
     try std.testing.expect(std.mem.indexOf(u8, logged, "SECRET") == null);
     try std.testing.expect(std.mem.indexOf(u8, logged, "PARAM `at`") != null);
+}
+
+fn connectTo(h: *Harness) !std.net.Stream {
+    return std.net.tcpConnectToAddress(try std.net.Address.parseIp("127.0.0.1", h.port));
+}
+
+/// Sends one keep-alive request on `s` and reads its whole answer.
+fn keepAlive(s: std.net.Stream, a: std.mem.Allocator, target: []const u8) !Reply {
+    try s.writeAll(try std.fmt.allocPrint(a, "GET {s} HTTP/1.1\r\nHost: t\r\n\r\n", .{target}));
+    var got: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = try s.read(&buf);
+        if (n == 0) return error.TestClosed;
+        try got.appendSlice(a, buf[0..n]);
+        const end = std.mem.indexOf(u8, got.items, "\r\n\r\n") orelse continue;
+        const cl = std.mem.indexOf(u8, got.items[0..end], "Content-Length: ") orelse return error.TestNoLength;
+        const eol = std.mem.indexOfPos(u8, got.items, cl, "\r\n").?;
+        const want = end + 4 + try std.fmt.parseInt(usize, got.items[cl + 16 .. eol], 10);
+        if (got.items.len >= want) return Reply.parse(got.items[0..want]);
+    }
+}
+
+/// Whether the server closed `s` within `ms`: a read that ends, not one that waits.
+fn closedWithin(s: std.net.Stream, ms: i32) bool {
+    var fds = [_]posix.pollfd{.{ .fd = s.handle, .events = posix.POLL.IN, .revents = 0 }};
+    const n = posix.poll(&fds, ms) catch return false;
+    if (n == 0) return false;
+    var b: [16]u8 = undefined;
+    const got = posix.read(s.handle, &b) catch return true;
+    return got == 0;
+}
+
+test "e2e: connections that wait hold no worker: two workers serve past twenty idle ones" {
+    const h = try Harness.start(std.testing.allocator, .{ .workers = 2 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var silent: [20]std.net.Stream = undefined;
+    for (&silent) |*c| c.* = try connectTo(h);
+    defer for (silent) |c| c.close();
+    var kept: [4]std.net.Stream = undefined;
+    for (&kept) |*c| {
+        c.* = try connectTo(h);
+        try std.testing.expectEqual(@as(u16, 200), (try keepAlive(c.*, a, "/v1/q/hello")).status);
+    }
+    defer for (kept) |c| c.close();
+    std.Thread.sleep(100 * std.time.ns_per_ms);
+    const t0 = std.time.milliTimestamp();
+    try std.testing.expectEqual(@as(u16, 200), (try h.get(a, "/v1/q/hello")).status);
+    try std.testing.expect(std.time.milliTimestamp() - t0 < 1000);
+    try std.testing.expect(h.srv.stats.idle.load(.monotonic) >= 24);
+    try std.testing.expectEqual(@as(u16, 200), (try keepAlive(kept[0], a, "/v1/q/hello")).status);
+}
+
+test "e2e: one address holds at most --per-ip connections; the next is closed unanswered" {
+    const h = try Harness.start(std.testing.allocator, .{ .per_ip = 3, .accept_rate = 1000, .exempt_loopback = false });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var held: [3]std.net.Stream = undefined;
+    for (&held) |*c| c.* = try connectTo(h);
+    std.Thread.sleep(100 * std.time.ns_per_ms);
+    const extra = try connectTo(h);
+    defer extra.close();
+    try std.testing.expect(closedWithin(extra, 1000));
+    try std.testing.expectEqual(@as(u64, 1), h.srv.stats.refused_per_ip.load(.monotonic));
+    held[0].close();
+    std.Thread.sleep(100 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u16, 200), (try h.get(a, "/healthz")).status);
+    held[1].close();
+    held[2].close();
+}
+
+test "e2e: one address opens at most --per-ip-rate connections a second, twice that at once" {
+    const h = try Harness.start(std.testing.allocator, .{ .accept_rate = 2, .exempt_loopback = false });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var cs: [6]std.net.Stream = undefined;
+    for (&cs) |*c| c.* = try connectTo(h);
+    defer for (cs) |c| c.close();
+    var refused: usize = 0;
+    for (cs) |c| {
+        if (closedWithin(c, 300)) refused += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), refused);
+    try std.testing.expectEqual(@as(u64, 2), h.srv.stats.refused_rate.load(.monotonic));
+    std.Thread.sleep(600 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u16, 200), (try h.get(a, "/healthz")).status);
+}
+
+test "e2e: stalled handshakes take at most half the workers; a client already in is served" {
+    const h = try Harness.start(std.testing.allocator, .{ .tls = true, .workers = 2, .head_timeout_ms = 3000 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const stream = try connectTo(h);
+    defer stream.close();
+    const Tls = std.crypto.tls.Client;
+    const bufs = try a.alloc(u8, 4 * Tls.min_buffer_len);
+    var sr = stream.reader(bufs[0..Tls.min_buffer_len]);
+    var sw = stream.writer(bufs[Tls.min_buffer_len .. 2 * Tls.min_buffer_len]);
+    var client = try Tls.init(sr.interface(), &sw.interface, .{ .host = .no_verification, .ca = .no_verification, .read_buffer = bufs[2 * Tls.min_buffer_len .. 3 * Tls.min_buffer_len], .write_buffer = bufs[3 * Tls.min_buffer_len ..] });
+    const req = "GET /v1/q/hello HTTP/1.1\r\nHost: t\r\n\r\n";
+    try client.writer.writeAll(req);
+    try client.writer.flush();
+    try sw.interface.flush();
+    var buf: [4096]u8 = undefined;
+    _ = try client.reader.readSliceShort(buf[0..1]);
+    std.Thread.sleep(50 * std.time.ns_per_ms);
+    _ = try client.reader.readSliceShort(buf[1..][0..@min(client.reader.bufferedLen(), buf.len - 1)]);
+
+    var stalls: [3]std.net.Stream = undefined;
+    for (&stalls) |*c| {
+        c.* = try connectTo(h);
+        try c.writeAll(&.{ 22, 3, 1, 1, 44, 1, 0, 1, 40, 3, 3 });
+    }
+    defer for (stalls) |c| c.close();
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+    const t0 = std.time.milliTimestamp();
+    try client.writer.writeAll(req);
+    try client.writer.flush();
+    try sw.interface.flush();
+    const n = try client.reader.readSliceShort(buf[0..12]);
+    try std.testing.expectEqualStrings("HTTP/1.1 200", buf[0..n]);
+    try std.testing.expect(std.time.milliTimestamp() - t0 < 1000);
 }
