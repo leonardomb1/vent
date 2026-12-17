@@ -153,10 +153,11 @@ alice     cert                       finance/*,hr/headcount
 - **Start:** a non-loopback address needs `--keys`, or `--public` to serve every
   endpoint to anyone on purpose.
 - **Audit:** each request's log line names the caller (`who`, `auth`: key or
-  cert, never the key itself) and carries `params_sha256`, a hash of the bound
-  params, so equal requests can be matched without the log keeping what they
-  asked. Params of low entropy (a date, a small id) can be guessed back from their
-  hash; the log never has them in the clear.
+  cert, never the key itself) and carries `params_hmac`, an HMAC of the bound
+  params under a key vent makes at start and never writes anywhere, so equal
+  requests of one run can be matched without the log keeping what they asked,
+  and a param (a date, a small id) cannot be guessed back from the log. A restart
+  makes a new key: the same params match within one run only.
 
 ## HTTPS
 

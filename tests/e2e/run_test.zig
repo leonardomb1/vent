@@ -70,6 +70,7 @@ const Harness = struct {
             .log = &h.log,
             .auth = opts.keys != null,
             .keys = opts.keys,
+            .params_key = &test_params_key,
         };
         h.ident = null;
         if (opts.tls) {
@@ -498,6 +499,8 @@ test "e2e: the basalt scan cache serves repeats from memory, any params, same ro
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "\"scan_hits\":1"));
 }
 
+const test_params_key = [_]u8{0x5a} ** 32;
+
 fn withAuth(h: *Harness, a: std.mem.Allocator, target: []const u8, key: []const u8) !Reply {
     return h.raw(a, try std.fmt.allocPrint(a, "GET {s} HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {s}\r\nConnection: close\r\n\r\n", .{ target, key }));
 }
@@ -553,7 +556,8 @@ test "e2e: API keys: who calls, what each may call, and what the log keeps" {
     stopped = true;
     const logged = try tmp.dir.readFileAlloc(a, "log", 1 << 20);
     try std.testing.expect(std.mem.indexOf(u8, logged, "\"who\":\"fin\",\"auth\":\"key\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, logged, "\"params_sha256\":\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, logged, "\"params_hmac\":\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, logged, "params_sha256") == null);
     try std.testing.expect(std.mem.indexOf(u8, logged, &fin) == null);
     try std.testing.expect(std.mem.indexOf(u8, logged, &ops) == null);
     try std.testing.expect(std.mem.indexOf(u8, logged, "1995-01-01") == null);

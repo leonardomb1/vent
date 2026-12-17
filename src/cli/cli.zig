@@ -237,6 +237,9 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     defer pools.deinit();
     var resp_cache = cache.Cache.init(gpa, opts.cache_ttl_ms, opts.cache_size);
     defer resp_cache.deinit();
+    var params_key: [32]u8 = undefined;
+    std.crypto.random.bytes(&params_key);
+    defer std.crypto.secureZero(u8, &params_key);
 
     var app = handler.App{
         .gpa = gpa,
@@ -247,6 +250,7 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         .log = &lg,
         .auth = keys != null,
         .keys = keys,
+        .params_key = &params_key,
     };
     const listener = server.Listener.open(addr) catch |e| {
         try err.print("error: cannot listen on {s}: {s}\n", .{ opts.listen, @errorName(e) });

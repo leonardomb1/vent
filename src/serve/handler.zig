@@ -17,8 +17,10 @@
 //! said: an unknown caller gets 401 even for a path that does not exist, a known
 //! one 403 for an endpoint its grants do not cover, and `GET /v1/q` lists only
 //! the endpoints it may call. `/healthz` stays open. The access line then names
-//! the caller (never its key) and a hash of the params, which tells equal
-//! requests apart without keeping what they asked.
+//! the caller (never its key) and an HMAC of the params under a key made at
+//! start, which tells equal requests of one run apart without keeping what they
+//! asked: a plain hash of a date or a small id could be guessed back, a keyed one
+//! cannot without the key, which never leaves the process.
 //!
 //! A run is watched to its end: the kernel's frames, the request's deadline and
 //! the client's socket together. A client that hangs up or a deadline that
@@ -62,7 +64,7 @@ const Access = struct {
     scan: ?protocol.ScanCache = null,
     who: []const u8 = "",
     how: []const u8 = "",
-    params_hash: ?[32]u8 = null,
+    params_mac: ?[32]u8 = null,
 };
 
 pub const App = struct {
@@ -78,6 +80,8 @@ pub const App = struct {
     /// each check holds shared from start to end.
     keys: ?*auth.Keys = null,
     keys_lock: std.Thread.RwLock = .{},
+    /// The key of the access line's params HMAC, random per start.
+    params_key: *const [32]u8,
 
     pub fn serve(self: *App, ex: *server.Exchange) void {
         const t0 = clock.ms();
@@ -101,7 +105,7 @@ pub const App = struct {
         if (acc.scan) |s| _ = l.int("scan_hits", s.hits).int("scan_misses", s.misses).int("scan_bytes", s.bytes);
         if (ex.tlsInfo()) |t| _ = l.str("tls_group", t.group).str("tls_suite", t.suite);
         if (acc.who.len > 0) _ = l.str("who", acc.who).str("auth", acc.how);
-        if (acc.params_hash) |h| _ = l.str("params_sha256", &h);
+        if (acc.params_mac) |m| _ = l.str("params_hmac", &m);
         l.done();
     }
 
@@ -233,9 +237,7 @@ pub const App = struct {
             .ok => |s| s,
             .bad => |m| return self.fail(a, ex, id, 400, "bad_param", m),
         };
-        var digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(bound, &digest, .{});
-        acc.params_hash = std.fmt.bytesToHex(digest[0..16].*, .lower);
+        acc.params_mac = paramsMac(self.params_key, bound);
         const key = try std.mem.concat(a, u8, &.{ ep.name, "\x00", bound });
         if (self.cache) |c| {
             if (try c.get(a, key, t0)) |hit| {
@@ -414,6 +416,13 @@ pub const App = struct {
     }
 };
 
+/// The first 16 bytes of HMAC-SHA256(key, bound params), as hex.
+fn paramsMac(key: *const [32]u8, bound: []const u8) [32]u8 {
+    var mac: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, bound, key);
+    return std.fmt.bytesToHex(mac[0..16].*, .lower);
+}
+
 /// The key in an `Authorization: Bearer <key>` value.
 fn bearer(value: []const u8) ?[]const u8 {
     const scheme = "bearer ";
@@ -475,6 +484,19 @@ fn fromBody(a: std.mem.Allocator, head: *const request.Head, body: []const u8) !
     var n: usize = 0;
     while (pit.next()) |e| : (n += 1) out[n] = .{ .name = e.key_ptr.*, .value = .{ .json = e.value_ptr.* } };
     return .{ .ok = out };
+}
+
+test "handler.paramsMac: HMAC-SHA256 under the server's key, so a value cannot be guessed back" {
+    const key = [_]u8{7} ** 32;
+    const bound = "[\"1995-01-01\"]";
+    var full: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&full, bound, &key);
+    const want = std.fmt.bytesToHex(full[0..16].*, .lower);
+    try std.testing.expectEqualStrings(&want, &paramsMac(&key, bound));
+    var plain: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bound, &plain, .{});
+    try std.testing.expect(!std.mem.eql(u8, &std.fmt.bytesToHex(plain[0..16].*, .lower), &paramsMac(&key, bound)));
+    try std.testing.expect(!std.mem.eql(u8, &paramsMac(&key, bound), &paramsMac(&([_]u8{8} ** 32), bound)));
 }
 
 test "handler.spliceRows: NDJSON lines become array elements" {
