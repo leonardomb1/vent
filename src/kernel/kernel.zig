@@ -12,6 +12,7 @@
 //! marks the kernel exited.
 
 const std = @import("std");
+const clock = @import("../base/clock.zig");
 const posix = std.posix;
 const frame = @import("frame.zig");
 const protocol = @import("protocol.zig");
@@ -61,7 +62,7 @@ pub const Kernel = struct {
         k.child.stderr_behavior = .Inherit;
         k.child.cwd = opts.cwd;
         try k.child.spawn();
-        k.idle_since_ms = std.time.milliTimestamp();
+        k.idle_since_ms = clock.ms();
         return k;
     }
 
@@ -120,7 +121,7 @@ pub const Kernel = struct {
                 .data => |d| .{ .data = d },
             };
             if (self.exited) return .exited;
-            const left = deadline_ms - std.time.milliTimestamp();
+            const left = deadline_ms - clock.ms();
             if (left <= 0) return .timeout;
             var fds = [2]posix.pollfd{
                 .{ .fd = self.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 },
@@ -153,7 +154,7 @@ pub const Kernel = struct {
         if (!self.send(aw.written())) return null;
         var idbuf: [24]u8 = undefined;
         const want = try std.fmt.bufPrint(&idbuf, "{d}", .{id});
-        const deadline = std.time.milliTimestamp() + timeout_ms;
+        const deadline = clock.ms() + timeout_ms;
         while (true) switch (self.wait(deadline, null)) {
             .header => |h| {
                 if ((try protocol.kindOf(arena, h)) != .status) continue;
@@ -173,9 +174,9 @@ pub const Kernel = struct {
             f.close();
             self.child.stdin = null;
         }
-        const deadline = std.time.milliTimestamp() + grace_ms;
+        const deadline = clock.ms() + grace_ms;
         while (!self.reaped()) {
-            if (std.time.milliTimestamp() >= deadline) {
+            if (clock.ms() >= deadline) {
                 posix.kill(self.child.id, posix.SIG.KILL) catch {};
                 _ = posix.waitpid(self.child.id, 0);
                 break;

@@ -19,6 +19,7 @@
 //! cancelled and reported, never answered with half of what it computed.
 
 const std = @import("std");
+const clock = @import("../base/clock.zig");
 const server = @import("../http/server.zig");
 const tls = @import("../tls/server.zig");
 const request = @import("../http/request.zig");
@@ -61,7 +62,7 @@ pub const App = struct {
     log: *log.Log,
 
     pub fn serve(self: *App, ex: *server.Exchange) void {
-        const t0 = std.time.milliTimestamp();
+        const t0 = clock.ms();
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -76,7 +77,7 @@ pub const App = struct {
         };
         var l = self.log.line(self.gpa, .info);
         _ = l.str("msg", "request").str("trace_id", &id).str("method", head.method_text).str("path", head.path)
-            .int("status", ex.status).int("bytes", ex.sent).int("ms", @intCast(@max(std.time.milliTimestamp() - t0, 0)));
+            .int("status", ex.status).int("bytes", ex.sent).int("ms", @intCast(@max(clock.ms() - t0, 0)));
         if (acc.endpoint.len > 0) _ = l.str("endpoint", acc.endpoint).int("rows", acc.rows).flag("cached", acc.cached);
         if (acc.pid != 0) _ = l.int("kernel_pid", @intCast(acc.pid));
         if (acc.scan) |s| _ = l.int("scan_hits", s.hits).int("scan_misses", s.misses).int("scan_bytes", s.bytes);
@@ -134,7 +135,7 @@ pub const App = struct {
     }
 
     fn run(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, i: usize, id: *const trace.Id, acc: *Access) !void {
-        const t0 = std.time.milliTimestamp();
+        const t0 = clock.ms();
         const ep = &self.cat.endpoints[i];
         acc.endpoint = ep.name;
         const given = switch (head.method) {
@@ -201,7 +202,7 @@ pub const App = struct {
         const rows_json = spliceRows(out.rows.items);
         const truncated = st.truncated or out.truncated;
         acc.rows = out.n_rows;
-        if (self.cache) |c| c.put(key, rows_json, out.n_rows, truncated, std.time.milliTimestamp());
+        if (self.cache) |c| c.put(key, rows_json, out.n_rows, truncated, clock.ms());
         return self.answer(a, ex, id, rows_json, out.n_rows, truncated, t0, st.elapsed_ms, null);
     }
 
@@ -229,7 +230,7 @@ pub const App = struct {
         }
         var idbuf: [24]u8 = undefined;
         const want = std.fmt.bufPrint(&idbuf, "{d}", .{run_id}) catch unreachable;
-        var deadline = std.time.milliTimestamp() + @as(i64, @intCast(self.cfg.timeout_ms));
+        var deadline = clock.ms() + @as(i64, @intCast(self.cfg.timeout_ms));
         var cancelled = false;
         var watch: ?std.posix.fd_t = ex.fd();
         while (true) {
@@ -289,7 +290,7 @@ pub const App = struct {
         var w = std.Io.Writer.fixed(&buf);
         protocol.writeCancel(&w, run_id) catch {};
         _ = k.send(w.buffered());
-        deadline.* = std.time.milliTimestamp() + @as(i64, @intCast(self.cfg.cancel_grace_ms));
+        deadline.* = clock.ms() + @as(i64, @intCast(self.cfg.cancel_grace_ms));
         return true;
     }
 
@@ -300,7 +301,7 @@ pub const App = struct {
         const w = &aw.writer;
         try w.writeAll("{\"rows\":[");
         try w.writeAll(rows_json);
-        try w.print("],\"stats\":{{\"rows\":{d},\"truncated\":{},\"elapsed_ms\":{d}", .{ n_rows, truncated, @max(std.time.milliTimestamp() - t0, 0) });
+        try w.print("],\"stats\":{{\"rows\":{d},\"truncated\":{},\"elapsed_ms\":{d}", .{ n_rows, truncated, @max(clock.ms() - t0, 0) });
         if (query_ms) |q| try w.print(",\"query_ms\":{d}", .{q});
         try w.print(",\"cached\":{}", .{age_ms != null});
         if (age_ms) |age| try w.print(",\"cache_age_s\":{d}", .{age / 1000});

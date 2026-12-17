@@ -10,6 +10,7 @@
 //! loads keeps the one in use (the log says why).
 
 const std = @import("std");
+const clock = @import("../base/clock.zig");
 const build_options = @import("build_options");
 const args_mod = @import("args.zig");
 const catalog = @import("../serve/catalog.zig");
@@ -114,11 +115,11 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     defer arena.deinit();
     const basalt = try findBasalt(arena.allocator(), opts.basalt, err) orelse return 2;
 
-    var idents: std.ArrayList(*identity.Identity) = .empty;
+    var idents: std.ArrayList(Held) = .empty;
     defer {
-        for (idents.items) |id| {
-            id.deinit();
-            gpa.destroy(id);
+        for (idents.items) |held| {
+            held.id.deinit();
+            gpa.destroy(held.id);
         }
         idents.deinit(gpa);
     }
@@ -129,7 +130,7 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
             if (e == error.Refused) try err.print("error: {s}\n", .{why.msg}) else try err.print("error: cannot load the TLS identity: {s}\n", .{@errorName(e)});
             return 2;
         };
-        try idents.append(gpa, id);
+        try idents.append(gpa, .{ .id = id });
         tls_cfg = .init(id, opts.tls_pq_only);
     }
     const https = idents.items.len > 0;
@@ -213,14 +214,15 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         .str("folder", cat.root).int("endpoints", cat.endpoints.len).str("basalt", basalt)
         .int("max_kernels", max_total).str("isolation", @tagName(opts.isolation)).int("cache_ttl_ms", opts.cache_ttl_ms)
         .str("scheme", if (https) "https" else "http");
-    if (https) _ = started.flag("tls_pq_only", opts.tls_pq_only).str("tls_signature", @tagName(idents.items[0].scheme)).int("tls_cert_not_after", idents.items[0].not_after);
+    if (https) _ = started.flag("tls_pq_only", opts.tls_pq_only).str("tls_signature", @tagName(idents.items[0].id.scheme)).int("tls_cert_not_after", idents.items[0].id.not_after);
     started.done();
 
-    var last_reap = std.time.milliTimestamp();
+    var last_reap = clock.ms();
     while (!stop_requested.load(.acquire)) {
         std.Thread.sleep(100 * std.time.ns_per_ms);
-        const now = std.time.milliTimestamp();
+        const now = clock.ms();
         if (reload_requested.swap(false, .acq_rel) and https) reload(gpa, &opts, &tls_cfg, &idents, &lg);
+        retire(gpa, &idents, now);
         if (now - last_reap >= 1000) {
             pools.reap(now);
             last_reap = now;
@@ -234,6 +236,28 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     return 0;
 }
 
+/// An identity vent loaded, and when a reload replaced it.
+const Held = struct { id: *identity.Identity, replaced_ms: ?i64 = null };
+
+/// How long a replaced identity is kept: a handshake holds the one it began with
+/// for at most its head timeout (10 s), and a minute leaves margin. Then its
+/// private key is zeroed and freed.
+const retire_ms = 60 * std.time.ms_per_s;
+
+fn retire(gpa: std.mem.Allocator, idents: *std.ArrayList(Held), now: i64) void {
+    var i: usize = 0;
+    while (i < idents.items.len) {
+        const held = idents.items[i];
+        if (held.replaced_ms) |at| if (now - at >= retire_ms) {
+            held.id.deinit();
+            gpa.destroy(held.id);
+            _ = idents.orderedRemove(i);
+            continue;
+        };
+        i += 1;
+    }
+}
+
 fn loadIdentity(gpa: std.mem.Allocator, cert: []const u8, key: []const u8, why: *identity.Refusal) !*identity.Identity {
     const id = try gpa.create(identity.Identity);
     errdefer gpa.destroy(id);
@@ -242,8 +266,9 @@ fn loadIdentity(gpa: std.mem.Allocator, cert: []const u8, key: []const u8, why: 
 }
 
 /// Loads the certificate and key again and serves them from the next handshake;
-/// the identity they replace stays alive for the handshakes still using it.
-fn reload(gpa: std.mem.Allocator, opts: *const args_mod.Serve, cfg: *tls.Config, idents: *std.ArrayList(*identity.Identity), lg: *log.Log) void {
+/// the identity they replace stays alive for the handshakes still using it, until
+/// `retire` frees it.
+fn reload(gpa: std.mem.Allocator, opts: *const args_mod.Serve, cfg: *tls.Config, idents: *std.ArrayList(Held), lg: *log.Log) void {
     var why = identity.Refusal{};
     const id = loadIdentity(gpa, opts.tls_cert.?, opts.tls_key.?, &why) catch |e| {
         var l = lg.line(gpa, .@"error");
@@ -251,12 +276,13 @@ fn reload(gpa: std.mem.Allocator, opts: *const args_mod.Serve, cfg: *tls.Config,
         l.done();
         return;
     };
-    idents.append(gpa, id) catch {
+    idents.append(gpa, .{ .id = id }) catch {
         id.deinit();
         gpa.destroy(id);
         return;
     };
     cfg.identity.store(id, .release);
+    idents.items[idents.items.len - 2].replaced_ms = clock.ms();
     var l = lg.line(gpa, .info);
     _ = l.str("msg", "tls identity reloaded").str("tls_signature", @tagName(id.scheme)).int("tls_cert_not_after", id.not_after);
     l.done();

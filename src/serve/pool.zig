@@ -19,6 +19,7 @@
 //! waits about as long as the queue ahead of it, and none starves.
 
 const std = @import("std");
+const clock = @import("../base/clock.zig");
 const kernel = @import("../kernel/kernel.zig");
 
 pub const Isolation = enum { query, request };
@@ -138,7 +139,7 @@ pub const Pools = struct {
                     if (evicted) continue;
                 }
             }
-            const left = deadline_ms - std.time.milliTimestamp();
+            const left = deadline_ms - clock.ms();
             if (left <= 0) {
                 if (w.got != null) continue;
                 self.dequeue(p, &w);
@@ -185,7 +186,7 @@ pub const Pools = struct {
     pub fn release(self: *Pools, i: usize, k: *kernel.Kernel, healthy: bool) void {
         const p = &self.pools[i];
         if (healthy and !k.exited and self.limits.isolation == .query) {
-            k.idle_since_ms = std.time.milliTimestamp();
+            k.idle_since_ms = clock.ms();
             p.mu.lock();
             defer p.mu.unlock();
             if (p.waiters.popFirst()) |n| {

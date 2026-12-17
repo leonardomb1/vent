@@ -56,6 +56,8 @@ pub const preference = [_]Group{ .x25519_mlkem768, .secp256r1_mlkem768, .secp384
 
 const p256_point = 65;
 const p384_point = 97;
+/// The longest share a client sends, and the longest the server answers.
+pub const max_client_share = p384_point + MlKem1024.PublicKey.bytes_length;
 pub const max_share = p384_point + MlKem1024.ciphertext_length;
 pub const max_secret = 48 + 32;
 
@@ -101,38 +103,47 @@ pub fn answer(g: Group, share: []const u8, out: *Answer) Error!void {
     switch (g) {
         .x25519 => {
             if (share.len != X25519.public_length) return error.IllegalParameter;
-            const x = try x25519(share[0..32]);
+            var x = try x25519(share[0..32]);
+            defer crypto.secureZero(u8, &x.secret);
             out.putShare(&.{&x.public});
             out.putSecret(&.{&x.secret});
         },
         .secp256r1 => {
-            const e = try ecdh(P256, share);
+            var e = try ecdh(P256, share);
+            defer crypto.secureZero(u8, &e.secret);
             out.putShare(&.{&e.public});
             out.putSecret(&.{&e.secret});
         },
         .secp384r1 => {
-            const e = try ecdh(P384, share);
+            var e = try ecdh(P384, share);
+            defer crypto.secureZero(u8, &e.secret);
             out.putShare(&.{&e.public});
             out.putSecret(&.{&e.secret});
         },
         .x25519_mlkem768 => {
             if (share.len != MlKem768.PublicKey.bytes_length + X25519.public_length) return error.IllegalParameter;
-            const k = try encaps(MlKem768, share[0..MlKem768.PublicKey.bytes_length]);
-            const x = try x25519(share[MlKem768.PublicKey.bytes_length..][0..32]);
+            var k = try encaps(MlKem768, share[0..MlKem768.PublicKey.bytes_length]);
+            defer crypto.secureZero(u8, &k.shared_secret);
+            var x = try x25519(share[MlKem768.PublicKey.bytes_length..][0..32]);
+            defer crypto.secureZero(u8, &x.secret);
             out.putShare(&.{ &k.ciphertext, &x.public });
             out.putSecret(&.{ &k.shared_secret, &x.secret });
         },
         .secp256r1_mlkem768 => {
             if (share.len != p256_point + MlKem768.PublicKey.bytes_length) return error.IllegalParameter;
-            const e = try ecdh(P256, share[0..p256_point]);
-            const k = try encaps(MlKem768, share[p256_point..][0..MlKem768.PublicKey.bytes_length]);
+            var e = try ecdh(P256, share[0..p256_point]);
+            defer crypto.secureZero(u8, &e.secret);
+            var k = try encaps(MlKem768, share[p256_point..][0..MlKem768.PublicKey.bytes_length]);
+            defer crypto.secureZero(u8, &k.shared_secret);
             out.putShare(&.{ &e.public, &k.ciphertext });
             out.putSecret(&.{ &e.secret, &k.shared_secret });
         },
         .secp384r1_mlkem1024 => {
             if (share.len != p384_point + MlKem1024.PublicKey.bytes_length) return error.IllegalParameter;
-            const e = try ecdh(P384, share[0..p384_point]);
-            const k = try encaps(MlKem1024, share[p384_point..][0..MlKem1024.PublicKey.bytes_length]);
+            var e = try ecdh(P384, share[0..p384_point]);
+            defer crypto.secureZero(u8, &e.secret);
+            var k = try encaps(MlKem1024, share[p384_point..][0..MlKem1024.PublicKey.bytes_length]);
+            defer crypto.secureZero(u8, &k.shared_secret);
             out.putShare(&.{ &e.public, &k.ciphertext });
             out.putSecret(&.{ &e.secret, &k.shared_secret });
         },
@@ -140,7 +151,8 @@ pub fn answer(g: Group, share: []const u8, out: *Answer) Error!void {
 }
 
 fn x25519(peer: *const [32]u8) Error!struct { public: [32]u8, secret: [32]u8 } {
-    const kp = X25519.KeyPair.generate();
+    var kp = X25519.KeyPair.generate();
+    defer crypto.secureZero(u8, &kp.secret_key);
     const s = X25519.scalarmult(kp.secret_key, peer.*) catch return error.IllegalParameter;
     return .{ .public = kp.public_key, .secret = s };
 }

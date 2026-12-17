@@ -131,6 +131,7 @@ pub fn load(gpa: std.mem.Allocator, cert_path: []const u8, key_path: []const u8,
     const a = id.arena.allocator();
     const cert_pem = std.fs.cwd().readFileAlloc(a, cert_path, 1 << 20) catch |e| return refuse(why, "cannot read the certificate `{s}`: {s}", .{ cert_path, @errorName(e) });
     const key_pem = std.fs.cwd().readFileAlloc(a, key_path, 1 << 20) catch |e| return refuse(why, "cannot read the key `{s}`: {s}", .{ key_path, @errorName(e) });
+    defer crypto.secureZero(u8, key_pem);
 
     var chain: std.ArrayList([]const u8) = .empty;
     var it = Pem{ .text = cert_pem };
@@ -147,7 +148,7 @@ pub fn load(gpa: std.mem.Allocator, cert_path: []const u8, key_path: []const u8,
         return refuse(why, "the certificate in `{s}` is not valid now (valid from {d} to {d}, Unix seconds); renew it", .{ cert_path, leaf.validity.not_before, leaf.validity.not_after });
     id.not_after = leaf.validity.not_after;
 
-    var kit = Pem{ .text = key_pem };
+    var kit = Pem{ .text = key_pem, .wipe = true };
     const key_blk = while (try kit.next(a)) |blk| {
         if (!std.mem.eql(u8, blk.label, "EC PARAMETERS")) break blk;
     } else return refuse(why, "`{s}` holds no PEM private key", .{key_path});
@@ -166,6 +167,7 @@ pub fn load(gpa: std.mem.Allocator, cert_path: []const u8, key_path: []const u8,
         else => return refuse(why, "the key `{s}` cannot be parsed", .{key_path}),
     };
     id.key = parsed;
+    crypto.secureZero(u8, key_blk.der);
 
     const cert_pub = leaf.pubKey();
     const matches = switch (parsed) {
@@ -196,8 +198,11 @@ fn samePoint(comptime S: type, cert_pub: []const u8, mine: S.PublicKey) bool {
 const Pem = struct {
     text: []const u8,
     pos: usize = 0,
+    /// Zero each decoded block once the next is asked for: for key files.
+    wipe: bool = false,
+    last: ?[]u8 = null,
 
-    const Block = struct { label: []const u8, der: []const u8 };
+    const Block = struct { label: []const u8, der: []u8 };
 
     fn next(self: *Pem, a: std.mem.Allocator) !?Block {
         const begin = "-----BEGIN ";
@@ -211,7 +216,9 @@ const Pem = struct {
         self.pos = end + end_marker.len;
         const body = self.text[body_start..end];
         const dec = std.base64.standard.decoderWithIgnore(" \t\r\n");
+        if (self.wipe) if (self.last) |l| crypto.secureZero(u8, l);
         const buf = try a.alloc(u8, body.len);
+        if (self.wipe) self.last = buf;
         const n = dec.decode(buf, body) catch return error.BadPem;
         return .{ .label = label, .der = buf[0..n] };
     }

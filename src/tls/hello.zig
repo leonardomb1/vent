@@ -38,6 +38,8 @@ pub const Hello = struct {
     sni: ?[]const u8 = null,
     early_data: bool = false,
     psk: bool = false,
+    psk_modes: bool = false,
+    has_key_share: bool = false,
 
     pub fn offersSuite(self: *const Hello, s: u16) bool {
         return has16(self.suites, s);
@@ -117,6 +119,7 @@ pub fn parse(body: []const u8) Error!Hello {
                 if (h.sig_algs.len < 2 or h.sig_algs.len % 2 != 0) return error.Decode;
             },
             .key_share => {
+                h.has_key_share = true;
                 var ks = wire.Reader{ .buf = try e.vec(u16) };
                 while (!ks.done()) {
                     const g = try ks.int(u16);
@@ -144,6 +147,10 @@ pub fn parse(body: []const u8) Error!Hello {
                 }
             },
             .early_data => h.early_data = true,
+            .psk_key_exchange_modes => {
+                h.psk_modes = true;
+                e.pos = e.buf.len;
+            },
             .pre_shared_key => {
                 h.psk = true;
                 e.pos = e.buf.len;

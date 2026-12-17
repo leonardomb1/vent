@@ -18,6 +18,7 @@
 //! *tls.Conn, anyerror)`, when `H` declares it, hears of each failed handshake.
 
 const std = @import("std");
+const clock = @import("../base/clock.zig");
 const posix = std.posix;
 const request = @import("request.zig");
 const response = @import("response.zig");
@@ -74,7 +75,7 @@ pub const Conn = struct {
     fn sendParts(self: *Conn, parts: []const []const u8, timeout_ms: u32) void {
         if (self.broken) return;
         if (self.tls) |t| {
-            t.write(parts, std.time.milliTimestamp() + timeout_ms) catch {
+            t.write(parts, clock.ms() + timeout_ms) catch {
                 self.broken = true;
             };
             return;
@@ -85,13 +86,13 @@ pub const Conn = struct {
     fn sendAll(self: *Conn, bytes: []const u8, more: bool, timeout_ms: u32) void {
         if (self.broken) return;
         if (self.tls != null) return self.sendParts(&.{bytes}, timeout_ms);
-        const deadline = std.time.milliTimestamp() + timeout_ms;
+        const deadline = clock.ms() + timeout_ms;
         var off: usize = 0;
         const flags: u32 = posix.MSG.NOSIGNAL | (if (more) @as(u32, posix.MSG.MORE) else 0);
         while (off < bytes.len) {
             const n = posix.send(self.fd, bytes[off..], flags | posix.MSG.DONTWAIT) catch |e| switch (e) {
                 error.WouldBlock => {
-                    const left = deadline - std.time.milliTimestamp();
+                    const left = deadline - clock.ms();
                     if (left <= 0 or !waitFd(self.fd, posix.POLL.OUT, @intCast(@min(left, std.math.maxInt(i32))))) {
                         self.broken = true;
                         return;
@@ -210,7 +211,10 @@ pub fn Server(comptime H: type) type {
                 tconn = self.gpa.create(tls.Conn) catch return;
                 tconn.?.* = .{ .cfg = tc, .stop = &self.stopping };
             }
-            defer if (tconn) |t| self.gpa.destroy(t);
+            defer if (tconn) |t| {
+                t.wipe();
+                self.gpa.destroy(t);
+            };
             while (!self.stopped()) {
                 const fd = posix.accept(self.listener.fd, null, null, posix.SOCK.CLOEXEC) catch |e| switch (e) {
                     error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => {
@@ -229,16 +233,20 @@ pub fn Server(comptime H: type) type {
                 conn.tls = null;
                 if (tconn) |t| {
                     t.reset(fd);
-                    if (t.handshake(std.time.milliTimestamp() + self.cfg.head_timeout_ms)) {
+                    if (t.handshake(clock.ms() + self.cfg.head_timeout_ms)) {
                         conn.tls = t;
                     } else |e| {
                         if (@hasDecl(H, "tlsFailed")) H.tlsFailed(self.handler, t, e);
+                        t.wipe();
                         posix.close(fd);
                         continue;
                     }
                 }
                 self.serveConn(&conn);
-                if (conn.tls) |t| t.close();
+                if (conn.tls) |t| {
+                    t.close();
+                    t.wipe();
+                }
                 posix.close(fd);
                 if (conn.body.capacity > self.cfg.max_body) {
                     conn.body.deinit(self.gpa);
@@ -251,7 +259,7 @@ pub fn Server(comptime H: type) type {
             while (!self.stopped() and !conn.broken) {
                 const first_wait = if (conn.len == 0) self.cfg.idle_timeout_ms else self.cfg.head_timeout_ms;
                 if (conn.len == 0 and !self.readMore(conn, first_wait)) return;
-                const head_deadline = std.time.milliTimestamp() + self.cfg.head_timeout_ms;
+                const head_deadline = clock.ms() + self.cfg.head_timeout_ms;
                 var head: request.Head = undefined;
                 while (true) {
                     switch (request.parse(conn.buf[0..conn.len])) {
@@ -265,7 +273,7 @@ pub fn Server(comptime H: type) type {
                             return;
                         },
                         .partial => {
-                            const left = head_deadline - std.time.milliTimestamp();
+                            const left = head_deadline - clock.ms();
                             if (left <= 0 or !self.readMore(conn, @intCast(left))) {
                                 if (conn.len > 0 and !conn.broken) {
                                     var ex = Exchange{ .conn = conn, .head = null, .body = "", .keep_alive = false, .write_timeout_ms = self.cfg.write_timeout_ms };
@@ -310,9 +318,9 @@ pub fn Server(comptime H: type) type {
             conn.body.ensureTotalCapacity(self.gpa, want) catch return null;
             conn.body.appendSliceAssumeCapacity(conn.buf[head.len..conn.len]);
             conn.len = head.len;
-            const deadline = std.time.milliTimestamp() + self.cfg.body_timeout_ms;
+            const deadline = clock.ms() + self.cfg.body_timeout_ms;
             while (conn.body.items.len < want) {
-                const left = deadline - std.time.milliTimestamp();
+                const left = deadline - clock.ms();
                 if (left <= 0) return null;
                 const room = conn.body.allocatedSlice()[conn.body.items.len..want];
                 const n = self.recvInto(conn, room, @intCast(left)) orelse return null;
@@ -334,30 +342,37 @@ pub fn Server(comptime H: type) type {
         /// timeout, a closed peer or a stop.
         fn recvInto(self: *Self, conn: *Conn, buf: []u8, timeout_ms: u32) ?usize {
             if (conn.tls) |t| {
-                const n = t.read(buf, std.time.milliTimestamp() + timeout_ms) catch |e| {
+                const n = t.read(buf, clock.ms() + timeout_ms) catch |e| {
                     if (e != error.Timeout) conn.broken = true;
                     return null;
                 };
                 if (n == 0) conn.broken = true;
                 return if (n == 0) null else n;
             }
-            if (!self.waitReadable(conn.fd, timeout_ms)) return null;
-            const n = posix.recv(conn.fd, buf, 0) catch {
-                conn.broken = true;
-                return null;
-            };
-            if (n == 0) {
-                conn.broken = true;
-                return null;
+            const deadline = clock.ms() + timeout_ms;
+            while (true) {
+                const left = deadline - clock.ms();
+                if (left <= 0 or !self.waitReadable(conn.fd, @intCast(left))) return null;
+                const n = posix.recv(conn.fd, buf, posix.MSG.DONTWAIT) catch |e| switch (e) {
+                    error.WouldBlock => continue,
+                    else => {
+                        conn.broken = true;
+                        return null;
+                    },
+                };
+                if (n == 0) {
+                    conn.broken = true;
+                    return null;
+                }
+                return n;
             }
-            return n;
         }
 
         /// Waits for `fd` to be readable, in slices so a stop is seen.
         fn waitReadable(self: *Self, fd: posix.fd_t, timeout_ms: u32) bool {
-            const deadline = std.time.milliTimestamp() + timeout_ms;
+            const deadline = clock.ms() + timeout_ms;
             while (!self.stopped()) {
-                const left = deadline - std.time.milliTimestamp();
+                const left = deadline - clock.ms();
                 if (left <= 0) return false;
                 if (waitFd(fd, posix.POLL.IN, @intCast(@min(left, poll_slice_ms)))) return true;
             }
