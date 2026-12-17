@@ -30,6 +30,8 @@ const Opts = struct {
     accept_rate: u32 = 20,
     exempt_loopback: bool = true,
     max_pending: usize = 64 << 20,
+    /// Proxies whose X-Forwarded-For names the client.
+    trusted: []const vent.ip.Cidr = &.{},
 };
 
 const Harness = struct {
@@ -85,6 +87,7 @@ const Harness = struct {
             .params_key = &test_params_key,
             .metrics = &h.metrics,
             .tracer = opts.tracer,
+            .trusted = opts.trusted,
         };
         h.ident = null;
         if (opts.tls) {
@@ -723,7 +726,7 @@ test "e2e: traces: the caller's traceparent, a server span and the kernel's, no 
     _ = try std.fmt.hexToBytes(&tid, "4bf92f3577b34da6a3ce929d0e0e4736");
     try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, body, &tid));
     try std.testing.expect(std.mem.indexOf(u8, body, &[_]u8{ 0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7 }) != null);
-    for ([_][]const u8{ "GET /v1/q/finance/revenue", "kernel.acquire", "kernel.run", "http.route", "/v1/q/finance/revenue", "http.response.status_code", "vent.endpoint", "vent.kernel.pid", "service.name" }) |want| {
+    for ([_][]const u8{ "GET /v1/q/finance/revenue", "kernel.acquire", "kernel.run", "http.route", "/v1/q/finance/revenue", "http.response.status_code", "vent.endpoint", "vent.kernel.pid", "service.name", "client.address", "network.peer.address", "127.0.0.1" }) |want| {
         if (std.mem.indexOf(u8, body, want) == null) {
             std.debug.print("no `{s}` in the spans\n", .{want});
             return error.TestMissing;
@@ -740,6 +743,60 @@ test "e2e: traces: the caller's traceparent, a server span and the kernel's, no 
     try std.testing.expect(std.mem.indexOf(u8, body, "LONGMETHOD") == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "_OTHER") != null);
     try std.testing.expectEqual(@as(u64, 5), ex.exported.load(.monotonic));
+}
+
+/// The access line of the request for `path` in `logged`.
+fn lineFor(logged: []const u8, path: []const u8) ![]const u8 {
+    var buf: [128]u8 = undefined;
+    const key = try std.fmt.bufPrint(&buf, "\"path\":\"{s}\"", .{path});
+    var it = std.mem.splitScalar(u8, logged, '\n');
+    while (it.next()) |l| if (std.mem.indexOf(u8, l, key) != null) return l;
+    std.debug.print("no access line for {s} in:\n{s}\n", .{ path, logged });
+    return error.TestMissing;
+}
+
+fn holds(line: []const u8, part: []const u8) bool {
+    return std.mem.indexOf(u8, line, part) != null;
+}
+
+test "e2e: the client is the connection, or what a trusted proxy's X-Forwarded-For names" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const plain = try tmp.dir.createFile("plain", .{ .read = true });
+    defer plain.close();
+    const h1 = try Harness.start(std.testing.allocator, .{ .log_fd = plain.handle });
+    _ = try h1.raw(a, "GET /forged HTTP/1.1\r\nHost: t\r\nX-Forwarded-For: 203.0.113.9\r\nConnection: close\r\n\r\n");
+    _ = try h1.raw(a, "GET /refused HTTP/1.1\r\nHost: t\r\nAuthorization: a\r\nAuthorization: b\r\nConnection: close\r\n\r\n");
+    h1.stop();
+    const l1 = try tmp.dir.readFileAlloc(a, "plain", 1 << 20);
+    const forged = try lineFor(l1, "/forged");
+    try std.testing.expect(holds(forged, "\"client\":\"127.0.0.1\"") and !holds(forged, "\"peer\"") and !holds(forged, "203.0.113.9"));
+    try std.testing.expect(holds(l1, "\"msg\":\"request refused\"") and holds(l1, "\"reason\":\"more than one Authorization header; send one\",\"client\":\"127.0.0.1\""));
+
+    const proxied = try tmp.dir.createFile("proxied", .{ .read = true });
+    defer proxied.close();
+    const trusted = [_]vent.ip.Cidr{ vent.ip.parseCidr("127.0.0.1").?, vent.ip.parseCidr("10.0.0.0/8").? };
+    const h2 = try Harness.start(std.testing.allocator, .{ .log_fd = proxied.handle, .trusted = &trusted });
+    _ = try h2.raw(a, "GET /via HTTP/1.1\r\nHost: t\r\nX-Forwarded-For: 6.6.6.6, 203.0.113.9\r\nConnection: close\r\n\r\n");
+    _ = try h2.raw(a, "GET /chain HTTP/1.1\r\nHost: t\r\nX-Forwarded-For: 6.6.6.6, 203.0.113.9\r\nx-forwarded-for: 10.1.2.3\r\nConnection: close\r\n\r\n");
+    _ = try h2.raw(a, "GET /six HTTP/1.1\r\nHost: t\r\nX-Forwarded-For: [2001:DB8::7]:443\r\nConnection: close\r\n\r\n");
+    _ = try h2.raw(a, "GET /junk HTTP/1.1\r\nHost: t\r\nX-Forwarded-For: 203.0.113.9, junk\r\nConnection: close\r\n\r\n");
+    _ = try h2.raw(a, "GET /direct HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    h2.stop();
+    const l2 = try tmp.dir.readFileAlloc(a, "proxied", 1 << 20);
+    for ([_][]const u8{ "/via", "/chain" }) |path| {
+        const l = try lineFor(l2, path);
+        try std.testing.expect(holds(l, "\"client\":\"203.0.113.9\",\"peer\":\"127.0.0.1\"") and !holds(l, "6.6.6.6"));
+    }
+    try std.testing.expect(holds(try lineFor(l2, "/six"), "\"client\":\"2001:db8::7\",\"peer\":\"127.0.0.1\""));
+    for ([_][]const u8{ "/junk", "/direct" }) |path| {
+        const l = try lineFor(l2, path);
+        try std.testing.expect(holds(l, "\"client\":\"127.0.0.1\"") and !holds(l, "\"peer\""));
+    }
 }
 
 test "e2e: a param value basalt refuses is the client's 400, and never in the log" {

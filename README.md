@@ -111,14 +111,17 @@ name files, hosts and tables the caller has no business seeing.
   against the file's version on every read, so any params are served from memory:
   on TPC-H sf1 `lineitem`, a date-range revenue query goes from 25 ms to 5 ms after
   its first run. Each kernel holds its own cache, so size it per kernel.
-- **Logs.** One JSON line per request on stderr: trace id, endpoint, status, rows,
-  bytes, milliseconds. Param values are never logged: when a query fails, the
+- **Logs.** One JSON line per request on stderr: trace id, client address,
+  endpoint, status, rows, bytes, milliseconds. Param values are never logged: when a query fails, the
   kernel's error goes to the log with the request's param values (3 characters
   and longer, and all of a value basalt refused for its type) replaced by `…`;
   such a refusal is the client's 400, in basalt's words. `--log-file vent.log`
   writes to a file instead, rotated past `--log-max-size` (100MiB) to
   `vent.log.1`, `.2`, ... keeping `--log-keep` (5) of them; SIGHUP reopens it, for
   logrotate (`--log-max-size 0` leaves rotation to it).
+- **Stopping.** SIGTERM or SIGINT refuses new connections at once and closes the
+  idle ones, so a proxy in front moves to another vent without waiting, and the
+  requests in flight are answered before vent exits.
 
 ## Metrics
 
@@ -271,6 +274,17 @@ public CAs do not take them yet.
   address at once: its other connections wait their turn, so a few addresses
   slow to handshake or to read their answers, the waits a worker still does,
   cannot take every worker.
+- **Behind a proxy.** Each log line names the `client`, the connection's address.
+  `--trusted-proxy 127.0.0.1` (addresses or CIDR ranges, comma-separated or
+  repeated) names the proxies whose `X-Forwarded-For` vent believes: from one of
+  them, the client is the rightmost address in the header that is not itself a
+  trusted proxy, and the proxy is logged as `peer`. An entry that is not an
+  address ends the search and the connection's address stands; from any other
+  address the header is ignored, so a client cannot choose what the log says of
+  it. Traces carry the same as `client.address` and `network.peer.address`. The
+  per-address limits still count connections, which a proxy shares among its
+  clients, so behind one they apply to the proxy (or to nothing, from loopback):
+  limits per client belong in the proxy.
 
 ## Development
 

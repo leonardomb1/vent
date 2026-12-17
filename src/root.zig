@@ -4,6 +4,7 @@ pub const json = @import("base/json.zig");
 pub const units = @import("base/units.zig");
 pub const trace = @import("base/trace.zig");
 pub const sys = @import("base/sys.zig");
+pub const ip = @import("base/ip.zig");
 pub const request = @import("http/request.zig");
 pub const response = @import("http/response.zig");
 pub const url = @import("http/url.zig");

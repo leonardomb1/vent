@@ -34,11 +34,13 @@
 //! The handler type `H` has `serve(*H, *Exchange)` for each parsed request, and
 //! `refuse(*H, *Exchange, request.Problem)` for a head the parser refused: the
 //! handler owns the body's format, the server only HTTP. `tlsFailed(*H,
-//! *tls.Conn, anyerror)` and `tlsDone(*H, *tls.Conn)`, when `H` declares them,
-//! hear of each failed and each finished handshake. `stats` counts connections.
+//! *tls.Conn, anyerror, ip.Addr)` and `tlsDone(*H, *tls.Conn)`, when `H` declares
+//! them, hear of each failed (with the peer's address) and each finished
+//! handshake. `stats` counts connections.
 
 const std = @import("std");
 const clock = @import("../base/clock.zig");
+const netip = @import("../base/ip.zig");
 const posix = std.posix;
 const request = @import("request.zig");
 const response = @import("response.zig");
@@ -112,6 +114,7 @@ pub const Listener = struct {
 /// for the next one.
 pub const Conn = struct {
     fd: posix.socket_t,
+    peer: netip.Addr = 0,
     buf: [request.max_head]u8 = undefined,
     len: usize = 0,
     body: std.ArrayList(u8) = .empty,
@@ -127,8 +130,9 @@ pub const Conn = struct {
     body_deadline: i64 = 0,
     continued: bool = false,
 
-    fn begin(self: *Conn, fd: posix.socket_t) void {
+    fn begin(self: *Conn, fd: posix.socket_t, peer: netip.Addr) void {
         self.fd = fd;
+        self.peer = peer;
         self.len = 0;
         self.broken = false;
         self.tls = null;
@@ -199,6 +203,11 @@ pub const Exchange = struct {
 
     pub fn fd(self: *const Exchange) posix.socket_t {
         return self.conn.fd;
+    }
+
+    /// The address of the connection's other end: the client, or a proxy.
+    pub fn peer(self: *const Exchange) netip.Addr {
+        return self.conn.peer;
     }
 
     /// Sends the response; a second call is ignored.
@@ -418,7 +427,7 @@ pub fn Server(comptime H: type) type {
                 };
                 posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
                 const e = &self.entries[i];
-                e.* = .{ .fd = fd, .ip = key orelse 0, .limited = key != null, .fresh = true, .deadline = now + self.cfg.head_timeout_ms, .waiting = true, .gen = e.gen +% 1, .next = e.next };
+                e.* = .{ .fd = fd, .ip = key orelse 0, .peer = netip.ofSockaddr(&addr) orelse 0, .limited = key != null, .fresh = true, .deadline = now + self.cfg.head_timeout_ms, .waiting = true, .gen = e.gen +% 1, .next = e.next };
                 _ = self.stats.open.fetchAdd(1, .monotonic);
                 _ = self.stats.idle.fetchAdd(1, .monotonic);
                 self.watch(.ADD, fd, e.tag(i), wait_events) catch self.close(i);
@@ -517,7 +526,7 @@ pub fn Server(comptime H: type) type {
             const e = &self.entries[i];
             const ip = e.ip;
             defer self.q.done(job, ip);
-            conn.begin(e.fd);
+            conn.begin(e.fd, e.peer);
             if (tconn) |t| {
                 if (e.fresh) {
                     t.reset(e.fd);
@@ -526,7 +535,7 @@ pub fn Server(comptime H: type) type {
                     if (ok) |_| {
                         if (@hasDecl(H, "tlsDone")) H.tlsDone(self.handler, t);
                     } else |err| {
-                        if (@hasDecl(H, "tlsFailed")) H.tlsFailed(self.handler, t, err);
+                        if (@hasDecl(H, "tlsFailed")) H.tlsFailed(self.handler, t, err, e.peer);
                         t.wipe();
                         return self.close(i);
                     }
@@ -797,7 +806,10 @@ const wait_events = linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.ONESHOT;
 /// or a queue between them, does. `saved` keeps an idle TLS connection's keys.
 const Entry = struct {
     fd: posix.socket_t = -1,
+    /// The address the limits count against: an IPv6 /64, 0 when untracked.
     ip: u128 = 0,
+    /// The peer's whole address.
+    peer: netip.Addr = 0,
     limited: bool = false,
     fresh: bool = false,
     waiting: bool = false,

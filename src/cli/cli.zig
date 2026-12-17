@@ -337,6 +337,7 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         .metrics = &mets,
         .tracer = if (tracer) |*t| t else null,
         .sample = opts.otlp_sample orelse 1,
+        .trusted = opts.trusted_proxy.slice(),
     };
     const listener = server.Listener.open(addr) catch |e| {
         try err.print("error: cannot listen on {s}: {s}\n", .{ opts.listen, @errorName(e) });
@@ -397,6 +398,7 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         .str("auth", if (keys != null) "keys" else if (opts.public) "public" else "none on loopback");
     if (keys) |k| _ = started.int("callers", k.callers.len).flag("client_certificates", opts.tls_client_ca != null);
     _ = started.int("max_connections", max_conns).int("per_ip", opts.per_ip).int("per_ip_rate", opts.per_ip_rate);
+    if (opts.trusted_proxy.n > 0) _ = started.int("trusted_proxies", opts.trusted_proxy.n);
     if (opts.max_connections == null and max_conns < default_max_connections) _ = started.str("note", "max_connections lowered to fit the open-file limit");
     if (opts.metrics_listen) |m| _ = started.str("metrics", m);
     if (opts.otlp_endpoint) |u| _ = started.str("otlp_endpoint", u).str("service_instance_id", &instance_hex);

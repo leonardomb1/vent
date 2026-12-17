@@ -26,6 +26,12 @@
 //! asked: a plain hash of a date or a small id could be guessed back, a keyed one
 //! cannot without the key, which never leaves the process.
 //!
+//! Each line names the `client`: the connection's address, or behind a proxy
+//! given in `--trusted-proxy` the address its X-Forwarded-For names (ip.zig's
+//! rule), with the proxy as `peer`. A header from any other address is ignored,
+//! so a client cannot choose what the log says of it. The limits per address
+//! still count connections, which a proxy shares between its clients.
+//!
 //! A request may carry a W3C `traceparent`; its trace id then becomes the
 //! request's, in the answer and the log too. With an OTLP exporter a request that
 //! is sampled (the caller's flag when it sent one, else `--otlp-sample` of trace
@@ -45,6 +51,7 @@
 
 const std = @import("std");
 const clock = @import("../base/clock.zig");
+const netip = @import("../base/ip.zig");
 const server = @import("../http/server.zig");
 const tls = @import("../tls/server.zig");
 const request = @import("../http/request.zig");
@@ -76,6 +83,9 @@ const json_type = "application/json";
 
 /// What the access line reports of a request.
 const Access = struct {
+    /// Who sent the request, and the trusted proxy it came through, if any.
+    client: netip.Addr = 0,
+    proxy: ?netip.Addr = null,
     /// The catalog endpoint the path names, known or not to the caller.
     index: ?usize = null,
     endpoint: []const u8 = "",
@@ -124,6 +134,8 @@ pub const App = struct {
     tracer: ?*exporter.Exporter = null,
     /// The share of trace ids traced when the caller sent no `traceparent`.
     sample: f64 = 1,
+    /// The proxies whose X-Forwarded-For names the client.
+    trusted: []const netip.Cidr = &.{},
 
     pub fn serve(self: *App, ex: *server.Exchange) void {
         const t0 = clock.ms();
@@ -139,7 +151,11 @@ pub const App = struct {
             parent = p;
             id = p.trace;
         };
-        var acc = Access{};
+        var acc = Access{ .client = ex.peer() };
+        if (self.trusted.len > 0 and netip.inAny(self.trusted, acc.client)) if (forwarded(head, self.trusted)) |c| {
+            acc.proxy = acc.client;
+            acc.client = c;
+        };
         self.route(a, ex, head, &id, &acc) catch |e| {
             self.fail(a, ex, &id, 500, "internal", "the server could not answer this request");
             var l = self.log.line(self.gpa, .@"error");
@@ -149,6 +165,7 @@ pub const App = struct {
         var l = self.log.line(self.gpa, .info);
         _ = l.str("msg", "request").str("trace_id", &id).str("method", head.method_text).str("path", head.path)
             .int("status", ex.status).int("bytes", ex.sent).int("ms", @intCast(@max(clock.ms() - t0, 0)));
+        addresses(&l, acc.client, acc.proxy);
         if (acc.endpoint.len > 0) _ = l.str("endpoint", acc.endpoint).int("rows", acc.rows).flag("cached", acc.cached);
         if (acc.pid != 0) _ = l.int("kernel_pid", @intCast(acc.pid));
         if (acc.scan) |s| _ = l.int("scan_hits", s.hits).int("scan_misses", s.misses).int("scan_bytes", s.bytes);
@@ -178,6 +195,10 @@ pub const App = struct {
         if (http_route) |r| try s.attr("http.route", .{ .str = r });
         try s.attr("http.response.status_code", .{ .int = ex.status });
         try s.attr("network.protocol.version", .{ .str = "1.1" });
+        var cb: [netip.max_text]u8 = undefined;
+        try s.attr("client.address", .{ .str = netip.format(acc.client, &cb) });
+        var pb: [netip.max_text]u8 = undefined;
+        try s.attr("network.peer.address", .{ .str = netip.format(acc.proxy orelse acc.client, &pb) });
         const t = ex.tlsInfo();
         try s.attr("url.scheme", .{ .str = if (t != null) "https" else "http" });
         if (t) |info| {
@@ -226,10 +247,11 @@ pub const App = struct {
     }
 
     /// Logs a failed TLS handshake: what vent or the client said, and how far it got.
-    pub fn tlsFailed(self: *App, t: *tls.Conn, e: anyerror) void {
+    pub fn tlsFailed(self: *App, t: *tls.Conn, e: anyerror, peer: netip.Addr) void {
         if (self.metrics) |m| m.tlsFailed(t);
         var l = self.log.line(self.gpa, .info);
         _ = l.str("msg", "tls handshake failed").str("error", @errorName(e));
+        addresses(&l, peer, null);
         if (t.sent_alert) |a| _ = l.str("sent_alert", @tagName(a));
         if (t.peer_alert) |a| _ = l.int("peer_alert", a);
         if (t.group) |g| _ = l.str("tls_group", g.name());
@@ -243,6 +265,7 @@ pub const App = struct {
         self.fail(fba.allocator(), ex, &id, p.status, codeFor(p.status), p.msg);
         var l = self.log.line(self.gpa, .info);
         _ = l.str("msg", "request refused").str("trace_id", &id).int("status", p.status).str("reason", p.msg);
+        addresses(&l, ex.peer(), null);
         l.done();
         if (self.metrics) |m| m.request(null, p.status, null);
     }
@@ -617,6 +640,27 @@ fn redactOr(a: std.mem.Allocator, msg: []const u8, bound: []const u8, refused: ?
 }
 
 /// The first 16 bytes of HMAC-SHA256(key, bound params), as hex.
+/// The client a trusted proxy's X-Forwarded-For headers name, all of them in order.
+fn forwarded(head: *const request.Head, trusted: []const netip.Cidr) ?netip.Addr {
+    var values: [request.max_headers][]const u8 = undefined;
+    var n: usize = 0;
+    for (head.headers[0..head.n_headers]) |h| if (std.ascii.eqlIgnoreCase(h.name, "x-forwarded-for")) {
+        values[n] = h.value;
+        n += 1;
+    };
+    return netip.forwardedFor(values[0..n], trusted);
+}
+
+/// The access line's `client`, and `peer` when a trusted proxy passed it on.
+fn addresses(l: *log.Line, client: netip.Addr, proxy: ?netip.Addr) void {
+    var cb: [netip.max_text]u8 = undefined;
+    _ = l.str("client", netip.format(client, &cb));
+    if (proxy) |p| {
+        var pb: [netip.max_text]u8 = undefined;
+        _ = l.str("peer", netip.format(p, &pb));
+    }
+}
+
 fn paramsMac(key: *const [32]u8, bound: []const u8) [32]u8 {
     var mac: [32]u8 = undefined;
     std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, bound, key);

@@ -1,9 +1,11 @@
 //! The flags of `vent serve` and `vent check`. Each takes `--flag value` or
 //! `--flag=value`, but a switch (`--tls-pq-only`) takes no value; a bad value is
-//! refused with what the flag takes, and the command exits 2.
+//! refused with what the flag takes, and the command exits 2. A flag given twice
+//! takes the last value, but `--trusted-proxy`, a list, takes every one.
 
 const std = @import("std");
 const units = @import("../base/units.zig");
+const ip = @import("../base/ip.zig");
 const pool = @import("../serve/pool.zig");
 const log = @import("../serve/log.zig");
 
@@ -43,13 +45,26 @@ pub const Serve = struct {
     metrics_listen: ?[]const u8 = null,
     otlp_endpoint: ?[]const u8 = null,
     otlp_sample: ?f64 = null,
+    trusted_proxy: Trusted = .{},
+};
+
+/// The proxies whose X-Forwarded-For names the client (`--trusted-proxy`).
+pub const Trusted = struct {
+    ranges: [max_trusted]ip.Cidr = undefined,
+    n: usize = 0,
+
+    pub const max_trusted = 64;
+
+    pub fn slice(self: *const Trusted) []const ip.Cidr {
+        return self.ranges[0..self.n];
+    }
 };
 
 /// The log file's rotation when the flags leave it out.
 pub const default_log_max_size = 100 << 20;
 pub const default_log_keep = 5;
 
-const Kind = enum { text, count, duration, size, isolation, level, switch_, ratio };
+const Kind = enum { text, count, duration, size, isolation, level, switch_, ratio, cidrs };
 
 const Spec = struct { flag: []const u8, field: []const u8, kind: Kind, what: []const u8 };
 
@@ -89,6 +104,7 @@ pub const specs = [_]Spec{
     .{ .flag = "--metrics-listen", .field = "metrics_listen", .kind = .text, .what = "an address and port to serve Prometheus /metrics on, in plain HTTP, such as 127.0.0.1:9464" },
     .{ .flag = "--otlp-endpoint", .field = "otlp_endpoint", .kind = .text, .what = "the http:// base URL of an OpenTelemetry collector to send traces to, such as http://127.0.0.1:4318" },
     .{ .flag = "--otlp-sample", .field = "otlp_sample", .kind = .ratio, .what = "the share of requests traced, from 0 to 1, such as 0.1 (a caller's traceparent decides for its own)" },
+    .{ .flag = "--trusted-proxy", .field = "trusted_proxy", .kind = .cidrs, .what = "the addresses or CIDR ranges of proxies whose X-Forwarded-For names the client, such as 127.0.0.1 or 10.0.0.0/8, comma-separated or repeated (64 at most)" },
 };
 
 /// Parses `args` (the command's own, after its name) into `out`; null after a
@@ -149,6 +165,7 @@ fn set(out: *Serve, spec: Spec, value: []const u8) bool {
                 .level => if (T == log.Level) std.meta.stringToEnum(log.Level, value) else null,
                 .switch_ => if (T == bool) true else null,
                 .ratio => if (T == ?f64) ratioOf(value) else null,
+                .cidrs => if (T == Trusted) withCidrs(@field(out, f.name), value) else null,
             };
             if (v) |x| {
                 @field(out, f.name) = x;
@@ -158,6 +175,20 @@ fn set(out: *Serve, spec: Spec, value: []const u8) bool {
         }
     }
     return false;
+}
+
+/// `into` with the comma-separated ranges of `value` added; null when one is not
+/// a range or there would be more than `max_trusted`.
+fn withCidrs(into: Trusted, value: []const u8) ?Trusted {
+    var t = into;
+    var it = std.mem.splitScalar(u8, value, ',');
+    while (it.next()) |part| {
+        const c = ip.parseCidr(std.mem.trim(u8, part, " ")) orelse return null;
+        if (t.n == Trusted.max_trusted) return null;
+        t.ranges[t.n] = c;
+        t.n += 1;
+    }
+    return t;
 }
 
 fn ratioOf(value: []const u8) ??f64 {
@@ -190,7 +221,7 @@ fn parseOk(args: []const []const u8) !Serve {
 fn parseRefusal(args: []const []const u8) ![]const u8 {
     var s = Serve{};
     const S = struct {
-        var buf: [256]u8 = undefined;
+        var buf: [1024]u8 = undefined;
     };
     var w = std.Io.Writer.fixed(&S.buf);
     if ((try parseServe(args, &s, &w)) != null) return error.TestExpectedRefusal;
@@ -230,4 +261,19 @@ test "args.parseServe: refusals name the flag and what it takes" {
     try std.testing.expectEqualStrings("error: --timeout takes how long a query may run, such as 30s, not `30`\n", try parseRefusal(&.{"--timeout=30"}));
     try std.testing.expectEqualStrings("error: --listen takes an address and port, such as 127.0.0.1:8080 or [::1]:8080\n", try parseRefusal(&.{"--listen"}));
     try std.testing.expectEqualStrings("error: one folder of SQL files is served, and `b` is a second; see `vent help`\n", try parseRefusal(&.{ "a", "b" }));
+}
+test "args.parseServe: --trusted-proxy adds every range, listed or repeated, and refuses what is none" {
+    const s = try parseOk(&.{ "q", "--trusted-proxy", "127.0.0.1, ::1", "--trusted-proxy=10.0.0.0/8" });
+    try std.testing.expectEqual(@as(usize, 3), s.trusted_proxy.n);
+    try std.testing.expect(ip.inAny(s.trusted_proxy.slice(), ip.parse("10.9.9.9").?));
+    try std.testing.expect(ip.inAny(s.trusted_proxy.slice(), ip.parse("::1").?));
+    try std.testing.expect(!ip.inAny(s.trusted_proxy.slice(), ip.parse("11.0.0.1").?));
+    try std.testing.expectEqual(@as(usize, 0), (try parseOk(&.{"q"})).trusted_proxy.n);
+    const r = try parseRefusal(&.{ "q", "--trusted-proxy", "10.0.0.1/8" });
+    try std.testing.expect(std.mem.startsWith(u8, r, "error: --trusted-proxy takes the addresses or CIDR ranges"));
+    try std.testing.expect(std.mem.endsWith(u8, r, "not `10.0.0.1/8`\n"));
+    var many: [65 * 10]u8 = undefined;
+    var w = std.Io.Writer.fixed(&many);
+    for (0..65) |k| try w.print("{s}10.0.0.{d}", .{ if (k == 0) "" else ",", k });
+    _ = try parseRefusal(&.{ "q", "--trusted-proxy", w.buffered() });
 }
