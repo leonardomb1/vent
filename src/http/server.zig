@@ -32,7 +32,7 @@ pub const Config = struct {
     idle_timeout_ms: u32 = 5_000,
     body_timeout_ms: u32 = 30_000,
     write_timeout_ms: u32 = 30_000,
-    tls: ?*const tls.Config = null,
+    tls: ?*tls.Config = null,
 };
 
 /// How long one poll waits before the loop looks at `stopping` again.

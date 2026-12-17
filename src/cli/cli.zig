@@ -222,7 +222,7 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         std.Thread.sleep(100 * std.time.ns_per_ms);
         const now = clock.ms();
         if (reload_requested.swap(false, .acq_rel) and https) reload(gpa, &opts, &tls_cfg, &idents, &lg);
-        retire(gpa, &idents, now);
+        retire(gpa, &idents, &tls_cfg);
         if (now - last_reap >= 1000) {
             pools.reap(now);
             last_reap = now;
@@ -236,24 +236,20 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     return 0;
 }
 
-/// An identity vent loaded, and when a reload replaced it.
-const Held = struct { id: *identity.Identity, replaced_ms: ?i64 = null };
+/// An identity vent loaded, and whether a reload replaced it.
+const Held = struct { id: *identity.Identity, replaced: bool = false };
 
-/// How long a replaced identity is kept: a handshake holds the one it began with
-/// for at most its head timeout (10 s), and a minute leaves margin. Then its
-/// private key is zeroed and freed.
-const retire_ms = 60 * std.time.ms_per_s;
-
-fn retire(gpa: std.mem.Allocator, idents: *std.ArrayList(Held), now: i64) void {
+/// Zeroes and frees each replaced identity no handshake holds any more.
+fn retire(gpa: std.mem.Allocator, idents: *std.ArrayList(Held), cfg: *tls.Config) void {
     var i: usize = 0;
     while (i < idents.items.len) {
         const held = idents.items[i];
-        if (held.replaced_ms) |at| if (now - at >= retire_ms) {
+        if (held.replaced and cfg.idle(held.id)) {
             held.id.deinit();
             gpa.destroy(held.id);
             _ = idents.orderedRemove(i);
             continue;
-        };
+        }
         i += 1;
     }
 }
@@ -267,7 +263,7 @@ fn loadIdentity(gpa: std.mem.Allocator, cert: []const u8, key: []const u8, why: 
 
 /// Loads the certificate and key again and serves them from the next handshake;
 /// the identity they replace stays alive for the handshakes still using it, until
-/// `retire` frees it.
+/// `retire` frees it once none does.
 fn reload(gpa: std.mem.Allocator, opts: *const args_mod.Serve, cfg: *tls.Config, idents: *std.ArrayList(Held), lg: *log.Log) void {
     var why = identity.Refusal{};
     const id = loadIdentity(gpa, opts.tls_cert.?, opts.tls_key.?, &why) catch |e| {
@@ -281,8 +277,10 @@ fn reload(gpa: std.mem.Allocator, opts: *const args_mod.Serve, cfg: *tls.Config,
         gpa.destroy(id);
         return;
     };
-    cfg.identity.store(id, .release);
-    idents.items[idents.items.len - 2].replaced_ms = clock.ms();
+    const old = cfg.swap(id);
+    for (idents.items) |*held| {
+        if (held.id == old) held.replaced = true;
+    }
     var l = lg.line(gpa, .info);
     _ = l.str("msg", "tls identity reloaded").str("tls_signature", @tagName(id.scheme)).int("tls_cert_not_after", id.not_after);
     l.done();

@@ -33,14 +33,46 @@ const identity = @import("identity.zig");
 const wire = @import("wire.zig");
 
 pub const Config = struct {
-    /// The identity a handshake starting now uses; `vent serve` swaps it on
-    /// SIGHUP. One replaced stays alive while vent runs, so a handshake that began
-    /// with it ends with it.
-    identity: std.atomic.Value(*const identity.Identity),
+    /// Guards `current` and every identity's `holders`.
+    mu: std.Thread.Mutex = .{},
+    /// The identity a handshake starting now takes; `swap` replaces it (SIGHUP).
+    /// A handshake holds its identity from `acquire` to `release`, counted under
+    /// `mu`, so one replaced is freed only once `idle`: never while a handshake can
+    /// still sign with it, however long that handshake is held up.
+    current: *identity.Identity,
     pq_only: bool = false,
 
-    pub fn init(id: *const identity.Identity, pq_only: bool) Config {
-        return .{ .identity = .init(id), .pq_only = pq_only };
+    pub fn init(id: *identity.Identity, pq_only: bool) Config {
+        return .{ .current = id, .pq_only = pq_only };
+    }
+
+    pub fn acquire(self: *Config) *const identity.Identity {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.current.holders += 1;
+        return self.current;
+    }
+
+    pub fn release(self: *Config, id: *const identity.Identity) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        @constCast(id).holders -= 1;
+    }
+
+    /// Serves `id` from the next handshake on; returns the identity it replaces.
+    pub fn swap(self: *Config, id: *identity.Identity) *identity.Identity {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const old = self.current;
+        self.current = id;
+        return old;
+    }
+
+    /// Whether no handshake holds `id`.
+    pub fn idle(self: *Config, id: *const identity.Identity) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return id.holders == 0;
     }
 };
 
@@ -113,11 +145,17 @@ const max_empty = 32;
 /// Records one key seals before vent updates it: RFC 8446 §5.5 keeps AES-GCM safe
 /// to about 2^24.5 full records per key, and one limit for every suite is simpler.
 pub const rekey_after: u64 = 1 << 23;
+/// Records the client may seal under one key: past `rekey_after` vent asks it to
+/// update, and at this limit, still below AES-GCM's, it closes the connection.
+pub const read_limit: u64 = 2 * rekey_after;
+/// KeyUpdates one connection may send: an honest client sends one per millions
+/// of records, so this is far past any, and a flood of them is cut off.
+pub const max_key_updates = 128;
 const alpn_http11 = "http/1.1";
 
 pub const Conn = struct {
     fd: posix.socket_t = -1,
-    cfg: *const Config,
+    cfg: *Config,
     stop: ?*const std.atomic.Value(bool) = null,
 
     session: schedule.Any = undefined,
@@ -130,6 +168,8 @@ pub const Conn = struct {
     eof: bool = false,
     closed: bool = false,
     empty: u32 = 0,
+    key_updates: u32 = 0,
+    asked_update: bool = false,
 
     in: [2 * record_max]u8 = undefined,
     in_start: usize = 0,
@@ -150,6 +190,12 @@ pub const Conn = struct {
         std.crypto.secureZero(u8, &self.plain);
         std.crypto.secureZero(u8, &self.scratch);
         std.crypto.secureZero(u8, &self.hs);
+        self.suite = null;
+        self.closed = true;
+        self.in_handshake = true;
+        self.plain_pos = 0;
+        self.plain_len = 0;
+        self.hs_len = 0;
     }
 
     /// Readies the connection for a new socket, keeping its buffers.
@@ -165,6 +211,8 @@ pub const Conn = struct {
         self.eof = false;
         self.closed = false;
         self.empty = 0;
+        self.key_updates = 0;
+        self.asked_update = false;
         self.in_start = 0;
         self.in_end = 0;
         self.plain_pos = 0;
@@ -181,6 +229,7 @@ pub const Conn = struct {
     /// Up to `out.len` bytes of application data; 0 once the client sent
     /// close_notify.
     pub fn read(self: *Conn, out: []u8, deadline_ms: i64) Error!usize {
+        if (self.closed) return error.Closed;
         return self.readApp(out, deadline_ms) catch |e| return self.fatal(e);
     }
 
@@ -247,7 +296,8 @@ pub const Conn = struct {
         } else return error.HandshakeFailure;
         if (h.sig_algs.len == 0 or h.groups.len == 0 or !h.has_key_share) return error.MissingExtension;
         if (h.psk and !h.psk_modes) return error.MissingExtension;
-        const ident = self.cfg.identity.load(.acquire);
+        const ident = self.cfg.acquire();
+        defer self.cfg.release(ident);
         if (!h.offersSig(@intFromEnum(ident.scheme))) return error.HandshakeFailure;
         if (!h.alpnOffers(alpn_http11)) return error.NoAlpn;
         const group = for (kex.preference) |g| {
@@ -410,6 +460,11 @@ pub const Conn = struct {
             }
             if (self.eof) return 0;
             const rec = try self.nextRecord(deadline);
+            try self.readLimits(deadline);
+            if (rec.inner == .alert) {
+                try self.onAlert(rec.plain);
+                continue;
+            }
             if (self.hs_len > 0 and rec.inner != .handshake) return error.Unexpected;
             switch (rec.inner) {
                 .application_data => {
@@ -424,23 +479,42 @@ pub const Conn = struct {
                 .handshake => {
                     if (rec.plain.len == 0) return error.Unexpected;
                     try self.hsAppend(rec.plain);
+                    if (self.hs[0] != 24) return error.Unexpected;
                     while (self.hs_len >= 4) {
                         const len: usize = std.mem.readInt(u24, self.hs[1..4], .big);
+                        if (len != 1) return error.Decode;
                         if (self.hs_len < 4 + len) break;
                         const msg = self.hs[0 .. 4 + len];
-                        if (msg[0] != 24) return error.Unexpected;
-                        if (len != 1) return error.Decode;
                         if (msg[4] > 1) return error.IllegalParameter;
                         const request = msg[4] == 1;
                         self.hsConsume(4 + len);
                         if (self.hs_len != 0) return error.Unexpected;
-                        try self.countEmpty();
+                        self.key_updates += 1;
+                        if (self.key_updates > max_key_updates) return error.Unexpected;
                         try self.keyUpdate(request, deadline);
                     }
                 },
-                .alert => try self.onAlert(rec.plain),
                 else => return error.Unexpected,
             }
+        }
+    }
+
+    /// Asks the client for a new key once it sealed `rekey_after` records under its
+    /// current one, and ends the connection at `read_limit`.
+    fn readLimits(self: *Conn, deadline: i64) !void {
+        const seq = switch (self.session) {
+            inline else => |*s| s.read.?.seq,
+        };
+        if (seq >= read_limit) return error.Unexpected;
+        if (seq < rekey_after or self.asked_update) return;
+        self.asked_update = true;
+        try self.sendRecord(.handshake, &.{ 24, 0, 0, 1, 1 }, deadline);
+        switch (self.session) {
+            inline else => |*s| {
+                const S = @TypeOf(s.*);
+                s.s_ap = S.next(s.s_ap);
+                s.write = S.keys(s.s_ap);
+            },
         }
     }
 
@@ -452,6 +526,7 @@ pub const Conn = struct {
                 s.read = S.keys(s.c_ap);
             },
         }
+        self.asked_update = false;
         if (!request) return;
         try self.sendRecord(.handshake, &.{ 24, 0, 0, 1, 0 }, deadline);
         switch (self.session) {
@@ -492,15 +567,16 @@ pub const Conn = struct {
                 if (self.hs_len >= 4 + len) return self.hs[0 .. 4 + len];
             }
             const rec = try self.nextRecord(deadline);
+            if (rec.inner == .alert) {
+                try self.onAlert(rec.plain);
+                if (self.eof) return error.Closed;
+                continue;
+            }
             if (self.hs_len > 0 and rec.inner != .handshake) return error.Unexpected;
             switch (rec.inner) {
                 .handshake => {
                     if (rec.plain.len == 0) return error.Unexpected;
                     try self.hsAppend(rec.plain);
-                },
-                .alert => {
-                    try self.onAlert(rec.plain);
-                    if (self.eof) return error.Closed;
                 },
                 .change_cipher_spec => {
                     try self.countEmpty();
@@ -1026,6 +1102,7 @@ const ReadLoop = struct {
     cfg: Config,
     conn: *Conn,
     start_seq: ?u64 = null,
+    read_seq: ?u64 = null,
 
     fn serve(self: *ReadLoop, listen_fd: posix.socket_t) void {
         const fd = posix.accept(listen_fd, null, null, posix.SOCK.CLOEXEC) catch return;
@@ -1033,6 +1110,9 @@ const ReadLoop = struct {
         self.conn.reset(fd);
         const deadline = clock.ms() + 10_000;
         self.conn.handshake(deadline) catch return;
+        if (self.read_seq) |seq| switch (self.conn.session) {
+            inline else => |*s| s.read.?.seq = seq,
+        };
         if (self.start_seq) |seq| {
             switch (self.conn.session) {
                 inline else => |*s| s.write.?.seq = seq,
@@ -1059,13 +1139,17 @@ const RawCase = struct {
     raw: *Raw,
 
     fn start(gpa: std.mem.Allocator, start_seq: ?u64) !*RawCase {
+        return startWith(gpa, start_seq, null);
+    }
+
+    fn startWith(gpa: std.mem.Allocator, start_seq: ?u64, read_seq: ?u64) !*RawCase {
         const c = try gpa.create(RawCase);
         errdefer gpa.destroy(c);
         c.gpa = gpa;
         var why = identity.Refusal{};
         c.id = try identity.load(gpa, "tests/tls/p256.crt", "tests/tls/p256.key", &why);
         c.conn = try gpa.create(Conn);
-        c.rl = .{ .cfg = .init(&c.id, false), .conn = c.conn, .start_seq = start_seq };
+        c.rl = .{ .cfg = .init(&c.id, false), .conn = c.conn, .start_seq = start_seq, .read_seq = read_seq };
         c.conn.* = .{ .cfg = &c.rl.cfg };
         c.listener = try (try std.net.Address.parseIp("127.0.0.1", 0)).listen(.{});
         c.thread = try std.Thread.spawn(.{}, ReadLoop.serve, .{ &c.rl, c.listener.stream.handle });
@@ -1100,7 +1184,7 @@ test "server: an encrypted ChangeCipherSpec is unexpected_message" {
 test "server: a flood of KeyUpdates is cut off" {
     const c = try RawCase.start(std.testing.allocator, null);
     defer c.stop();
-    for (0..max_empty + 2) |_| {
+    for (0..max_key_updates + 2) |_| {
         c.raw.send(.handshake, &.{ 24, 0, 0, 1, 0 }) catch break;
         c.raw.nextClientKey();
     }
@@ -1137,4 +1221,97 @@ test "server: it updates its key before a key reaches its record limit" {
     try std.testing.expectEqualStrings("b", second.plain);
     const third = (try c.raw.recv(&buf)) orelse return error.NoRecord;
     try std.testing.expectEqualStrings("c", third.plain);
+}
+
+test "server: KeyUpdates are capped per connection, data between them or not" {
+    const c = try RawCase.start(std.testing.allocator, null);
+    defer c.stop();
+    for (0..max_key_updates + 2) |_| {
+        c.raw.send(.handshake, &.{ 24, 0, 0, 1, 0 }) catch break;
+        c.raw.nextClientKey();
+        c.raw.send(.application_data, "x") catch break;
+    }
+    try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.unexpected_message)), try c.raw.alert());
+}
+
+test "server: past its read limit it asks the client to update its key, and closes if it never does" {
+    {
+        const c = try RawCase.startWith(std.testing.allocator, null, rekey_after - 1);
+        defer c.stop();
+        c.raw.c.seq = rekey_after - 1;
+        try c.raw.send(.application_data, "x");
+        var buf: [record_max]u8 = undefined;
+        const rec = (try c.raw.recv(&buf)) orelse return error.NoRecord;
+        try std.testing.expectEqual(schedule.ContentType.handshake, rec.inner);
+        try std.testing.expectEqualSlices(u8, &.{ 24, 0, 0, 1, 1 }, rec.plain);
+    }
+    {
+        const c = try RawCase.startWith(std.testing.allocator, null, read_limit - 1);
+        defer c.stop();
+        c.raw.c.seq = read_limit - 1;
+        try c.raw.send(.application_data, "x");
+        var buf: [record_max]u8 = undefined;
+        while (try c.raw.recv(&buf)) |rec| {
+            if (rec.inner == .handshake) {
+                c.raw.nextServerKey();
+                continue;
+            }
+            try std.testing.expectEqual(schedule.ContentType.alert, rec.inner);
+            try std.testing.expectEqual(@as(u8, @intFromEnum(Alert.unexpected_message)), rec.plain[1]);
+            return;
+        }
+        return error.NoAlert;
+    }
+}
+
+test "server: a fatal alert inside a fragmented message is taken, not answered" {
+    const c = try RawCase.start(std.testing.allocator, null);
+    defer c.stop();
+    try c.raw.send(.handshake, &.{ 24, 0, 0 });
+    try c.raw.send(.alert, &.{ 2, @intFromEnum(Alert.internal_error) });
+    try std.testing.expectEqual(@as(?u8, null), try c.raw.alert());
+}
+
+test "server: a post-handshake message other than KeyUpdate is refused at its header" {
+    const c = try RawCase.start(std.testing.allocator, null);
+    defer c.stop();
+    try c.raw.send(.handshake, &.{ 4, 0, 0x75, 0x30 });
+    try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.unexpected_message)), try c.raw.alert());
+}
+
+test "server: a wiped connection is closed and switches on no session" {
+    var why = identity.Refusal{};
+    var id = try identity.load(std.testing.allocator, "tests/tls/p256.crt", "tests/tls/p256.key", &why);
+    defer id.deinit();
+    var cfg = Config.init(&id, false);
+    const conn = try std.testing.allocator.create(Conn);
+    defer std.testing.allocator.destroy(conn);
+    conn.* = .{ .cfg = &cfg };
+    conn.reset(-1);
+    conn.suite = .aes_256_gcm_sha384;
+    conn.session = schedule.Any.init(.aes_256_gcm_sha384);
+    conn.wipe();
+    try std.testing.expect(conn.suite == null);
+    try std.testing.expectError(error.Closed, conn.write(&.{"x"}, clock.ms() + 100));
+    var buf: [8]u8 = undefined;
+    try std.testing.expectError(error.Closed, conn.read(&buf, clock.ms() + 100));
+    conn.close();
+}
+
+test "server: a replaced identity is freed only once no handshake holds it" {
+    var why = identity.Refusal{};
+    var a = try identity.load(std.testing.allocator, "tests/tls/p256.crt", "tests/tls/p256.key", &why);
+    defer a.deinit();
+    var b = try identity.load(std.testing.allocator, "tests/tls/p384.crt", "tests/tls/p384.key", &why);
+    defer b.deinit();
+    var cfg = Config.init(&a, false);
+    const held = cfg.acquire();
+    try std.testing.expect(held == &a);
+    const old = cfg.swap(&b);
+    try std.testing.expect(old == &a);
+    try std.testing.expect(!cfg.idle(old));
+    try std.testing.expect(cfg.acquire() == &b);
+    cfg.release(&b);
+    cfg.release(held);
+    try std.testing.expect(cfg.idle(old));
 }

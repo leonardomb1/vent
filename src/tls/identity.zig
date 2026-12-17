@@ -37,6 +37,8 @@ const Key = union(enum) {
 };
 
 pub const Identity = struct {
+    /// Handshakes using it, counted by the tls.Config that serves it, under its lock.
+    holders: u32 = 0,
     arena: std.heap.ArenaAllocator,
     chain: []const []const u8,
     key: Key,
@@ -149,6 +151,7 @@ pub fn load(gpa: std.mem.Allocator, cert_path: []const u8, key_path: []const u8,
     id.not_after = leaf.validity.not_after;
 
     var kit = Pem{ .text = key_pem, .wipe = true };
+    defer if (kit.last) |l| crypto.secureZero(u8, l);
     const key_blk = while (try kit.next(a)) |blk| {
         if (!std.mem.eql(u8, blk.label, "EC PARAMETERS")) break blk;
     } else return refuse(why, "`{s}` holds no PEM private key", .{key_path});
@@ -156,7 +159,7 @@ pub fn load(gpa: std.mem.Allocator, cert_path: []const u8, key_path: []const u8,
         return refuse(why, "the key `{s}` is encrypted; give vent an unencrypted key in a file only its user can read", .{key_path});
     if (std.mem.eql(u8, key_blk.label, "RSA PRIVATE KEY"))
         return refuse(why, "the key `{s}` is RSA; vent takes ECDSA P-256 or P-384, or Ed25519 keys", .{key_path});
-    const parsed = (if (std.mem.eql(u8, key_blk.label, "EC PRIVATE KEY"))
+    var parsed = (if (std.mem.eql(u8, key_blk.label, "EC PRIVATE KEY"))
         sec1(key_blk.der)
     else if (std.mem.eql(u8, key_blk.label, "PRIVATE KEY"))
         pkcs8(key_blk.der)
@@ -166,8 +169,9 @@ pub fn load(gpa: std.mem.Allocator, cert_path: []const u8, key_path: []const u8,
         error.Curve => return refuse(why, "the key `{s}` is on a curve vent does not take; use P-256, P-384 or Ed25519", .{key_path}),
         else => return refuse(why, "the key `{s}` cannot be parsed", .{key_path}),
     };
+    defer crypto.secureZero(u8, std.mem.asBytes(&parsed));
     id.key = parsed;
-    crypto.secureZero(u8, key_blk.der);
+    errdefer crypto.secureZero(u8, std.mem.asBytes(&id.key));
 
     const cert_pub = leaf.pubKey();
     const matches = switch (parsed) {
