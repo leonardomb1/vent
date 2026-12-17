@@ -18,6 +18,7 @@ PORT=${PORT:-18443}
 pass=0
 fail=0
 pids=()
+errs=/dev/null
 
 cleanup() { for p in "${pids[@]}"; do kill "$p" 2>/dev/null; done; }
 trap cleanup EXIT
@@ -27,7 +28,7 @@ bad() { fail=$((fail + 1)); echo "FAIL: $*"; }
 
 start() {
     local port=$1 cert=$2 key=$3; shift 3
-    "$VENT" serve tests/e2e/queries --listen "127.0.0.1:$port" --tls-cert "$cert" --tls-key "$key" --kernels 2 --log-level warn "${BASALT_ARG[@]}" "$@" >/dev/null 2>&1 &
+    "$VENT" serve tests/e2e/queries --listen "127.0.0.1:$port" --tls-cert "$cert" --tls-key "$key" --kernels 2 --log-level warn "${BASALT_ARG[@]}" "$@" >/dev/null 2>>"$errs" &
     pids+=($!)
     for _ in $(seq 50); do
         curl -s -o /dev/null --cacert "$cert" "https://localhost:$port/healthz" && return 0
@@ -114,16 +115,18 @@ expect "pq-only takes a hybrid group" "$out" "Negotiated TLS1.3 group: SecP384r1
 stop
 
 # Mutual TLS and keys: callers from `vent key new`, client certificates of every
-# key type and chain shape, the refusals, a key revoked by SIGHUP, and the rule
-# that a public address needs auth.
+# key type and chain shape, the refusals, a key revoked by SIGHUP with nothing
+# freed twice or leaked (a Debug vent reports both on stderr), and the rule that
+# a public address needs auth.
 kdir=$(mktemp -d)
 keys=$kdir/keys.txt
+errs=$kdir/vent.err
 cdir=tests/tls/clients
 ops=$("$VENT" key new ops --keys "$keys" --grant '*' 2>/dev/null)
 for c in "alice finance/*" "bob finance/*,hello" "dave *" "frank hello"; do
     "$VENT" key new ${c%% *} --keys "$keys" --grant "${c#* }" --cert 2>/dev/null
 done
-start "$PORT" tests/tls/p256.crt tests/tls/p256.key --keys "$keys" --tls-client-ca $cdir/client-ca.crt
+start "$PORT" tests/tls/p256.crt tests/tls/p256.key --keys "$keys" --tls-client-ca $cdir/client-ca.crt --log-level info
 code() { curl -s -o /dev/null -w '%{http_code}' --cacert tests/tls/p256.crt "$@"; }
 want() { [ "$1" = "$2" ] && ok || bad "$3: got $1, want $2"; }
 rev="https://localhost:$PORT/v1/q/finance/revenue?desde=1995-01-01"
@@ -145,11 +148,23 @@ refused "mtls erin (expired) refused" "$out" "certificate expired"
 # s_client sends only -cert's first certificate; an intermediate goes in -cert_chain.
 out=$(sclient "$PORT" tests/tls/p256.crt -cert $cdir/grace.crt -key $cdir/grace.key -cert_chain $cdir/notca.crt)
 refused "mtls grace (through a non-CA) refused" "$out" "bad certificate"
+out=$(sclient "$PORT" tests/tls/p256.crt -cert $cdir/ivan.crt -key $cdir/ivan.key)
+refused "mtls ivan (a server-only certificate) refused" "$out" "unsupported certificate"
+out=$(sclient "$PORT" tests/tls/p256.crt -cert $cdir/int.crt -key $cdir/int.key)
+refused "mtls a CA as the client refused" "$out" "unsupported certificate"
+cat $cdir/deep.crt $cdir/int0.crt >"$kdir/kate-issuers.crt"
+out=$(sclient "$PORT" tests/tls/p256.crt -cert $cdir/kate.crt -key $cdir/kate.key -cert_chain "$kdir/kate-issuers.crt")
+refused "mtls kate (a sub-CA past path length 0) refused" "$out" "bad certificate"
+out=$(sclient "$PORT" tests/tls/p256.crt -cert $cdir/sam.crt -key $cdir/sam.key)
+refused "mtls sam (two common names) refused" "$out" "bad certificate"
 "$VENT" key revoke ops --keys "$keys" 2>/dev/null
 kill -HUP "${pids[-1]}"
 sleep 0.5
 want "$(code -H "Authorization: Bearer $ops" "$hello")" 401 "a key revoked and reloaded"
 stop
+if grep -q 'error(gpa)' "$errs"; then bad "keys reload: the allocator reported $(grep -c 'error(gpa)' "$errs") errors"; else ok; fi
+grep -q '"status":403.*"who":"carol","auth":"cert"' "$errs" && ok || bad "an unlisted certificate's name is not in the access log"
+errs=/dev/null
 rm -rf "$kdir"
 "$VENT" serve tests/e2e/queries --listen 0.0.0.0:$PORT --tls-cert tests/tls/p256.crt --tls-key tests/tls/p256.key "${BASALT_ARG[@]}" >/dev/null 2>&1
 want "$?" 2 "a public address without auth refuses to start"

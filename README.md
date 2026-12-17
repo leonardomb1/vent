@@ -127,18 +127,28 @@ alice     cert                       finance/*,hr/headcount
 
 - **API keys** go in `Authorization: Bearer <key>`. `vent key new <name> --keys
   keys.txt --grant GLOB` makes one, prints it once and writes its line; the file
-  holds no secret. `vent key revoke <name>` removes it.
+  holds no secret. `vent key revoke <name>` removes it. Each change rewrites the
+  file whole, keeping its mode, under a lock, so concurrent runs and a reload in
+  between never see half of it.
 - **Client certificates** (mutual TLS): with `--tls-client-ca ca.pem` vent asks
   every client for a certificate. One that reaches the CA file is the caller its
   common name lists (`vent key new alice --cert --grant ...`); a certificate whose
-  name is not listed is refused. A client may send none and use a key instead.
+  name is not listed is refused, as is one with two common names. A client may
+  send none and use a key instead.
+- **What a chain must meet** (RFC 5280): the client's certificate is no CA, and
+  its key usage and extended key usage, when present, allow signing and client
+  authentication; each intermediate is a CA allowed to sign certificates, within
+  its path length; no SHA-1 signature and no RSA key under 2048 bits. vent refuses
+  name constraints and unknown critical extensions, which it cannot honour, and a
+  CA file holding such a CA does not start.
 - **Grants** are endpoint globs: `*` matches any run of characters, `/` included,
   so `finance/*` is everything under `finance/` and `*` is everything.
 - **Answers:** a caller who is not known gets 401, even for a path that does not
   exist; a known one gets 403 for an endpoint outside its grants; `GET /v1/q`
   lists only the endpoints the caller may call. `/healthz` stays open.
 - **Reload:** `kill -HUP` reloads the keys file with the certificate; a key
-  revoked is refused from the next request.
+  revoked is refused from the next request. The client CA file is read once, at
+  start: restart vent to change it.
 - **Start:** a non-loopback address needs `--keys`, or `--public` to serve every
   endpoint to anyone on purpose.
 - **Audit:** each request's log line names the caller (`who`, `auth`: key or

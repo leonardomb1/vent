@@ -9,8 +9,10 @@
 //! also reads in bounds: the walk mirrors std's, every loop included. Every
 //! certificate vent reads goes through `parse`, its own included.
 //!
-//! `isCa` reads basicConstraints, which std ignores; with it a chain step can
-//! refuse an issuer that is no CA. Both come from basalt's src/net/trust.zig.
+//! `usage` reads the extensions std ignores and a chain must honour (RFC 5280
+//! §4.2): basicConstraints, keyUsage and extendedKeyUsage. It refuses what vent
+//! cannot honour: nameConstraints, and any other extension marked critical.
+//! `parse` and `element` come from basalt's src/net/trust.zig.
 
 const std = @import("std");
 const Certificate = std.crypto.Certificate;
@@ -49,6 +51,7 @@ fn parseChecked(b: []const u8) !Certificate.Parsed {
         .X9_62_id_ecPublicKey => .{ .X9_62_id_ecPublicKey = try Certificate.parseNamedCurve(b, try element(b, alg_oid.slice.end, alg_id.slice.end)) },
     };
     const pub_key = try bitString(b, try element(b, alg_id.slice.end, spki.slice.end));
+    if (pub_key.end != spki.slice.end) return error.Malformed;
     if (pub_key_algo == .rsaEncryption) try rsaKey(b[pub_key.start..pub_key.end]);
 
     var common_name = der.Element.Slice.empty;
@@ -135,50 +138,218 @@ fn rsaKey(k: []const u8) !void {
     if (modulus.slice.end == modulus.slice.start or exponent.slice.end == exponent.slice.start) return error.Malformed;
 }
 
-/// Whether `p` asserts cA in a basicConstraints extension; a v1 certificate, one
-/// without the extension, or one that cannot be read is no CA.
-pub fn isCa(p: Certificate.Parsed) bool {
-    return caFlag(p) catch false;
+/// The one commonName in `p`'s subject; null when there is none or more than
+/// one, which readers may each take differently.
+pub fn commonName(p: Certificate.Parsed) ?[]const u8 {
+    const b = p.certificate.buffer;
+    var found: ?[]const u8 = null;
+    var ni = p.subject_slice.start;
+    while (ni < p.subject_slice.end) {
+        const rdn = element(b, ni, p.subject_slice.end) catch return null;
+        ni = rdn.slice.end;
+        var ri = rdn.slice.start;
+        while (ri < rdn.slice.end) {
+            const atav = element(b, ri, rdn.slice.end) catch return null;
+            ri = atav.slice.end;
+            const ty = element(b, atav.slice.start, atav.slice.end) catch return null;
+            const val = element(b, ty.slice.end, atav.slice.end) catch return null;
+            if (val.slice.end != atav.slice.end) return null;
+            const attr = Certificate.parseAttribute(b, ty) catch continue;
+            if (attr != .commonName) continue;
+            if (found != null) return null;
+            found = b[val.slice.start..val.slice.end];
+        }
+    }
+    return found;
 }
 
-const basic_constraints_oid = [_]u8{ 0x55, 0x1d, 0x13 };
+/// What a certificate's extensions allow. A field left at its default means the
+/// certificate does not restrict it.
+pub const Usage = struct {
+    ca: bool = false,
+    path_len: ?u32 = null,
+    key_usage: ?u16 = null,
+    client_auth: bool = true,
 
-fn caFlag(p: Certificate.Parsed) !bool {
-    if (p.version != .v3) return false;
-    const bytes = p.certificate.buffer;
+    /// Whether keyUsage, if present, holds `bit`.
+    pub fn allows(u: Usage, bit: u16) bool {
+        return if (u.key_usage) |k| k & bit != 0 else true;
+    }
+};
+
+/// keyUsage bits (RFC 5280 §4.2.1.3), bit 0 first.
+pub const digital_signature: u16 = 1 << 0;
+pub const key_cert_sign: u16 = 1 << 5;
+
+const Ext = enum { basic_constraints, key_usage, ext_key_usage, subject_alt_name, name_constraints };
+
+const ext_oids = [_]struct { []const u8, Ext }{
+    .{ &.{ 0x55, 0x1d, 0x13 }, .basic_constraints },
+    .{ &.{ 0x55, 0x1d, 0x0f }, .key_usage },
+    .{ &.{ 0x55, 0x1d, 0x25 }, .ext_key_usage },
+    .{ &.{ 0x55, 0x1d, 0x11 }, .subject_alt_name },
+    .{ &.{ 0x55, 0x1d, 0x1e }, .name_constraints },
+};
+
+/// id-kp-clientAuth (1.3.6.1.5.5.7.3.2) and anyExtendedKeyUsage (2.5.29.37.0).
+const client_auth_oid = [_]u8{ 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02 };
+const any_usage_oid = [_]u8{ 0x55, 0x1d, 0x25, 0x00 };
+
+pub const UsageError = error{ Malformed, NameConstraints, UnknownCritical };
+
+/// The constraints `p`'s extensions state. An extension read here that is
+/// malformed or appears twice is Malformed; nameConstraints, which vent does not
+/// enforce, and an unknown extension marked critical are refused by name.
+pub fn usage(p: Certificate.Parsed) UsageError!Usage {
+    return usageChecked(p) catch |e| switch (e) {
+        error.NameConstraints, error.UnknownCritical => |r| r,
+        else => error.Malformed,
+    };
+}
+
+fn usageChecked(p: Certificate.Parsed) !Usage {
+    var u = Usage{};
+    if (p.version != .v3) return u;
+    const b = p.certificate.buffer;
     const tbs_end = p.message_slice.end;
+    var seen = std.EnumSet(Ext){};
+    var last: u5 = 0;
     var i = p.pub_key_slice.end;
     while (i < tbs_end) {
-        const outer = try element(bytes, i, tbs_end);
+        const outer = try element(b, i, tbs_end);
         i = outer.slice.end;
-        if (outer.identifier.class != .context_specific or outer.identifier.tag != .bitstring) continue;
-        const exts = try element(bytes, outer.slice.start, outer.slice.end);
+        const n = @intFromEnum(outer.identifier.tag);
+        if (outer.identifier.class != .context_specific or n <= last or n > 3) return error.Malformed;
+        last = n;
+        if (n != 3) continue;
+        const exts = try element(b, outer.slice.start, outer.slice.end);
+        if (exts.identifier.tag != .sequence or exts.slice.end != outer.slice.end) return error.Malformed;
         var e = exts.slice.start;
         while (e < exts.slice.end) {
-            const ext = try element(bytes, e, exts.slice.end);
+            const ext = try element(b, e, exts.slice.end);
             e = ext.slice.end;
-            const oid = try element(bytes, ext.slice.start, ext.slice.end);
-            if (!std.mem.eql(u8, bytes[oid.slice.start..oid.slice.end], &basic_constraints_oid)) continue;
-            var value = try element(bytes, oid.slice.end, ext.slice.end);
-            if (value.identifier.tag == .boolean) value = try element(bytes, value.slice.end, ext.slice.end);
-            const seq = try element(bytes, value.slice.start, value.slice.end);
-            if (seq.slice.start == seq.slice.end) return false;
-            const ca = try element(bytes, seq.slice.start, seq.slice.end);
-            return ca.identifier.tag == .boolean and ca.slice.end - ca.slice.start == 1 and bytes[ca.slice.start] != 0;
+            if (ext.identifier.tag != .sequence) return error.Malformed;
+            const oid = try element(b, ext.slice.start, ext.slice.end);
+            if (oid.identifier.tag != .object_identifier) return error.Malformed;
+            var value = try element(b, oid.slice.end, ext.slice.end);
+            var critical = false;
+            if (value.identifier.tag == .boolean) {
+                if (value.slice.end - value.slice.start != 1) return error.Malformed;
+                critical = b[value.slice.start] != 0;
+                value = try element(b, value.slice.end, ext.slice.end);
+            }
+            if (value.identifier.tag != .octetstring or value.slice.end != ext.slice.end) return error.Malformed;
+            const id = for (ext_oids) |k| {
+                if (std.mem.eql(u8, b[oid.slice.start..oid.slice.end], k[0])) break k[1];
+            } else {
+                if (critical) return error.UnknownCritical;
+                continue;
+            };
+            if (seen.contains(id)) return error.Malformed;
+            seen.insert(id);
+            const v = b[value.slice.start..value.slice.end];
+            switch (id) {
+                .basic_constraints => try basicConstraints(v, &u),
+                .key_usage => u.key_usage = try keyUsage(v),
+                .ext_key_usage => u.client_auth = try extKeyUsage(v),
+                .subject_alt_name => {},
+                .name_constraints => return error.NameConstraints,
+            }
         }
-        return false;
     }
-    return false;
+    return u;
 }
 
-/// A DER element at `i` whose header and contents both end by `limit`.
+/// BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }
+fn basicConstraints(v: []const u8, u: *Usage) !void {
+    const n = try whole(v);
+    const seq = try element(v, 0, n);
+    if (seq.identifier.tag != .sequence or seq.slice.end != n) return error.Malformed;
+    var j = seq.slice.start;
+    if (j < n) {
+        const e = try element(v, j, n);
+        if (e.identifier.tag == .boolean) {
+            if (e.slice.end - e.slice.start != 1) return error.Malformed;
+            u.ca = v[e.slice.start] != 0;
+            j = e.slice.end;
+        }
+    }
+    if (j < n) {
+        const e = try element(v, j, n);
+        const len = e.slice.end - e.slice.start;
+        if (e.identifier.tag != .integer or len == 0 or len > 3 or v[e.slice.start] & 0x80 != 0) return error.Malformed;
+        var x: u32 = 0;
+        for (v[e.slice.start..e.slice.end]) |c| x = (x << 8) | c;
+        u.path_len = x;
+        j = e.slice.end;
+    }
+    if (j != n) return error.Malformed;
+}
+
+/// KeyUsage ::= BIT STRING, bit 0 the high bit of its first byte.
+fn keyUsage(v: []const u8) !u16 {
+    const n = try whole(v);
+    const e = try element(v, 0, n);
+    const len = e.slice.end - e.slice.start;
+    if (e.identifier.tag != .bitstring or e.slice.end != n or len < 1 or len > 3 or v[e.slice.start] > 7) return error.Malformed;
+    var bits: u16 = 0;
+    for (v[e.slice.start + 1 .. e.slice.end], 0..) |c, k| {
+        for (0..8) |j| if ((c >> @intCast(7 - j)) & 1 != 0) {
+            bits |= @as(u16, 1) << @intCast(k * 8 + j);
+        };
+    }
+    return bits;
+}
+
+/// ExtKeyUsageSyntax ::= SEQUENCE OF KeyPurposeId; whether it names client
+/// authentication or any purpose.
+fn extKeyUsage(v: []const u8) !bool {
+    const n = try whole(v);
+    const seq = try element(v, 0, n);
+    if (seq.identifier.tag != .sequence or seq.slice.end != n or seq.slice.start == n) return error.Malformed;
+    var client = false;
+    var j = seq.slice.start;
+    while (j < n) {
+        const e = try element(v, j, n);
+        j = e.slice.end;
+        if (e.identifier.tag != .object_identifier) return error.Malformed;
+        const id = v[e.slice.start..e.slice.end];
+        if (std.mem.eql(u8, id, &client_auth_oid) or std.mem.eql(u8, id, &any_usage_oid)) client = true;
+    }
+    return client;
+}
+
+fn whole(v: []const u8) !u32 {
+    if (v.len > std.math.maxInt(u32)) return error.Malformed;
+    return @intCast(v.len);
+}
+
+/// The one DER element at `index` of `bytes`, as a Bundle stores its
+/// certificates back to back; null when its length runs past the end.
+pub fn span(bytes: []const u8, index: u32) ?[]const u8 {
+    if (bytes.len > std.math.maxInt(u32)) return null;
+    const e = element(bytes, index, @intCast(bytes.len)) catch return null;
+    return bytes[index..e.slice.end];
+}
+
+/// A DER element at `i` whose header and contents both end by `limit`. The
+/// length is decoded here, in `usize` and checked at each step: std's
+/// `der.Element.parse` adds a 4-byte length to the offset in unchecked u32, which
+/// a length near 2^32 overflows. DER's indefinite length (0x80) is refused.
 fn element(bytes: []const u8, i: u32, limit: u32) !der.Element {
     if (limit > bytes.len or i >= limit or limit - i < 2) return error.CertificateFieldHasInvalidLength;
     const size = bytes[i + 1];
-    if (size >> 7 != 0 and (size & 0x7F) > limit - i - 2) return error.CertificateFieldHasInvalidLength;
-    const e = try der.Element.parse(bytes, i);
-    if (e.slice.end < e.slice.start or e.slice.end > limit) return error.CertificateFieldHasInvalidLength;
-    return e;
+    var start: usize = @as(usize, i) + 2;
+    var len: usize = size;
+    if (size & 0x80 != 0) {
+        const n = size & 0x7f;
+        if (n == 0 or n > 4 or n > limit - start) return error.CertificateFieldHasInvalidLength;
+        len = 0;
+        for (bytes[start..][0..n]) |x| len = (len << 8) | x;
+        start += n;
+    }
+    if (len > limit - start) return error.CertificateFieldHasInvalidLength;
+    return .{ .identifier = @bitCast(bytes[i]), .slice = .{ .start = @intCast(start), .end = @intCast(start + len) } };
 }
 
 fn pemFirst(a: std.mem.Allocator, path: []const u8) ![]u8 {
@@ -223,7 +394,10 @@ test "x509.parse: every truncation and many mutations are refused or parsed in b
     for (0..20_000) |_| {
         @memcpy(m, d);
         for (0..prng.random().uintLessThan(usize, 6) + 1) |_| m[prng.random().uintLessThan(usize, m.len)] = prng.random().int(u8);
-        if (parse(m)) |p| _ = isCa(p);
+        if (parse(m)) |p| {
+            _ = usage(p) catch {};
+            _ = commonName(p);
+        }
     }
 }
 
@@ -243,17 +417,62 @@ test "x509.parse: on what it accepts, std's parse, verifyHostName and parseDer r
             const theirs = (Certificate{ .buffer = m, .index = 0 }).parse() catch continue;
             theirs.verifyHostName("localhost") catch {};
             if (mine.pub_key_algo == .rsaEncryption) _ = Certificate.rsa.PublicKey.parseDer(mine.pubKey()) catch {};
-            _ = isCa(mine);
+            _ = usage(mine) catch {};
+            _ = commonName(mine);
         }
     }
 }
 
-test "x509.isCa: the CA and the intermediate are, leaves and the non-CA are not" {
+test "x509.parse: a long-form length that wraps 32 bits is refused, not added" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
-    try std.testing.expect(isCa(parse(try pemFirst(a, "tests/tls/clients/client-ca.crt")).?));
-    try std.testing.expect(isCa(parse(try pemFirst(a, "tests/tls/clients/int.crt")).?));
-    try std.testing.expect(!isCa(parse(try pemFirst(a, "tests/tls/clients/alice.crt")).?));
-    try std.testing.expect(!isCa(parse(try pemFirst(a, "tests/tls/clients/notca.crt")).?));
+    const d = try pemFirst(a, "tests/tls/p256.crt");
+    for (2..@min(d.len - 6, 200)) |at| {
+        const m = try a.dupe(u8, d);
+        m[at] = 0x30;
+        m[at + 1] = 0x84;
+        @memcpy(m[at + 2 ..][0..4], &[_]u8{ 0xff, 0xff, 0xff, 0xf0 });
+        if (parse(m)) |p| _ = usage(p) catch {};
+    }
+}
+
+test "x509.usage: what each fixture's extensions state" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const d = "tests/tls/clients/";
+    const ca = try usage(parse(try pemFirst(a, d ++ "client-ca.crt")).?);
+    try std.testing.expect(ca.ca and ca.path_len == null and ca.key_usage.? == key_cert_sign);
+    const int0 = try usage(parse(try pemFirst(a, d ++ "int0.crt")).?);
+    try std.testing.expect(int0.ca and int0.path_len.? == 0);
+    const alice = try usage(parse(try pemFirst(a, d ++ "alice.crt")).?);
+    try std.testing.expect(!alice.ca and alice.client_auth and alice.key_usage == null);
+    const notca = try usage(parse(try pemFirst(a, d ++ "notca.crt")).?);
+    try std.testing.expect(!notca.ca);
+    try std.testing.expect(!(try usage(parse(try pemFirst(a, d ++ "ivan.crt")).?)).client_auth);
+    try std.testing.expect(!(try usage(parse(try pemFirst(a, d ++ "judy.crt")).?)).allows(digital_signature));
+    try std.testing.expect(!(try usage(parse(try pemFirst(a, d ++ "nosign.crt")).?)).allows(key_cert_sign));
+    try std.testing.expectError(error.UnknownCritical, usage(parse(try pemFirst(a, d ++ "nina.crt")).?));
+    try std.testing.expectError(error.NameConstraints, usage(parse(try pemFirst(a, d ++ "nc.crt")).?));
+}
+
+test "x509.parse: a key that leaves bytes inside its SubjectPublicKeyInfo is refused" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const d = try pemFirst(a, "tests/tls/clients/alice.crt");
+    const key_end = parse(d).?.pub_key_slice.end;
+    const p256_spki = [_]u8{ 0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01 };
+    const spki = std.mem.indexOf(u8, d, &p256_spki).?;
+    var m: std.ArrayList(u8) = .empty;
+    try m.appendSlice(a, d[0..key_end]);
+    try m.appendSlice(a, &.{ 0x05, 0x00 });
+    try m.appendSlice(a, d[key_end..]);
+    m.items[spki + 1] += 2;
+    for ([_]usize{ 0, 4 }) |at| {
+        try std.testing.expectEqual(@as(u8, 0x82), m.items[at + 1]);
+        std.mem.writeInt(u16, m.items[at + 2 ..][0..2], std.mem.readInt(u16, m.items[at + 2 ..][0..2], .big) + 2, .big);
+    }
+    try std.testing.expect(parse(m.items) == null);
 }

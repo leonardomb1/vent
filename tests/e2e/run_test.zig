@@ -526,6 +526,10 @@ test "e2e: API keys: who calls, what each may call, and what the log keeps" {
     try std.testing.expect(std.mem.indexOf(u8, none.head, "WWW-Authenticate: Bearer") != null);
     const ghost = try h.get(a, "/v1/q/no/such/endpoint");
     try std.testing.expectEqual(@as(u16, 401), ghost.status);
+    const elsewhere = try h.get(a, "/admin");
+    try std.testing.expectEqual(@as(u16, 401), elsewhere.status);
+    const posted = try h.post(a, "/v1/q", "{}");
+    try std.testing.expectEqual(@as(u16, 401), posted.status);
     const wrong = try withAuth(h, a, "/v1/q/hello", "vent_not-a-key");
     try std.testing.expectEqual(@as(u16, 401), wrong.status);
     const health = try h.get(a, "/healthz");

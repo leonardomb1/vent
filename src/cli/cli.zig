@@ -25,6 +25,7 @@ const server = @import("../http/server.zig");
 const kernel = @import("../kernel/kernel.zig");
 const tls = @import("../tls/server.zig");
 const identity = @import("../tls/identity.zig");
+const peer = @import("../tls/peer.zig");
 const auth = @import("../serve/auth.zig");
 const key_cmd = @import("key.zig");
 
@@ -172,6 +173,10 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
             try err.print("error: the client CA file `{s}` holds no certificate\n", .{path});
             return 2;
         }
+        if (peer.badAnchor(&client_ca)) |bad| {
+            try err.print("error: the client CA file `{s}` holds `{s}`, which {s}\n", .{ path, bad.name, bad.why });
+            return 2;
+        }
         tls_cfg.client_ca = &client_ca;
     }
     var keys: ?*auth.Keys = null;
@@ -279,7 +284,9 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         const now = clock.ms();
         if (reload_requested.swap(false, .acq_rel)) {
             if (https) reload(gpa, &opts, &tls_cfg, &idents, &lg);
-            if (opts.keys != null) reloadKeys(gpa, opts.keys.?, &app, &lg);
+            if (opts.keys != null) {
+                if (reloadKeys(gpa, opts.keys.?, &app, &lg)) |k| keys = k;
+            }
         }
         if (https) retire(gpa, &idents, &tls_cfg);
         if (now - last_reap >= 1000) {
@@ -320,15 +327,16 @@ fn loadKeys(gpa: std.mem.Allocator, path: []const u8, why: *auth.Refusal) !*auth
     return k;
 }
 
-/// Loads the keys file again and serves it from the next request; a file that
-/// no longer loads keeps the one in use.
-fn reloadKeys(gpa: std.mem.Allocator, path: []const u8, app: *handler.App, lg: *log.Log) void {
+/// Loads the keys file again and serves it from the next request; returns the
+/// keys now in use, which the caller owns, or null when the file no longer loads
+/// and the ones in use stay.
+fn reloadKeys(gpa: std.mem.Allocator, path: []const u8, app: *handler.App, lg: *log.Log) ?*auth.Keys {
     var why = auth.Refusal{};
     const k = loadKeys(gpa, path, &why) catch |e| {
         var l = lg.line(gpa, .@"error");
         _ = l.str("msg", "keys file not reloaded; the one in use stays").str("error", if (e == error.Refused) why.msg else @errorName(e));
         l.done();
-        return;
+        return null;
     };
     const old = app.swapKeys(k);
     old.deinit();
@@ -336,6 +344,7 @@ fn reloadKeys(gpa: std.mem.Allocator, path: []const u8, app: *handler.App, lg: *
     var l = lg.line(gpa, .info);
     _ = l.str("msg", "keys file reloaded").int("callers", k.callers.len);
     l.done();
+    return k;
 }
 
 fn loadIdentity(gpa: std.mem.Allocator, cert: []const u8, key: []const u8, why: *identity.Refusal) !*identity.Identity {

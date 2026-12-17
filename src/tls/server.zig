@@ -218,6 +218,7 @@ pub const Conn = struct {
         self.plain_pos = 0;
         self.plain_len = 0;
         self.hs_len = 0;
+        self.peer_name_len = 0;
     }
 
     /// Readies the connection for a new socket, keeping its buffers.
@@ -235,7 +236,6 @@ pub const Conn = struct {
         self.empty = 0;
         self.key_updates = 0;
         self.asked_update = false;
-        self.peer_name_len = 0;
         self.in_start = 0;
         self.in_end = 0;
         self.plain_pos = 0;
@@ -1382,7 +1382,7 @@ test "server: a post-handshake message other than KeyUpdate is refused at its he
     try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.unexpected_message)), try c.raw.alert());
 }
 
-test "server: a wiped connection is closed and switches on no session" {
+test "server: a wiped connection is closed, switches on no session, names no peer" {
     var why = identity.Refusal{};
     var id = try identity.load(std.testing.allocator, "tests/tls/p256.crt", "tests/tls/p256.key", &why);
     defer id.deinit();
@@ -1393,8 +1393,11 @@ test "server: a wiped connection is closed and switches on no session" {
     conn.reset(-1);
     conn.suite = .aes_256_gcm_sha384;
     conn.session = schedule.Any.init(.aes_256_gcm_sha384);
+    @memcpy(conn.peer_name_buf[0..5], "alice");
+    conn.peer_name_len = 5;
     conn.wipe();
     try std.testing.expect(conn.suite == null);
+    try std.testing.expect(conn.peerName() == null);
     try std.testing.expectError(error.Closed, conn.write(&.{"x"}, clock.ms() + 100));
     var buf: [8]u8 = undefined;
     try std.testing.expectError(error.Closed, conn.read(&buf, clock.ms() + 100));

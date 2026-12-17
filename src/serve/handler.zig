@@ -131,16 +131,16 @@ pub const App = struct {
             if (!onlyGet(self, a, ex, head, id)) return;
             return ex.respond(200, json_type, &.{}, "{\"ok\":true}");
         }
-        if (std.mem.eql(u8, path, "/v1/q") or std.mem.eql(u8, path, "/v1/q/")) {
+        const prefix = "/v1/q/";
+        const listing = std.mem.eql(u8, path, "/v1/q") or std.mem.eql(u8, path, "/v1/q/");
+        const endpoint: ?[]const u8 = if (!listing and std.mem.startsWith(u8, path, prefix)) path[prefix.len..] else null;
+        var aw = std.Io.Writer.Allocating.init(a);
+        if (!try self.admit(a, ex, head, id, acc, endpoint, if (listing) &aw.writer else null)) return;
+        if (listing) {
             if (!onlyGet(self, a, ex, head, id)) return;
-            var aw = std.Io.Writer.Allocating.init(a);
-            if (!try self.admit(a, ex, head, id, acc, null, &aw.writer)) return;
             return ex.respond(200, json_type, &.{}, aw.written());
         }
-        const prefix = "/v1/q/";
-        if (std.mem.startsWith(u8, path, prefix)) {
-            const name = path[prefix.len..];
-            if (!try self.admit(a, ex, head, id, acc, name, null)) return;
+        if (endpoint) |name| {
             if (catalog.validName(name)) {
                 if (self.cat.find(name)) |i| return self.run(a, ex, head, i, id, acc);
             }
@@ -149,43 +149,48 @@ pub const App = struct {
         return self.fail(a, ex, id, 404, "not_found", "no such path; endpoints are under /v1/q/");
     }
 
-    /// Admits the caller to `endpoint`, or with `list` writes the listing it may
-    /// see; otherwise answers 401 or 403 and returns false.
+    /// Admits the caller, to `endpoint` when one is named, or with `list` writes
+    /// the listing it may see; otherwise answers 401 or 403 and returns false.
+    /// The answer is written after the keys lock is let go: a client slow to read
+    /// it must not hold up a reload, and with it every other request.
     fn admit(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, acc: *Access, endpoint: ?[]const u8, list: ?*std.Io.Writer) !bool {
         if (!self.auth) {
             if (list) |w| try self.cat.writeList(w, null, self);
             return true;
         }
+        const d = try self.judge(a, ex, head, acc, endpoint, list) orelse return true;
         const challenge = [_]@import("../http/response.zig").Extra{.{ .name = "WWW-Authenticate", .value = "Bearer realm=\"vent\"" }};
+        self.failWith(a, ex, id, d.status, if (d.status == 401) "unauthorized" else "forbidden", d.msg, if (d.status == 401) &challenge else &.{});
+        return false;
+    }
+
+    const Denial = struct { status: u16, msg: []const u8 };
+
+    /// Who calls and whether it may, under the keys lock; null when admitted.
+    fn judge(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, acc: *Access, endpoint: ?[]const u8, list: ?*std.Io.Writer) !?Denial {
         self.keys_lock.lockShared();
         defer self.keys_lock.unlockShared();
         const keys = self.keys.?;
         const caller: *const auth.Caller = blk: {
             if (head.header("authorization")) |h| {
-                const token = bearer(h) orelse {
-                    self.failWith(a, ex, id, 401, "unauthorized", "the Authorization header takes `Bearer <key>`", &challenge);
-                    return false;
-                };
+                const token = bearer(h) orelse return .{ .status = 401, .msg = "the Authorization header takes `Bearer <key>`" };
                 if (keys.byKey(token)) |c| break :blk c;
-                self.failWith(a, ex, id, 401, "unauthorized", "the key is not known", &challenge);
-                return false;
+                return .{ .status = 401, .msg = "the key is not known" };
             }
             if (ex.tlsInfo()) |t| if (t.peer) |cn| {
                 if (keys.byCert(cn)) |c| break :blk c;
-                self.fail(a, ex, id, 403, "forbidden", try std.fmt.allocPrint(a, "the certificate `{s}` is not listed in the keys file", .{cn}));
-                return false;
+                acc.who = try a.dupe(u8, cn);
+                acc.how = "cert";
+                return .{ .status = 403, .msg = try std.fmt.allocPrint(a, "the certificate `{s}` is not listed in the keys file", .{cn}) };
             };
-            self.failWith(a, ex, id, 401, "unauthorized", "this server takes an API key (Authorization: Bearer <key>) or a client certificate", &challenge);
-            return false;
+            return .{ .status = 401, .msg = "this server takes an API key (Authorization: Bearer <key>) or a client certificate" };
         };
         acc.who = try a.dupe(u8, caller.name);
         acc.how = @tagName(caller.kind);
-        if (endpoint) |e| if (!caller.allows(e)) {
-            self.fail(a, ex, id, 403, "forbidden", try std.fmt.allocPrint(a, "`{s}` may not call `{s}`", .{ caller.name, e[0..@min(e.len, 128)] }));
-            return false;
-        };
+        if (endpoint) |e| if (!caller.allows(e))
+            return .{ .status = 403, .msg = try std.fmt.allocPrint(a, "`{s}` may not call `{s}`", .{ caller.name, e[0..@min(e.len, 128)] }) };
         if (list) |w| try self.cat.writeList(w, allowedBy, caller);
-        return true;
+        return null;
     }
 
     fn allowedBy(ctx: *const anyopaque, name: []const u8) bool {

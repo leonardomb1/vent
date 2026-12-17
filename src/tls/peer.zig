@@ -4,15 +4,29 @@
 //!
 //! A chain is walked leaf first. A certificate is trusted when the CA file holds
 //! its issuer and that issuer signed it; else the next certificate the client sent
-//! must be a CA (basicConstraints cA) that signed it, and so on, at most
-//! `max_depth` deep. std's Certificate.verify checks names, dates and signatures
-//! but not that an issuer is a CA, so without `x509.isCa` any client the CA
-//! certified could certify clients of its own. Every certificate is parsed with
-//! `x509.parse`, never std's, which trusts its input.
+//! must be a CA that signed it, and so on, at most `max_depth` deep. std's
+//! Certificate.verify checks names, dates and signatures and nothing else, so
+//! the rest of RFC 5280's path rules are checked here, from `x509.usage`:
+//!   - the leaf is no CA; its keyUsage, if any, allows digitalSignature and its
+//!     extendedKeyUsage, if any, clientAuth;
+//!   - each issuer the client sends is a CA whose keyUsage, if any, allows
+//!     keyCertSign, with no more CAs below it than its pathLenConstraint;
+//!   - an extendedKeyUsage on an issuer must allow clientAuth too, as OpenSSL
+//!     reads it;
+//!   - nameConstraints and unknown critical extensions are refused, as vent
+//!     cannot honour them, as are SHA-1 signatures and RSA issuers under 2048
+//!     bits;
+//!   - the CA file's certificate is trusted as the operator gave it, but its
+//!     dates and pathLenConstraint hold, and `badAnchor` names one vent cannot
+//!     honour at start.
+//! Every certificate is parsed with `x509.parse`, never std's, which trusts its
+//! input. A broken chain answers bad_certificate; a certificate vent will not
+//! take, as OpenSSL answers a wrong purpose, unsupported_certificate.
 //!
 //! CertificateVerify takes ECDSA P-256 and P-384, Ed25519, and RSA-PSS (the only
 //! RSA form TLS 1.3 allows there); an RSA signature must be exactly the modulus
-//! long, which std's PSS code assumes rather than checks.
+//! long, and the modulus a whole number of bytes, which std's PSS code assumes
+//! rather than checks.
 
 const std = @import("std");
 const Certificate = std.crypto.Certificate;
@@ -29,34 +43,82 @@ pub const Error = error{ BadCertificate, UnsupportedCertificate, CertificateExpi
 pub fn verifyChain(ca: *const Certificate.Bundle, chain: []const []const u8, now: i64) Error!Certificate.Parsed {
     if (chain.len == 0 or chain.len > max_depth) return error.BadCertificate;
     const leaf = parse(chain[0]) orelse return error.BadCertificate;
+    const lu = try usageOf(leaf);
+    if (lu.ca or !lu.client_auth or !lu.allows(x509.digital_signature)) return error.UnsupportedCertificate;
     var cur = leaf;
     var i: usize = 0;
     while (true) : (i += 1) {
-        if (ca.verify(cur, now)) |_| {
+        if (try anchor(ca, cur)) |root| {
+            const ru = try usageOf(root);
+            if (ru.path_len) |n| if (i > n) return error.BadCertificate;
+            try signedBy(cur, root, now);
+            if (now < root.validity.not_before or now > root.validity.not_after) return error.CertificateExpired;
             return leaf;
-        } else |e| switch (e) {
-            error.CertificateIssuerNotFound => {},
-            error.CertificateExpired, error.CertificateNotYetValid => return error.CertificateExpired,
-            else => return error.BadCertificate,
         }
         if (i + 1 >= chain.len) return error.UnknownCa;
         const issuer = parse(chain[i + 1]) orelse return error.BadCertificate;
-        if (!x509.isCa(issuer)) return error.BadCertificate;
-        cur.verify(issuer, now) catch |e| return switch (e) {
-            error.CertificateExpired, error.CertificateNotYetValid => error.CertificateExpired,
-            else => error.BadCertificate,
-        };
+        const iu = try usageOf(issuer);
+        if (!iu.ca or !iu.allows(x509.key_cert_sign)) return error.BadCertificate;
+        if (iu.path_len) |n| if (i > n) return error.BadCertificate;
+        if (!iu.client_auth) return error.UnsupportedCertificate;
+        try signedBy(cur, issuer, now);
         cur = issuer;
     }
+}
+
+/// The CA file's certificate that issued `cert`, if it holds one by that name.
+fn anchor(ca: *const Certificate.Bundle, cert: Certificate.Parsed) Error!?Certificate.Parsed {
+    const at = ca.find(cert.issuer()) orelse return null;
+    return parse(x509.span(ca.bytes.items, at) orelse return error.BadCertificate) orelse error.BadCertificate;
+}
+
+fn usageOf(p: Certificate.Parsed) Error!x509.Usage {
+    return x509.usage(p) catch |e| switch (e) {
+        error.Malformed => error.BadCertificate,
+        error.NameConstraints, error.UnknownCritical => error.UnsupportedCertificate,
+    };
+}
+
+/// Checks that `signer` signed `cert`, by an algorithm and key size vent takes.
+fn signedBy(cert: Certificate.Parsed, signer: Certificate.Parsed, now: i64) Error!void {
+    if (cert.signature_algorithm == .sha1WithRSAEncryption) return error.UnsupportedCertificate;
+    if (signer.pub_key_algo == .rsaEncryption) {
+        const parts = Certificate.rsa.PublicKey.parseDer(signer.pubKey()) catch return error.BadCertificate;
+        if (parts.modulus.len < 256) return error.UnsupportedCertificate;
+    }
+    cert.verify(signer, now) catch |e| return switch (e) {
+        error.CertificateExpired, error.CertificateNotYetValid => error.CertificateExpired,
+        else => error.BadCertificate,
+    };
 }
 
 fn parse(bytes: []const u8) ?Certificate.Parsed {
     return x509.parse(bytes);
 }
 
-/// The leaf's common name: the name the keys file lists a certificate under.
+/// A certificate in the CA file vent cannot honour, and why.
+pub const BadAnchor = struct { name: []const u8, why: []const u8 };
+
+/// The first certificate in `ca` that vent cannot read or whose constraints it
+/// cannot honour; null when there is none.
+pub fn badAnchor(ca: *const Certificate.Bundle) ?BadAnchor {
+    var it = ca.map.valueIterator();
+    while (it.next()) |at| {
+        const bytes = x509.span(ca.bytes.items, at.*) orelse return .{ .name = "?", .why = "cannot be read" };
+        const p = parse(bytes) orelse return .{ .name = "?", .why = "cannot be read" };
+        _ = x509.usage(p) catch |e| return .{ .name = p.commonName(), .why = switch (e) {
+            error.Malformed => "has an extension that cannot be read",
+            error.NameConstraints => "has nameConstraints, which vent does not enforce",
+            error.UnknownCritical => "has a critical extension vent does not know",
+        } };
+    }
+    return null;
+}
+
+/// The leaf's common name: the name the keys file lists a certificate under;
+/// empty when the subject holds none or more than one.
 pub fn name(leaf: Certificate.Parsed) []const u8 {
-    return leaf.commonName();
+    return x509.commonName(leaf) orelse "";
 }
 
 /// Checks `sig`, made with `scheme`, over `content` against the leaf's key.
@@ -94,6 +156,7 @@ fn rsaPss(comptime Hash: type, leaf: Certificate.Parsed, key: []const u8, sig: [
     if (leaf.pub_key_algo != .rsaEncryption) return error.DecryptError;
     const rsa = Certificate.rsa;
     const parts = rsa.PublicKey.parseDer(key) catch return error.BadCertificate;
+    if (parts.modulus.len == 0 or parts.modulus[0] < 0x80) return error.UnsupportedCertificate;
     switch (parts.modulus.len) {
         inline 256, 384, 512 => |n| {
             if (sig.len != n) return error.DecryptError;
@@ -148,6 +211,82 @@ test "peer.verifyChain: direct, through an intermediate, and the refusals" {
     try std.testing.expectError(error.CertificateExpired, verifyChain(&ca, try pemChain(a, dir ++ "erin.crt"), now));
     try std.testing.expectError(error.BadCertificate, verifyChain(&ca, try pemChain(a, dir ++ "grace-chain.crt"), now));
     try std.testing.expectError(error.BadCertificate, verifyChain(&ca, &.{"not a certificate"}, now));
+}
+
+test "peer.verifyChain: what a chain must also meet: usage, path length, algorithms" {
+    const gpa = std.testing.allocator;
+    var ca = try loadCa(gpa);
+    defer ca.deinit(gpa);
+    var ar = std.heap.ArenaAllocator.init(gpa);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const now = std.time.timestamp();
+    for ([_][]const u8{ "liam-chain.crt", "uma-chain.crt", "ruth.crt" }) |f|
+        _ = try verifyChain(&ca, try pemChain(a, try std.fmt.allocPrint(a, dir ++ "{s}", .{f})), now);
+    const refused = [_]struct { []const u8, Error }{
+        .{ "int.crt", error.UnsupportedCertificate },
+        .{ "client-ca.crt", error.UnsupportedCertificate },
+        .{ "ivan.crt", error.UnsupportedCertificate },
+        .{ "judy.crt", error.UnsupportedCertificate },
+        .{ "nina.crt", error.UnsupportedCertificate },
+        .{ "kate-chain.crt", error.BadCertificate },
+        .{ "mike-chain.crt", error.BadCertificate },
+        .{ "oscar-chain.crt", error.UnsupportedCertificate },
+        .{ "pat-chain.crt", error.UnsupportedCertificate },
+        .{ "quinn-chain.crt", error.UnsupportedCertificate },
+    };
+    for (refused) |c| {
+        const got = verifyChain(&ca, try pemChain(a, try std.fmt.allocPrint(a, dir ++ "{s}", .{c[0]})), now);
+        if (got) |_| {
+            std.debug.print("{s} was accepted\n", .{c[0]});
+            return error.TestAccepted;
+        } else |e| if (e != c[1]) {
+            std.debug.print("{s}: {s}, wanted {s}\n", .{ c[0], @errorName(e), @errorName(c[1]) });
+            return error.TestWrongRefusal;
+        }
+    }
+
+    var narrow = Certificate.Bundle{};
+    defer narrow.deinit(gpa);
+    try narrow.addCertsFromFilePath(gpa, std.fs.cwd(), dir ++ "int0.crt");
+    try std.testing.expectError(error.BadCertificate, verifyChain(&narrow, (try pemChain(a, dir ++ "kate-chain.crt"))[0..2], now));
+    _ = try verifyChain(&narrow, try pemChain(a, dir ++ "liam.crt"), now);
+    var old = Certificate.Bundle{};
+    defer old.deinit(gpa);
+    try old.addCertsFromFilePath(gpa, std.fs.cwd(), dir ++ "old-ca.crt");
+    _ = try verifyChain(&old, try pemChain(a, dir ++ "tom.crt"), now);
+    const in_2031 = 1924992000;
+    try std.testing.expectError(error.CertificateExpired, verifyChain(&old, try pemChain(a, dir ++ "tom.crt"), in_2031));
+}
+
+test "peer.name: one common name, or none when there are two" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try std.testing.expectEqualStrings("alice", name(x509.parse((try pemChain(a, dir ++ "alice.crt"))[0]).?));
+    try std.testing.expectEqualStrings("", name(x509.parse((try pemChain(a, dir ++ "sam.crt"))[0]).?));
+}
+
+test "peer.badAnchor: a CA file vent cannot honour is named at start" {
+    const gpa = std.testing.allocator;
+    var ok = try loadCa(gpa);
+    defer ok.deinit(gpa);
+    try std.testing.expect(badAnchor(&ok) == null);
+    var nc = Certificate.Bundle{};
+    defer nc.deinit(gpa);
+    try nc.addCertsFromFilePath(gpa, std.fs.cwd(), dir ++ "nc.crt");
+    const bad = badAnchor(&nc) orelse return error.TestAccepted;
+    try std.testing.expectEqualStrings("vent test name-constrained CA", bad.name);
+}
+
+test "peer.verifySignature: an RSA key not a whole number of bytes long is refused, not asserted on" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const ruth = x509.parse((try pemChain(a, dir ++ "ruth.crt"))[0]).?;
+    var sig = [_]u8{1} ** 256;
+    sig[0] = 0;
+    try std.testing.expectError(error.UnsupportedCertificate, verifySignature(ruth, 0x0804, &sig, "transcript"));
 }
 
 test "peer.verifySignature: each key type, and a signature by another key or scheme" {
