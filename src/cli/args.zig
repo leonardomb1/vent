@@ -1,4 +1,4 @@
-//! The flags of `vent serve` and `vent check`. Each takes `--flag value` or
+//! The flags of `vent http` and `vent check http`. Each takes `--flag value` or
 //! `--flag=value`, but a switch (`--tls-pq-only`) takes no value; a bad value is
 //! refused with what the flag takes, and the command exits 2. A flag given twice
 //! takes the last value, but `--trusted-proxy`, a list, takes every one.
@@ -9,7 +9,7 @@ const ip = @import("../base/ip.zig");
 const pool = @import("../serve/pool.zig");
 const log = @import("../serve/log.zig");
 
-pub const Serve = struct {
+pub const Http = struct {
     dir: ?[]const u8 = null,
     listen: []const u8 = "127.0.0.1:8080",
     basalt: ?[]const u8 = null,
@@ -109,7 +109,7 @@ pub const specs = [_]Spec{
 
 /// Parses `args` (the command's own, after its name) into `out`; null after a
 /// refusal was written to `err`.
-pub fn parseServe(args: []const []const u8, out: *Serve, err: *std.Io.Writer) !?void {
+pub fn parseHttp(args: []const []const u8, out: *Http, err: *std.Io.Writer) !?void {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
@@ -152,8 +152,8 @@ pub fn parseServe(args: []const []const u8, out: *Serve, err: *std.Io.Writer) !?
     }
 }
 
-fn set(out: *Serve, spec: Spec, value: []const u8) bool {
-    inline for (std.meta.fields(Serve)) |f| {
+fn set(out: *Http, spec: Spec, value: []const u8) bool {
+    inline for (std.meta.fields(Http)) |f| {
         if (std.mem.eql(u8, f.name, spec.field)) {
             const T = f.type;
             const v: ?T = switch (spec.kind) {
@@ -207,11 +207,11 @@ fn countOf(comptime T: type, value: []const u8) ?T {
     return n;
 }
 
-fn parseOk(args: []const []const u8) !Serve {
-    var s = Serve{};
+fn parseOk(args: []const []const u8) !Http {
+    var s = Http{};
     var buf: [256]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    (try parseServe(args, &s, &w)) orelse {
+    (try parseHttp(args, &s, &w)) orelse {
         std.debug.print("{s}", .{w.buffered()});
         return error.TestUnexpectedRefusal;
     };
@@ -219,16 +219,16 @@ fn parseOk(args: []const []const u8) !Serve {
 }
 
 fn parseRefusal(args: []const []const u8) ![]const u8 {
-    var s = Serve{};
+    var s = Http{};
     const S = struct {
         var buf: [1024]u8 = undefined;
     };
     var w = std.Io.Writer.fixed(&S.buf);
-    if ((try parseServe(args, &s, &w)) != null) return error.TestExpectedRefusal;
+    if ((try parseHttp(args, &s, &w)) != null) return error.TestExpectedRefusal;
     return w.buffered();
 }
 
-test "args.parseServe: both spellings, every kind" {
+test "args.parseHttp: both spellings, every kind" {
     const s = try parseOk(&.{ "queries", "--listen", "[::1]:9000", "--kernels=8", "--isolation", "request", "--timeout=2m", "--max-body", "4KiB", "--cache-ttl", "60s", "--kernel-threads", "2", "--log-level=warn" });
     try std.testing.expectEqualStrings("queries", s.dir.?);
     try std.testing.expectEqualStrings("[::1]:9000", s.listen);
@@ -255,14 +255,14 @@ test "args.parseServe: both spellings, every kind" {
     _ = try parseRefusal(&.{ "--otlp-sample", "nan" });
 }
 
-test "args.parseServe: refusals name the flag and what it takes" {
+test "args.parseHttp: refusals name the flag and what it takes" {
     try std.testing.expectEqualStrings("error: unknown option `--nope`; see `vent help`\n", try parseRefusal(&.{"--nope"}));
     try std.testing.expectEqualStrings("error: --kernels takes the most kernels alive at once, a number from 1, not `0`\n", try parseRefusal(&.{ "--kernels", "0" }));
     try std.testing.expectEqualStrings("error: --timeout takes how long a query may run, such as 30s, not `30`\n", try parseRefusal(&.{"--timeout=30"}));
     try std.testing.expectEqualStrings("error: --listen takes an address and port, such as 127.0.0.1:8080 or [::1]:8080\n", try parseRefusal(&.{"--listen"}));
     try std.testing.expectEqualStrings("error: one folder of SQL files is served, and `b` is a second; see `vent help`\n", try parseRefusal(&.{ "a", "b" }));
 }
-test "args.parseServe: --trusted-proxy adds every range, listed or repeated, and refuses what is none" {
+test "args.parseHttp: --trusted-proxy adds every range, listed or repeated, and refuses what is none" {
     const s = try parseOk(&.{ "q", "--trusted-proxy", "127.0.0.1, ::1", "--trusted-proxy=10.0.0.0/8" });
     try std.testing.expectEqual(@as(usize, 3), s.trusted_proxy.n);
     try std.testing.expect(ip.inAny(s.trusted_proxy.slice(), ip.parse("10.9.9.9").?));

@@ -61,7 +61,7 @@ docker exec "$name" sh -c "pip install -q --root-user-action=ignore ecdsa kyber-
     exit 1
 }
 
-"$VENT" serve tests/e2e/queries --listen "127.0.0.1:$PORT" --tls-cert tests/tls/p256.crt --tls-key tests/tls/p256.key --kernels 1 --log-level warn "${BASALT_ARG[@]}" >/dev/null 2>&1 &
+"$VENT" http tests/e2e/queries --listen "127.0.0.1:$PORT" --tls-cert tests/tls/p256.crt --tls-key tests/tls/p256.key --kernels 1 --log-level warn "${BASALT_ARG[@]}" >/dev/null 2>&1 &
 vpid=$!
 for _ in $(seq 50); do
     curl -s -o /dev/null --cacert tests/tls/p256.crt "https://localhost:$PORT/healthz" && break

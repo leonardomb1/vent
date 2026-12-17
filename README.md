@@ -26,7 +26,7 @@ GROUP BY l_shipmode ORDER BY l_shipmode;
 ```
 
 ```console
-$ vent serve queries/
+$ vent http queries/
 $ curl 'http://127.0.0.1:8080/v1/q/finance/revenue?desde=1995-01-01'
 {"rows":[{"l_shipmode":"AIR","revenue":"4750920069.8284","n":130569},{"l_shipmode":"FOB",...},...],
  "stats":{"rows":7,"truncated":false,"elapsed_ms":27,"query_ms":26,"cached":false},
@@ -40,12 +40,12 @@ Over HTTPS, on any address, for the callers a keys file lists:
 ```console
 $ vent key new reports --keys keys.txt --grant 'finance/*'
 vent_6M3y...            # shown once; keys.txt keeps only its SHA-256
-$ vent serve queries/ --listen 0.0.0.0:8443 --tls-cert fullchain.pem --tls-key key.pem --keys keys.txt
+$ vent http queries/ --listen 0.0.0.0:8443 --tls-cert fullchain.pem --tls-key key.pem --keys keys.txt
 $ curl -H "Authorization: Bearer vent_6M3y..." 'https://api.example.com:8443/v1/q/finance/revenue?desde=1995-01-01'
 ```
 
-`vent check queries/` loads the folder as `serve` would and lists what it would
-serve. `vent help` lists every option.
+`vent check http queries/` loads the folder as `vent http` would and lists what
+it would serve. `vent help` lists every option.
 
 ## The API
 

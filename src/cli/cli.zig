@@ -1,7 +1,7 @@
-//! The commands: `serve` answers HTTP for a folder of SQL files, `check` loads the
-//! folder as `serve` would and lists what it would serve, `version` and `help`.
+//! The commands: `http` answers HTTP for a folder of SQL files, `check http` loads
+//! the folder as `http` would and lists what it would serve, `version` and `help`.
 //!
-//! `serve` refuses to start rather than serve a folder with a broken file in it.
+//! `http` refuses to start rather than serve a folder with a broken file in it.
 //! With `--tls-cert` and `--tls-key` it serves HTTPS (TLS 1.3, hybrid
 //! post-quantum key exchange first) on any address; without them, plain HTTP on
 //! loopback only (127.0.0.1, ::1), so no request or answer crosses a network in
@@ -41,8 +41,8 @@ const exporter = @import("../otel/exporter.zig");
 const usage =
     \\vent: an HTTP JSON API over a folder of basalt SQL files
     \\
-    \\  vent serve <folder> [options]   serve every .sql file under <folder>
-    \\  vent check <folder> [--basalt PATH]
+    \\  vent http <folder> [options]    serve every .sql file under <folder>
+    \\  vent check http <folder> [--basalt PATH]
     \\                                  check the folder and list its endpoints
     \\  vent key new <name> --keys FILE --grant GLOB [--grant GLOB ...] [--cert]
     \\                                  add a caller: prints a new API key once, or
@@ -55,7 +55,7 @@ const usage =
     \\in the query string, or POST {"params":{...}}. GET /v1/q lists the endpoints.
     \\A file or folder whose name starts with `_` is not served (keep modules there).
     \\
-    \\serve options:
+    \\http options:
     \\
 ;
 
@@ -77,7 +77,7 @@ pub fn run(gpa: std.mem.Allocator) !u8 {
     }
     const cmd = argv[1];
     const rest: []const []const u8 = @ptrCast(argv[2..]);
-    if (std.mem.eql(u8, cmd, "serve")) return serve(gpa, rest, err);
+    if (std.mem.eql(u8, cmd, "http")) return httpCmd(gpa, rest, err);
     if (std.mem.eql(u8, cmd, "check")) return check(gpa, rest, out, err);
     if (std.mem.eql(u8, cmd, "key")) return key_cmd.run(gpa, rest, out, err);
     if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version")) {
@@ -108,11 +108,11 @@ fn onReload(_: i32) callconv(.c) void {
     reload_requested.store(true, .release);
 }
 
-fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) !u8 {
-    var opts = args_mod.Serve{};
-    (try args_mod.parseServe(rest, &opts, err)) orelse return 2;
+fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) !u8 {
+    var opts = args_mod.Http{};
+    (try args_mod.parseHttp(rest, &opts, err)) orelse return 2;
     const dir = opts.dir orelse {
-        try err.writeAll("error: `vent serve` takes the folder of SQL files to serve; see `vent help`\n");
+        try err.writeAll("error: `vent http` takes the folder of SQL files to serve; see `vent help`\n");
         return 2;
     };
     const addr = std.net.Address.parseIpAndPort(opts.listen) catch {
@@ -530,7 +530,7 @@ fn loadIdentity(gpa: std.mem.Allocator, cert: []const u8, key: []const u8, why: 
 /// Loads the certificate and key again and serves them from the next handshake;
 /// the identity they replace stays alive for the handshakes still using it, until
 /// `retire` frees it once none does.
-fn reload(gpa: std.mem.Allocator, opts: *const args_mod.Serve, cfg: *tls.Config, idents: *std.ArrayList(Held), lg: *log.Log) bool {
+fn reload(gpa: std.mem.Allocator, opts: *const args_mod.Http, cfg: *tls.Config, idents: *std.ArrayList(Held), lg: *log.Log) bool {
     var why = identity.Refusal{};
     const id = loadIdentity(gpa, opts.tls_cert.?, opts.tls_key.?, &why) catch |e| {
         var l = lg.line(gpa, .@"error");
@@ -554,10 +554,14 @@ fn reload(gpa: std.mem.Allocator, opts: *const args_mod.Serve, cfg: *tls.Config,
 }
 
 fn check(gpa: std.mem.Allocator, rest: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    var opts = args_mod.Serve{};
-    (try args_mod.parseServe(rest, &opts, err)) orelse return 2;
+    if (rest.len == 0 or !std.mem.eql(u8, rest[0], "http")) {
+        try err.writeAll("error: `vent check` takes what to check: `vent check http <folder>`; see `vent help`\n");
+        return 2;
+    }
+    var opts = args_mod.Http{};
+    (try args_mod.parseHttp(rest[1..], &opts, err)) orelse return 2;
     const dir = opts.dir orelse {
-        try err.writeAll("error: `vent check` takes the folder of SQL files to check; see `vent help`\n");
+        try err.writeAll("error: `vent check http` takes the folder of SQL files to check; see `vent help`\n");
         return 2;
     };
     var arena = std.heap.ArenaAllocator.init(gpa);

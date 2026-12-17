@@ -52,7 +52,7 @@ for _ in $(seq 50); do
 done
 [ -n "$up" ] || { echo "the collector did not start:"; docker logs "$name" 2>&1 | tail -5; exit 1; }
 
-"$VENT" serve tests/e2e/queries --listen "127.0.0.1:$PORT" --kernels 2 --log-level warn --otlp-endpoint "http://127.0.0.1:$OTLP_PORT" "${BASALT_ARG[@]}" >/dev/null 2>"$dir/vent.err" &
+"$VENT" http tests/e2e/queries --listen "127.0.0.1:$PORT" --kernels 2 --log-level warn --otlp-endpoint "http://127.0.0.1:$OTLP_PORT" "${BASALT_ARG[@]}" >/dev/null 2>"$dir/vent.err" &
 vpid=$!
 for _ in $(seq 50); do
     curl -s -o /dev/null "http://127.0.0.1:$PORT/healthz" && break

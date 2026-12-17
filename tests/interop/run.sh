@@ -9,7 +9,7 @@
 #
 #   tests/interop/run.sh [path/to/vent]      (default zig-out/bin/vent)
 #
-# Needs basalt on the PATH or VENT_BASALT, as vent serve does.
+# Needs basalt on the PATH or VENT_BASALT, as vent http does.
 
 set -u
 cd "$(dirname "$0")/../.."
@@ -30,7 +30,7 @@ bad() { fail=$((fail + 1)); echo "FAIL: $*"; }
 
 start() {
     local port=$1 cert=$2 key=$3; shift 3
-    "$VENT" serve tests/e2e/queries --listen "127.0.0.1:$port" --tls-cert "$cert" --tls-key "$key" --kernels 2 --log-level warn "${BASALT_ARG[@]}" "$@" >/dev/null 2>>"$errs" &
+    "$VENT" http tests/e2e/queries --listen "127.0.0.1:$port" --tls-cert "$cert" --tls-key "$key" --kernels 2 --log-level warn "${BASALT_ARG[@]}" "$@" >/dev/null 2>>"$errs" &
     pids+=($!)
     for _ in $(seq 50); do
         curl -s -o /dev/null --cacert "$cert" "https://localhost:$port/healthz" && return 0
@@ -184,7 +184,7 @@ expect "metrics: requests and hybrid handshakes counted" "$m" 'vent_requests_tot
 want "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$mport/other")" 404 "metrics: other paths are 404"
 stop
 rm -rf "$ldir"
-"$VENT" serve tests/e2e/queries --listen 0.0.0.0:$PORT --tls-cert tests/tls/p256.crt --tls-key tests/tls/p256.key "${BASALT_ARG[@]}" >/dev/null 2>&1
+"$VENT" http tests/e2e/queries --listen 0.0.0.0:$PORT --tls-cert tests/tls/p256.crt --tls-key tests/tls/p256.key "${BASALT_ARG[@]}" >/dev/null 2>&1
 want "$?" 2 "a public address without auth refuses to start"
 
 echo "interop: $pass passed, $fail failed"
