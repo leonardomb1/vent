@@ -84,3 +84,31 @@ jobs:
       - name: Interop
         shell: bash
         run: tests/interop/run.sh
+
+  # The image: vent built from this checkout with the pinned Zig, beside the
+  # pinned basalt (both checked by sha256 in the Dockerfile). It must start as
+  # `vent cdc` on a read-only root, answer its probes, run a feed and stop clean.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: docker build -t vent:ci .
+
+      - name: The image starts, runs a feed, answers and stops cleanly
+        run: |
+          docker run --rm vent:ci version
+          docker run --rm --entrypoint /usr/local/bin/basalt vent:ci --version
+          mkdir -p "$RUNNER_TEMP/feeds"
+          printf -- "-- @cdc every=1s\nLOAD INTO 'out/a.csv' REPLACE AS SELECT range AS id FROM range(3);\n" > "$RUNNER_TEMP/feeds/a.sql"
+          docker run -d --name cdc --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp -p 9100:9100 -v "$RUNNER_TEMP/feeds:/feeds" vent:ci cdc /feeds --listen 0.0.0.0:9100
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors http://localhost:9100/healthz
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors http://localhost:9100/readyz
+          sleep 2
+          curl -fsS http://localhost:9100/metrics | grep -q 'cdc_runs_total{feed="a",result="loaded"} [1-9]'
+          docker stop cdc
+          docker logs cdc
+          test "$(docker inspect -f '{{.State.ExitCode}}' cdc)" = 0
+          grep -q '^2$' "$RUNNER_TEMP/feeds/out/a.csv"
