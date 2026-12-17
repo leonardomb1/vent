@@ -9,6 +9,12 @@ pub fn ms() i64 {
     return @as(i64, ts.sec) * std.time.ms_per_s + @divTrunc(@as(i64, ts.nsec), std.time.ns_per_ms);
 }
 
+/// Nanoseconds on the same clock.
+pub fn ns() i64 {
+    const ts = std.posix.clock_gettime(.MONOTONIC) catch @panic("CLOCK_MONOTONIC is unavailable");
+    return @as(i64, ts.sec) * std.time.ns_per_s + @as(i64, ts.nsec);
+}
+
 /// Microseconds on the same clock, for latencies.
 pub fn us() i64 {
     const ts = std.posix.clock_gettime(.MONOTONIC) catch @panic("CLOCK_MONOTONIC is unavailable");

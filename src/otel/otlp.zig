@@ -68,7 +68,7 @@ pub fn keyValue(w: *proto.Writer, field: u32, key: []const u8, v: Value) !void {
     try w.string(1, key);
     const any = try w.begin(2);
     switch (v) {
-        .str => |s| try w.bytesPresent(1, s),
+        .str => |s| try w.stringPresent(1, s),
         .boolean => |b| try w.uintPresent(2, @intFromBool(b)),
         .int => |i| try w.uintPresent(3, @bitCast(i)),
     }

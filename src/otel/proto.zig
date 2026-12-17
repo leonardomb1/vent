@@ -59,6 +59,13 @@ pub const Writer = struct {
         try self.buf.appendSlice(self.gpa, b);
     }
 
+    pub fn stringPresent(self: *Writer, field: u32, s: []const u8) !void {
+        if (std.unicode.utf8ValidateSlice(s)) return self.bytesPresent(field, s);
+        try self.tag(field, .len);
+        try self.varint(utf8Len(s));
+        try appendUtf8(self, s);
+    }
+
     pub fn bytes(self: *Writer, field: u32, b: []const u8) !void {
         if (b.len == 0) return;
         try self.tag(field, .len);
@@ -66,9 +73,11 @@ pub const Writer = struct {
         try self.buf.appendSlice(self.gpa, b);
     }
 
-    /// A string field; vent writes only valid UTF-8 into it.
+    /// A string field: proto3 strings are UTF-8, so a byte that is not is
+    /// written as U+FFFD, rather than have a collector refuse the batch.
     pub fn string(self: *Writer, field: u32, s: []const u8) !void {
-        try self.bytes(field, s);
+        if (s.len == 0) return;
+        try self.stringPresent(field, s);
     }
 
     /// The head of a length-delimited `field` whose `len` bytes the caller
@@ -106,6 +115,45 @@ pub const Writer = struct {
         try self.buf.appendSlice(self.gpa, tmp[0..encodeVarint(&tmp, v)]);
     }
 };
+
+/// The length of `s` with each byte of an invalid sequence as U+FFFD.
+fn utf8Len(s: []const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const k = validAt(s, i);
+        if (k == 0) {
+            n += 3;
+            i += 1;
+        } else {
+            n += k;
+            i += k;
+        }
+    }
+    return n;
+}
+
+fn appendUtf8(w: *Writer, s: []const u8) !void {
+    var i: usize = 0;
+    while (i < s.len) {
+        const k = validAt(s, i);
+        if (k == 0) {
+            try w.buf.appendSlice(w.gpa, "\xef\xbf\xbd");
+            i += 1;
+        } else {
+            try w.buf.appendSlice(w.gpa, s[i..][0..k]);
+            i += k;
+        }
+    }
+}
+
+/// The length of the valid UTF-8 sequence at `s[i]`, or 0.
+fn validAt(s: []const u8, i: usize) usize {
+    const k = std.unicode.utf8ByteSequenceLength(s[i]) catch return 0;
+    if (s.len - i < k) return 0;
+    _ = std.unicode.utf8Decode(s[i..][0..k]) catch return 0;
+    return k;
+}
 
 /// The varint form of `v` in `out`; its length.
 pub fn encodeVarint(out: []u8, v: u64) usize {
@@ -170,4 +218,17 @@ test "proto: nested messages of every length size, and defaults left out" {
         try std.testing.expectEqualSlices(u8, ohdr[0..oh], w.buf.items[0..oh]);
         try std.testing.expectEqualSlices(u8, hdr[0..ih], w.buf.items[oh..][0..ih]);
     }
+}
+
+test "proto: a string that is not UTF-8 is written as UTF-8, its bad bytes replaced" {
+    var w = Writer{ .gpa = std.testing.allocator };
+    defer w.deinit();
+    try w.string(1, "a\xffb");
+    try std.testing.expectEqualSlices(u8, &.{ 0x0a, 0x05, 'a', 0xef, 0xbf, 0xbd, 'b' }, w.buf.items);
+    w.buf.clearRetainingCapacity();
+    try w.stringPresent(1, "\xc3");
+    try std.testing.expectEqualSlices(u8, &.{ 0x0a, 0x03, 0xef, 0xbf, 0xbd }, w.buf.items);
+    w.buf.clearRetainingCapacity();
+    try w.string(1, "ok ✓");
+    try std.testing.expectEqualSlices(u8, "\x0a\x06ok ✓", w.buf.items);
 }

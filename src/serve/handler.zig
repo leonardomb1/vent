@@ -10,7 +10,11 @@
 //! An error answers `{"error":{"status":...,"code":"...","msg":"..."},"trace_id":"..."}`.
 //! What a kernel says when a query fails goes to the log, not to the client: it
 //! can name files, hosts and tables a caller has no business seeing, so the
-//! client gets the trace id to ask about it with.
+//! client gets the trace id to ask about it with. The log gets it with the
+//! request's param values taken out (`redact`): basalt quotes a value it cannot
+//! read, and the log never holds one. A value basalt refuses for its PARAM's type
+//! (vent cannot judge a timestamp exactly) is the client's 400, with basalt's
+//! words, which hold only the client's own value.
 //!
 //! With a keys file a caller proves who it is, with `Authorization: Bearer <key>`
 //! or a client certificate whose name the file lists, before anything else is
@@ -28,7 +32,10 @@
 //! ids) gives a server span, with `kernel.acquire` and `kernel.run` under it when
 //! a kernel ran; /healthz gives none. Its attributes follow OpenTelemetry's HTTP
 //! and TLS conventions, and add the caller, endpoint, rows and cache use: never
-//! a param, the query string or a key.
+//! a param, the query string or a key. A method HTTP does not define is named
+//! `_OTHER`, so a client cannot choose a span's name. A span's times are one
+//! wall-clock reading at the start and the monotonic clock after it, so a clock
+//! step cannot turn a span inside out.
 //!
 //! A run is watched to its end: the kernel's frames, the request's deadline and
 //! the client's socket together. A client that hangs up or a deadline that
@@ -79,9 +86,19 @@ const Access = struct {
     who: []const u8 = "",
     how: []const u8 = "",
     params_mac: ?[32]u8 = null,
-    /// Wall-clock nanoseconds of the wait for a kernel and of the run in it.
-    queue_ns: ?[2]u64 = null,
-    run_ns: ?[2]u64 = null,
+    /// Monotonic nanoseconds of the wait for a kernel and of the run in it.
+    queue_ns: ?[2]i64 = null,
+    run_ns: ?[2]i64 = null,
+};
+
+/// A span's clock: the wall time once, at the start, then the monotonic clock.
+const SpanClock = struct {
+    wall: u64,
+    mono: i64,
+
+    fn at(self: SpanClock, mono: i64) u64 {
+        return self.wall + @as(u64, @intCast(@max(mono - self.mono, 0)));
+    }
 };
 
 fn wallNs() u64 {
@@ -111,7 +128,7 @@ pub const App = struct {
     pub fn serve(self: *App, ex: *server.Exchange) void {
         const t0 = clock.ms();
         const t0_us = clock.us();
-        const w0 = wallNs();
+        const sc = SpanClock{ .wall = wallNs(), .mono = clock.ns() };
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -142,20 +159,22 @@ pub const App = struct {
         if (self.metrics) |m| m.request(acc.index, ex.status, @intCast(@max(clock.us() - t0_us, 0)));
         if (self.tracer) |tr| if (!std.mem.eql(u8, head.path, "/healthz")) {
             const keep = if (parent) |p| p.sampled else trace.sampled(&id, self.sample);
-            if (keep) self.spans(tr, a, ex, head, &id, parent, &acc, w0, wallNs()) catch {};
+            if (keep) self.spans(tr, a, ex, head, &id, parent, &acc, sc) catch {};
         };
     }
 
     /// Hands the request's spans, encoded, to the exporter.
-    fn spans(self: *App, tr: *exporter.Exporter, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, parent: ?trace.Parent, acc: *const Access, start_ns: u64, end_ns: u64) !void {
+    fn spans(self: *App, tr: *exporter.Exporter, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, parent: ?trace.Parent, acc: *const Access, sc: SpanClock) !void {
         var w = proto.Writer{ .gpa = a };
         var tid: [16]u8 = undefined;
         _ = try std.fmt.hexToBytes(&tid, id);
         const root = trace.spanId();
         const http_route: ?[]const u8 = if (acc.index) |i| try std.fmt.allocPrint(a, "/v1/q/{s}", .{self.cat.endpoints[i].name}) else null;
-        const name = if (http_route) |r| try std.fmt.allocPrint(a, "{s} {s}", .{ head.method_text, r }) else head.method_text;
-        const s = try otlp.Span.begin(&w, .{ .trace = tid, .span = root, .parent = if (parent) |p| p.span else null, .remote_parent = parent != null }, name, .server, start_ns, end_ns);
-        try s.attr("http.request.method", .{ .str = head.method_text });
+        const method = otelMethod(head.method);
+        const verb = if (head.method == .other) "HTTP" else method;
+        const name = if (http_route) |r| try std.fmt.allocPrint(a, "{s} {s}", .{ verb, r }) else verb;
+        const s = try otlp.Span.begin(&w, .{ .trace = tid, .span = root, .parent = if (parent) |p| p.span else null, .remote_parent = parent != null }, name, .server, sc.wall, sc.at(clock.ns()));
+        try s.attr("http.request.method", .{ .str = method });
         if (http_route) |r| try s.attr("http.route", .{ .str = r });
         try s.attr("http.response.status_code", .{ .int = ex.status });
         try s.attr("network.protocol.version", .{ .str = "1.1" });
@@ -183,17 +202,17 @@ pub const App = struct {
         s.end();
         var n: u64 = 1;
         if (acc.queue_ns) |q| {
-            const c = try otlp.Span.begin(&w, .{ .trace = tid, .span = trace.spanId(), .parent = root }, "kernel.acquire", .internal, q[0], q[1]);
+            const c = try otlp.Span.begin(&w, .{ .trace = tid, .span = trace.spanId(), .parent = root }, "kernel.acquire", .internal, sc.at(q[0]), sc.at(q[1]));
             c.end();
             n += 1;
         }
         if (acc.run_ns) |r| {
-            const c = try otlp.Span.begin(&w, .{ .trace = tid, .span = trace.spanId(), .parent = root }, "kernel.run", .internal, r[0], r[1]);
+            const c = try otlp.Span.begin(&w, .{ .trace = tid, .span = trace.spanId(), .parent = root }, "kernel.run", .internal, sc.at(r[0]), sc.at(r[1]));
             if (acc.pid != 0) try c.attr("vent.kernel.pid", .{ .int = acc.pid });
             try c.attr("vent.rows", .{ .int = @intCast(acc.rows) });
-            if (acc.scan) |sc| {
-                try c.attr("vent.scan_cache.hits", .{ .int = @intCast(sc.hits) });
-                try c.attr("vent.scan_cache.misses", .{ .int = @intCast(sc.misses) });
+            if (acc.scan) |scan| {
+                try c.attr("vent.scan_cache.hits", .{ .int = @intCast(scan.hits) });
+                try c.attr("vent.scan_cache.misses", .{ .int = @intCast(scan.misses) });
             }
             if (failed) try c.fail("");
             c.end();
@@ -352,10 +371,10 @@ pub const App = struct {
         }
 
         const q0 = clock.us();
-        const q0w = wallNs();
+        const q0n = clock.ns();
         const k = self.pools.acquire(i, t0 + @as(i64, @intCast(self.cfg.queue_timeout_ms))) catch |e| {
             if (m) |me| me.queue.observe(@intCast(@max(clock.us() - q0, 0)));
-            acc.queue_ns = .{ q0w, wallNs() };
+            acc.queue_ns = .{ q0n, clock.ns() };
             if (e == error.Busy) return self.failWith(a, ex, id, 503, "busy", "every kernel for this endpoint is busy; retry shortly", &.{.{ .name = "Retry-After", .value = "1" }});
             var l = self.log.line(self.gpa, .@"error");
             _ = l.str("msg", "cannot start a kernel").str("trace_id", id).str("endpoint", ep.name).str("error", @errorName(e));
@@ -363,12 +382,12 @@ pub const App = struct {
             return self.fail(a, ex, id, 503, "unavailable", "the server cannot start a kernel for this endpoint");
         };
         if (m) |e| e.queue.observe(@intCast(@max(clock.us() - q0, 0)));
-        const r0w = wallNs();
-        acc.queue_ns = .{ q0w, r0w };
+        const r0n = clock.ns();
+        acc.queue_ns = .{ q0n, r0n };
         acc.pid = k.pid();
         var out = Outcome{};
         const healthy = self.drive(a, ex, k, ep, bound, &out);
-        acc.run_ns = .{ r0w, wallNs() };
+        acc.run_ns = .{ r0n, clock.ns() };
         self.pools.release(i, k, healthy);
 
         if (out.gone) {
@@ -396,7 +415,9 @@ pub const App = struct {
         };
         if (!st.ok) {
             const err = st.@"error" orelse protocol.ErrorInfo{ .msg = "no message" };
-            self.logKernel(id, ep.name, err.msg, err.transient);
+            const refused = paramRefused(ep, err.msg);
+            self.logKernel(id, ep.name, redact(a, err.msg, bound, refused), err.transient);
+            if (refused != null) return self.fail(a, ex, id, 400, "bad_param", err.msg);
             if (err.transient) return self.failWith(a, ex, id, 503, "unavailable", "a source of this query is unavailable; retry later", &.{.{ .name = "Retry-After", .value = "5" }});
             return self.fail(a, ex, id, 500, "query_failed", "the query failed; the server log has the reason under this trace id");
         }
@@ -533,6 +554,51 @@ pub const App = struct {
     }
 };
 
+/// The method as OpenTelemetry names it: one HTTP defines, else `_OTHER`.
+fn otelMethod(m: request.Method) []const u8 {
+    return if (m == .other) "_OTHER" else @tagName(m);
+}
+
+/// The PARAM a kernel's message refuses a value for, when it begins
+/// "PARAM `<name>`:" and `ep` declares that name.
+fn paramRefused(ep: *const catalog.Endpoint, msg: []const u8) ?[]const u8 {
+    const head = "PARAM `";
+    if (!std.mem.startsWith(u8, msg, head)) return null;
+    const close = std.mem.indexOfScalarPos(u8, msg, head.len, '`') orelse return null;
+    if (close + 1 >= msg.len or msg[close + 1] != ':') return null;
+    const name = msg[head.len..close];
+    return if (ep.param(name) != null) name else null;
+}
+
+/// A kernel's message for the log: each param value of the run (`bound`, the
+/// JSON object the kernel was given) of 3 bytes or more becomes `…`, longest
+/// first, and so does all of the value of a param it refused (`refused`), after
+/// the message's "PARAM `<name>`:" head. Shorter values are left, as they also
+/// spell line numbers and words.
+fn redact(a: std.mem.Allocator, msg: []const u8, bound: []const u8, refused: ?[]const u8) []const u8 {
+    const withheld = "(the kernel's message is withheld: the run's params could not be read back to keep them out of it)";
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, bound, .{}) catch return withheld;
+    if (v != .object) return withheld;
+    var values: std.ArrayList([]const u8) = .empty;
+    var it = v.object.iterator();
+    while (it.next()) |e| {
+        if (e.value_ptr.* != .string) continue;
+        const val = e.value_ptr.string;
+        const named = refused != null and std.mem.eql(u8, refused.?, e.key_ptr.*);
+        if (val.len == 0 or (val.len < 3 and !named)) continue;
+        values.append(a, val) catch return withheld;
+    }
+    std.mem.sort([]const u8, values.items, {}, struct {
+        fn longer(_: void, x: []const u8, y: []const u8) bool {
+            return x.len > y.len;
+        }
+    }.longer);
+    const keep = if (refused) |r| "PARAM `".len + r.len + 2 else 0;
+    var tail = msg[@min(keep, msg.len)..];
+    for (values.items) |val| tail = std.mem.replaceOwned(u8, a, tail, val, "…") catch return withheld;
+    return std.mem.concat(a, u8, &.{ msg[0..@min(keep, msg.len)], tail }) catch withheld;
+}
+
 /// The first 16 bytes of HMAC-SHA256(key, bound params), as hex.
 fn paramsMac(key: *const [32]u8, bound: []const u8) [32]u8 {
     var mac: [32]u8 = undefined;
@@ -601,6 +667,16 @@ fn fromBody(a: std.mem.Allocator, head: *const request.Head, body: []const u8) !
     var n: usize = 0;
     while (pit.next()) |e| : (n += 1) out[n] = .{ .name = e.key_ptr.*, .value = .{ .json = e.value_ptr.* } };
     return .{ .ok = out };
+}
+
+test "handler.redact: the run's values leave the kernel's message, longest first" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const bound = "{\"at\":\"x\",\"who\":\"alice\",\"id\":\"alice-2\",\"n\":\"7\"}";
+    try std.testing.expectEqualStrings("PARAM `at`: `…` is not a timestamp", redact(a, "PARAM `at`: `x` is not a timestamp", bound, "at"));
+    try std.testing.expectEqualStrings("line 7: no row for … nor …", redact(a, "line 7: no row for alice nor alice-2", bound, null));
+    try std.testing.expectEqualStrings("(the kernel's message is withheld: the run's params could not be read back to keep them out of it)", redact(a, "alice", "not json", null));
 }
 
 test "handler.paramsMac: HMAC-SHA256 under the server's key, so a value cannot be guessed back" {

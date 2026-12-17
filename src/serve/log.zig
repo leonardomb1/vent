@@ -8,7 +8,12 @@
 //! group. Past `max_size` bytes it is rotated as logrotate does: PATH.1 is the
 //! newest old file, at most `keep` are kept, and a line is never split across
 //! two. A `max_size` of 0 leaves rotation to `reopen`, which SIGHUP calls: after an
-//! outside tool moved the file away, the next line goes to a new file at PATH.
+//! outside tool moved the file away, the next line goes to a new file at PATH. A
+//! rotation that finds PATH gone (moved away, or a reopen that failed before)
+//! makes it anew. PATH is never opened through a symlink: one planted there is
+//! refused and the file in use kept, so the caller resolves the operator's own
+//! symlink once, before `openFile`. A write cut short (a full disk) leaves its
+//! line unended; the next line starts on a line of its own.
 
 const std = @import("std");
 const json = @import("../base/json.zig");
@@ -20,6 +25,8 @@ pub const Log = struct {
     mu: std.Thread.Mutex = .{},
     min: Level = .info,
     file: ?File = null,
+    /// Whether the last write stopped inside its line.
+    cut: bool = false,
 
     const File = struct { path: []const u8, max_size: u64, keep: u32, size: u64 };
 
@@ -84,10 +91,10 @@ pub const Log = struct {
             std.posix.rename(from, to) catch |e| if (e != error.FileNotFound) return self.rotateFailed();
         }
         if (f.keep == 0) {
-            std.posix.unlink(f.path) catch return self.rotateFailed();
+            std.posix.unlink(f.path) catch |e| if (e != error.FileNotFound) return self.rotateFailed();
         } else {
             const to = std.fmt.bufPrint(&to_buf, "{s}.1", .{f.path}) catch return;
-            std.posix.rename(f.path, to) catch return self.rotateFailed();
+            std.posix.rename(f.path, to) catch |e| if (e != error.FileNotFound) return self.rotateFailed();
         }
         self.reopenLocked();
     }
@@ -109,7 +116,12 @@ pub const Log = struct {
     fn emit(self: *Log, bytes: []const u8) void {
         self.mu.lock();
         defer self.mu.unlock();
-        self.write(bytes);
+        if (self.cut) {
+            if (self.writeAll("\n") != 1) return;
+            self.cut = false;
+        }
+        const n = self.writeAll(bytes);
+        if (n > 0 and n < bytes.len) self.cut = true;
         if (self.file) |*f| {
             f.size += bytes.len;
             if (f.max_size > 0 and f.size >= f.max_size) self.rotate();
@@ -117,17 +129,23 @@ pub const Log = struct {
     }
 
     fn write(self: *Log, bytes: []const u8) void {
+        _ = self.writeAll(bytes);
+    }
+
+    /// The bytes of `bytes` written before the first failure.
+    fn writeAll(self: *Log, bytes: []const u8) usize {
         var off: usize = 0;
         while (off < bytes.len) {
-            const n = std.posix.write(self.fd, bytes[off..]) catch return;
-            if (n == 0) return;
+            const n = std.posix.write(self.fd, bytes[off..]) catch return off;
+            if (n == 0) return off;
             off += n;
         }
+        return off;
     }
 };
 
 fn openAppend(path: []const u8) !std.posix.fd_t {
-    return std.posix.open(path, .{ .ACCMODE = .WRONLY, .APPEND = true, .CREAT = true, .CLOEXEC = true }, 0o640);
+    return std.posix.open(path, .{ .ACCMODE = .WRONLY, .APPEND = true, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true }, 0o640);
 }
 
 /// One log line under construction; `done` writes it.
@@ -275,4 +293,74 @@ test "log.reopen: after the file is moved away, lines go to a new file at the pa
     try std.testing.expect(std.mem.indexOf(u8, now, "after") != null and std.mem.indexOf(u8, now, "before") == null);
     const st = try tmp.dir.statFile("vent.log");
     try std.testing.expectEqual(@as(std.fs.File.Mode, 0), st.mode & 0o007);
+}
+
+test "log.openFile: a file moved away without SIGHUP is made anew at the next rotation" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realpathAlloc(a, "."), "vent.log" });
+    var log = Log{};
+    try log.openFile(path, 200, 2);
+    defer log.close();
+    var first = log.line(std.testing.allocator, .info);
+    _ = first.str("msg", "first");
+    first.done();
+    try tmp.dir.rename("vent.log", "elsewhere.log");
+    for (0..20) |i| {
+        var l = log.line(std.testing.allocator, .info);
+        _ = l.str("msg", "more").int("n", i);
+        l.done();
+    }
+    var buf: [8192]u8 = undefined;
+    const now = try tmp.dir.readFile("vent.log", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, now, "\"n\":19") != null);
+}
+
+test "log.reopen: a symlink planted at the path is not followed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    const path = try std.fs.path.join(a, &.{ dir, "vent.log" });
+    (try tmp.dir.createFile("victim", .{})).close();
+    var log = Log{};
+    try log.openFile(path, 0, 2);
+    defer log.close();
+    try tmp.dir.rename("vent.log", "vent.log.1");
+    try tmp.dir.symLink("victim", "vent.log", .{});
+    log.reopen();
+    var l = log.line(std.testing.allocator, .info);
+    _ = l.str("msg", "after");
+    l.done();
+    var buf: [4096]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), (try tmp.dir.readFile("victim", &buf)).len);
+    try std.testing.expect(std.mem.indexOf(u8, try tmp.dir.readFile("vent.log.1", &buf), "after") != null);
+}
+
+test "log.emit: a line cut short by a failed write does not run into the next" {
+    const fds = try std.posix.pipe2(.{ .NONBLOCK = true });
+    defer std.posix.close(fds[0]);
+    defer std.posix.close(fds[1]);
+    var log = Log{ .fd = fds[1] };
+    const filler = [_]u8{'x'} ** 4096;
+    while (true) _ = std.posix.write(fds[1], &filler) catch break;
+    var drain: [1 << 16]u8 = undefined;
+    _ = try std.posix.read(fds[0], drain[0..8192]);
+    const long = [_]u8{'c'} ** 2048;
+    var cut = log.line(std.testing.allocator, .info);
+    _ = cut.str("a", &long).str("b", &long).str("c", &long).str("d", &long).str("e", &long);
+    cut.done();
+    try std.testing.expect(log.cut);
+    while (true) _ = std.posix.read(fds[0], &drain) catch break;
+    var next = log.line(std.testing.allocator, .info);
+    _ = next.str("msg", "next");
+    next.done();
+    const n = try std.posix.read(fds[0], &drain);
+    try std.testing.expect(drain[0] == '\n' and drain[1] == '{');
+    try std.testing.expect(std.mem.endsWith(u8, drain[0..n], "\"msg\":\"next\"}\n"));
 }

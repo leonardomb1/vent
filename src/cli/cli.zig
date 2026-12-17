@@ -224,9 +224,16 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         return 2;
     }
     var lg = log.Log{ .min = opts.log_level };
-    if (opts.log_file) |path| {
+    if (opts.log_file) |given| {
+        const path = std.fs.cwd().realpathAlloc(arena.allocator(), given) catch |e| switch (e) {
+            error.FileNotFound => given,
+            else => {
+                try err.print("error: cannot resolve the log file `{s}`: {s}\n", .{ given, @errorName(e) });
+                return 1;
+            },
+        };
         lg.openFile(path, opts.log_max_size orelse args_mod.default_log_max_size, @intCast(opts.log_keep orelse args_mod.default_log_keep)) catch |e| {
-            try err.print("error: cannot open the log file `{s}`: {s}\n", .{ path, @errorName(e) });
+            try err.print("error: cannot open the log file `{s}`: {s}\n", .{ given, @errorName(e) });
             return 1;
         };
     }
@@ -348,9 +355,18 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     const hup = std.posix.Sigaction{ .handler = .{ .handler = onReload }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(std.posix.SIG.HUP, &hup, null);
 
-    try srv.start();
-    if (mets_srv) |*ms| try ms.start();
     if (tracer) |*t| try t.start();
+    errdefer if (tracer) |*t| t.stop();
+    if (mets_srv) |*ms| try ms.start();
+    errdefer if (mets_srv) |*ms| {
+        ms.stop();
+        ms.wait();
+    };
+    try srv.start();
+    errdefer {
+        srv.stop();
+        srv.wait();
+    }
     var started = lg.line(gpa, .info);
     var abuf: [64]u8 = undefined;
     _ = started.str("msg", "listening").str("address", std.fmt.bufPrint(&abuf, "{f}", .{listener.address}) catch opts.listen)

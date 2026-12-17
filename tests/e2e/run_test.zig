@@ -702,6 +702,7 @@ test "e2e: traces: the caller's traceparent, a server span and the kernel's, no 
     try std.testing.expectEqual(@as(u16, 200), off.status);
     _ = try h.get(a, "/healthz");
     _ = try h.get(a, "/v1/q/nope");
+    _ = try h.raw(a, "LONGMETHODSECRETXYZ /v1/q/nope HTTP/1.1\r\nHost: t\r\ntraceparent: " ++ tp ++ "\r\nConnection: close\r\n\r\n");
     h.stop();
     ex.stop();
     stopped = true;
@@ -710,7 +711,7 @@ test "e2e: traces: the caller's traceparent, a server span and the kernel's, no 
     try std.testing.expectEqual(@as(usize, 1), col.posts);
     var tid: [16]u8 = undefined;
     _ = try std.fmt.hexToBytes(&tid, "4bf92f3577b34da6a3ce929d0e0e4736");
-    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, body, &tid));
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, body, &tid));
     try std.testing.expect(std.mem.indexOf(u8, body, &[_]u8{ 0x00, 0xf0, 0x67, 0xaa, 0x0b, 0xa9, 0x02, 0xb7 }) != null);
     for ([_][]const u8{ "GET /v1/q/finance/revenue", "kernel.acquire", "kernel.run", "http.route", "/v1/q/finance/revenue", "http.response.status_code", "vent.endpoint", "vent.kernel.pid", "service.name" }) |want| {
         if (std.mem.indexOf(u8, body, want) == null) {
@@ -726,5 +727,31 @@ test "e2e: traces: the caller's traceparent, a server span and the kernel's, no 
     try std.testing.expect(std.mem.indexOf(u8, body, &other) == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\x2a\x03GET") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "nope") == null);
-    try std.testing.expectEqual(@as(u64, 4), ex.exported.load(.monotonic));
+    try std.testing.expect(std.mem.indexOf(u8, body, "LONGMETHOD") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "_OTHER") != null);
+    try std.testing.expectEqual(@as(u64, 5), ex.exported.load(.monotonic));
+}
+
+test "e2e: a param value basalt refuses is the client's 400, and never in the log" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const logf = try tmp.dir.createFile("log", .{ .read = true });
+    defer logf.close();
+    const h = try Harness.start(std.testing.allocator, .{ .log_fd = logf.handle });
+    var stopped = false;
+    defer if (!stopped) h.stop();
+    const bad = try h.get(a, "/v1/q/stamped?at=SECRET-not-a-time");
+    try std.testing.expectEqual(@as(u16, 400), bad.status);
+    try std.testing.expectEqualStrings("bad_param", try bad.code(a));
+    try std.testing.expect(std.mem.indexOf(u8, bad.body, "PARAM `at`") != null);
+    const good = try h.get(a, "/v1/q/stamped?at=2020-01-02%2003:04:05");
+    try std.testing.expectEqual(@as(u16, 200), good.status);
+    h.stop();
+    stopped = true;
+    const logged = try tmp.dir.readFileAlloc(a, "log", 1 << 20);
+    try std.testing.expect(std.mem.indexOf(u8, logged, "SECRET") == null);
+    try std.testing.expect(std.mem.indexOf(u8, logged, "PARAM `at`") != null);
 }

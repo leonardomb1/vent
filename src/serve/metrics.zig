@@ -231,15 +231,22 @@ pub const Metrics = struct {
         }
     }
 
+    /// Each bucket is read once, so a scrape racing `observe` still shows
+    /// cumulative buckets whose last is the count.
     fn histograms(self: *Metrics, w: *std.Io.Writer, name: []const u8, text: []const u8, comptime field: std.meta.FieldEnum(PerEndpoint)) !void {
         try head(w, name, "histogram", text);
         for (self.per, 0..) |*e, i| {
             const h = &@field(e, @tagName(field));
-            const total = h.count();
+            var seen: [bounds_us.len + 1]u64 = undefined;
+            var total: u64 = 0;
+            for (&h.buckets, &seen) |*b, *v| {
+                v.* = b.get();
+                total += v.*;
+            }
             if (total == 0) continue;
             var run: u64 = 0;
             for (bounds_le, 0..) |le, j| {
-                run += h.buckets[j].get();
+                run += seen[j];
                 try w.print("{s}_bucket{{endpoint=", .{name});
                 try label(w, self.nameOf(i));
                 try w.print(",le=\"{s}\"}} {d}\n", .{ le, run });
@@ -371,4 +378,34 @@ test "metrics.label: quotes, backslashes and newlines are escaped" {
     var w = std.Io.Writer.fixed(&buf);
     try label(&w, "a\"b\\c\nd");
     try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\"", w.buffered());
+}
+
+test "metrics.write: a histogram scraped while it is observed stays cumulative" {
+    var names = [_][]const u8{"e"};
+    var per = [_]PerEndpoint{ .{}, .{} };
+    var m = Metrics{ .gpa = std.testing.allocator, .names = &names, .per = &per, .started_s = 0 };
+    var stop = std.atomic.Value(bool).init(false);
+    const T = struct {
+        fn spin(e: *PerEndpoint, s: *std.atomic.Value(bool)) void {
+            while (!s.load(.monotonic)) e.duration.observe(50_000_000);
+        }
+    };
+    const t = try std.Thread.spawn(.{}, T.spin, .{ &per[0], &stop });
+    defer {
+        stop.store(true, .monotonic);
+        t.join();
+    }
+    var buf: [1 << 16]u8 = undefined;
+    for (0..3000) |_| {
+        var w = std.Io.Writer.fixed(&buf);
+        try m.histograms(&w, "h", "x", .duration);
+        var last: u64 = 0;
+        var it = std.mem.splitScalar(u8, w.buffered(), '\n');
+        while (it.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "h_bucket") and !std.mem.startsWith(u8, line, "h_count")) continue;
+            const v = try std.fmt.parseInt(u64, line[std.mem.lastIndexOfScalar(u8, line, ' ').? + 1 ..], 10);
+            if (v < last) return error.TestNotCumulative;
+            last = v;
+        }
+    }
 }
