@@ -222,7 +222,7 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         std.Thread.sleep(100 * std.time.ns_per_ms);
         const now = clock.ms();
         if (reload_requested.swap(false, .acq_rel) and https) reload(gpa, &opts, &tls_cfg, &idents, &lg);
-        retire(gpa, &idents, &tls_cfg);
+        if (https) retire(gpa, &idents, &tls_cfg);
         if (now - last_reap >= 1000) {
             pools.reap(now);
             last_reap = now;

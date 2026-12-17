@@ -460,9 +460,9 @@ pub const Conn = struct {
             }
             if (self.eof) return 0;
             const rec = try self.nextRecord(deadline);
-            try self.readLimits(deadline);
             if (rec.inner == .alert) {
                 try self.onAlert(rec.plain);
+                if (self.hs_len > 0) return error.Unexpected;
                 continue;
             }
             if (self.hs_len > 0 and rec.inner != .handshake) return error.Unexpected;
@@ -470,11 +470,11 @@ pub const Conn = struct {
                 .application_data => {
                     if (rec.plain.len == 0) {
                         try self.countEmpty();
-                        continue;
+                    } else {
+                        self.empty = 0;
+                        self.plain_pos = @intFromPtr(rec.plain.ptr) - @intFromPtr(&self.plain);
+                        self.plain_len = self.plain_pos + rec.plain.len;
                     }
-                    self.empty = 0;
-                    self.plain_pos = @intFromPtr(rec.plain.ptr) - @intFromPtr(&self.plain);
-                    self.plain_len = self.plain_pos + rec.plain.len;
                 },
                 .handshake => {
                     if (rec.plain.len == 0) return error.Unexpected;
@@ -496,6 +496,7 @@ pub const Conn = struct {
                 },
                 else => return error.Unexpected,
             }
+            try self.readLimits(deadline);
         }
     }
 
@@ -570,6 +571,7 @@ pub const Conn = struct {
             if (rec.inner == .alert) {
                 try self.onAlert(rec.plain);
                 if (self.eof) return error.Closed;
+                if (self.hs_len > 0) return error.Unexpected;
                 continue;
             }
             if (self.hs_len > 0 and rec.inner != .handshake) return error.Unexpected;
@@ -1314,4 +1316,23 @@ test "server: a replaced identity is freed only once no handshake holds it" {
     cfg.release(&b);
     cfg.release(held);
     try std.testing.expect(cfg.idle(old));
+}
+
+test "server: a warning alert inside a fragmented message is unexpected_message" {
+    const c = try RawCase.start(std.testing.allocator, null);
+    defer c.stop();
+    try c.raw.send(.handshake, &.{ 24, 0, 0 });
+    try c.raw.send(.alert, &.{ 1, @intFromEnum(Alert.user_canceled) });
+    try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.unexpected_message)), try c.raw.alert());
+}
+
+test "server: a KeyUpdate arriving at the read limit renews the key instead of ending the connection" {
+    const c = try RawCase.startWith(std.testing.allocator, null, read_limit - 1);
+    defer c.stop();
+    c.raw.c.seq = read_limit - 1;
+    try c.raw.send(.handshake, &.{ 24, 0, 0, 1, 0 });
+    c.raw.nextClientKey();
+    try c.raw.send(.application_data, "x");
+    try posix.shutdown(c.raw.stream.handle, .send);
+    try std.testing.expectEqual(@as(?u8, null), try c.raw.alert());
 }
