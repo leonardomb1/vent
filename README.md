@@ -276,13 +276,28 @@ zig build test-e2e            # tests/e2e against basalt kernels
 zig build test                # both
 zig fmt --check src tests build.zig
 tests/interop/run.sh          # TLS against OpenSSL 3.5+ s_client and curl
+tests/tlsfuzzer/run.sh        # TLS 1.3 conformance, tlsfuzzer in Docker
+tests/otel/run.sh             # traces against the OpenTelemetry Collector, in Docker
+zig build test-unit -Dllvm=true -Dtest-filter="fuzz: request.parse" --fuzz
 ```
 
 The interop script runs every certificate type, group and suite against OpenSSL,
 with the HelloRetryRequest, `--tls-pq-only`, the TLS 1.2 and ALPN refusals, a
 KeyUpdate, and mutual TLS with every client fixture (`tests/tls/make-clients.sh`
-makes them), keys made by `vent key`, and a key revoked over SIGHUP. The TLS key schedule and record layer are checked against RFC 8448's
-traces in the unit tests.
+makes them), keys made by `vent key`, and a key revoked over SIGHUP, then the
+log file and /metrics. The TLS key schedule and record layer are checked against
+RFC 8448's traces in the unit tests.
+
+The tlsfuzzer script runs, with tlsfuzzer and tlslite-ng pinned, the 23 TLS 1.3
+scripts whose every probe vent must pass (ML-KEM hybrids, HelloRetryRequest,
+KeyUpdate, record limits and padding, ChangeCipherSpec, 0-RTT skipping, legacy
+versions, extension handling, Finished): what vent leaves out on purpose
+(x448, secp521r1, brainpool, FFDHE, CCM, tickets, PSK, TLS 1.2, RSA keys) is not.
+
+Fuzz targets (`fuzz:` tests: the HTTP parser, the query string, traceparent, the
+ClientHello, x509, the keys file, JSON and protobuf strings, and a whole TLS
+handshake) run their seeds in every test run; `--fuzz` searches past them. Zig
+0.15.2's fuzzer needs `-Dllvm=true`, one target at a time.
 
 How changes are named and releases numbered: [CONTRIBUTING.md](CONTRIBUTING.md).
 
