@@ -22,8 +22,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  BASALT_VERSION: v0.17.2
-  BASALT_SHA256: 1bf2232de571a34bc4083e296bb2adeb1fe3f9bde3cb2ce81df9a25f870f5cbb
+  BASALT_VERSION: v0.17.3
+  BASALT_SHA256: ab31993a28c52442f47b8112cf328c2000d6347f98b457a17deacab1b4d360a5
 
 jobs:
   test:
