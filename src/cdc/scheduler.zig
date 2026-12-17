@@ -14,6 +14,11 @@
 //! kernel. A file or link starting with `.` is skipped (a Kubernetes secret's
 //! own `..data`).
 //!
+//! What a kernel logs (basalt's JSON lines on its stderr) goes to vent's log,
+//! each line at basalt's level, under `from: basalt` with the feed and the
+//! version its kernel runs, basalt's own fields kept; a line that is no JSON is
+//! logged whole as a warning.
+//!
 //! A run past its timeout, and every run when vent stops, is cancelled in its
 //! kernel, and the kernel killed if the run has not stopped within the grace: a
 //! load basalt commits whole, so a cut one is not half written.
@@ -66,6 +71,7 @@ const Script = struct {
 };
 
 const Feed = struct {
+    sched: *Scheduler,
     name: []const u8,
     /// Null once the feed left the folder.
     script: ?*Script = null,
@@ -76,6 +82,9 @@ const Feed = struct {
     kernel: ?*kernel.Kernel = null,
     /// The file, folder and secrets the kernel was started with, hashed.
     kernel_key: u64 = 0,
+    /// The version the kernel was started on, for its log lines.
+    kernel_commit: [64]u8 = undefined,
+    kernel_commit_len: usize = 0,
     runs: std.EnumArray(state.Kind, u64) = .initFill(0),
     rows: u64 = 0,
     loads_failed: u64 = 0,
@@ -225,7 +234,7 @@ pub const Scheduler = struct {
         for (self.list.items) |f| if (std.mem.eql(u8, f.name, name)) return f;
         const f = try self.gpa.create(Feed);
         errdefer self.gpa.destroy(f);
-        f.* = .{ .name = try self.gpa.dupe(u8, name) };
+        f.* = .{ .sched = self, .name = try self.gpa.dupe(u8, name) };
         errdefer self.gpa.free(f.name);
         try self.list.append(self.gpa, f);
         return f;
@@ -315,7 +324,8 @@ pub const Scheduler = struct {
             f.kernel = null;
         };
         const k = f.kernel orelse blk: {
-            const nk = kernel.Kernel.spawn(self.gpa, .{ .basalt = self.cfg.basalt, .cwd = s.dir, .threads = self.cfg.threads, .env = &env.map }) catch |e|
+            f.kernel_commit_len = (self.commit(&f.kernel_commit) orelse "").len;
+            const nk = kernel.Kernel.spawn(self.gpa, .{ .basalt = self.cfg.basalt, .cwd = s.dir, .threads = self.cfg.threads, .env = &env.map, .stderr = .{ .ctx = f, .f = kernelLine } }) catch |e|
                 return failed(a, false, "cannot start `basalt kernel`: {s}", .{@errorName(e)});
             f.kernel = nk;
             f.kernel_key = key;
@@ -507,6 +517,53 @@ pub const Scheduler = struct {
     }
 };
 
+/// One line a feed's kernel logged, into vent's log.
+fn kernelLine(ctx: *anyopaque, line: []const u8) void {
+    const f: *Feed = @ptrCast(@alignCast(ctx));
+    const sched = f.sched;
+    var arena = std.heap.ArenaAllocator.init(sched.gpa);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), line, .{}) catch null;
+    const obj = if (parsed) |v| switch (v) {
+        .object => |o| o,
+        else => null,
+    } else null;
+    const o = obj orelse {
+        var l = sched.log.line(sched.gpa, .warn);
+        _ = l.str("msg", line).str("from", "basalt").str("feed", f.name);
+        if (f.kernel_commit_len > 0) _ = l.str("commit", f.kernel_commit[0..f.kernel_commit_len]);
+        l.done();
+        return;
+    };
+    const level: log.Level = if (o.get("level")) |lv| switch (lv) {
+        .string => |t| std.meta.stringToEnum(log.Level, t) orelse .warn,
+        else => .warn,
+    } else .warn;
+    var l = sched.log.line(sched.gpa, level);
+    const msg = if (o.get("msg")) |m| switch (m) {
+        .string => |t| t,
+        else => line,
+    } else line;
+    _ = l.str("msg", msg).str("from", "basalt").str("feed", f.name);
+    if (f.kernel_commit_len > 0) _ = l.str("commit", f.kernel_commit[0..f.kernel_commit_len]);
+    var it = o.iterator();
+    while (it.next()) |e| {
+        const key = e.key_ptr.*;
+        if (std.mem.eql(u8, key, "ts") or std.mem.eql(u8, key, "level") or std.mem.eql(u8, key, "msg") or std.mem.eql(u8, key, "from") or std.mem.eql(u8, key, "feed") or std.mem.eql(u8, key, "commit")) continue;
+        switch (e.value_ptr.*) {
+            .string => |t| _ = l.str(key, t),
+            .integer => |n| if (n >= 0) {
+                _ = l.int(key, @intCast(n));
+            } else {
+                _ = l.str(key, std.fmt.allocPrint(arena.allocator(), "{d}", .{n}) catch continue);
+            },
+            .bool => |b| _ = l.flag(key, b),
+            else => |v| _ = l.str(key, std.json.Stringify.valueAlloc(arena.allocator(), v, .{}) catch continue),
+        }
+    }
+    l.done();
+}
+
 fn head(w: *std.Io.Writer, name: []const u8, kind: []const u8, text: []const u8) !void {
     try w.print("# HELP {s} {s}.\n# TYPE {s} {s}\n", .{ name, text, name, kind });
 }
@@ -567,3 +624,31 @@ pub const Http = struct {
         ex.respond(p.status, text_type, &.{}, p.msg);
     }
 };
+
+test "scheduler.kernelLine: basalt's level, fields and message, under the feed and its version" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile("log", .{ .read = true });
+    defer file.close();
+    var lg = log.Log{ .fd = file.handle, .min = .debug };
+    var sched = Scheduler.init(std.testing.allocator, .{ .basalt = "basalt" }, &lg);
+    var f = Feed{ .sched = &sched, .name = "orders" };
+    @memcpy(f.kernel_commit[0..2], "v7");
+    f.kernel_commit_len = 2;
+    kernelLine(&f, "{\"ts\":1,\"level\":\"error\",\"msg\":\"connect failed\",\"host\":\"db\",\"attempt\":2,\"retry\":true,\"delta\":-1,\"ctx\":{\"a\":1}}");
+    kernelLine(&f, "not json at all");
+    var buf: [2048]u8 = undefined;
+    const n = try file.preadAll(&buf, 0);
+    var lines = std.mem.splitScalar(u8, buf[0..n], '\n');
+    const one = lines.next().?;
+    const two = lines.next().?;
+    for ([_][]const u8{ "\"level\":\"error\"", "\"msg\":\"connect failed\"", "\"from\":\"basalt\"", "\"feed\":\"orders\"", "\"commit\":\"v7\"", "\"host\":\"db\"", "\"attempt\":2", "\"retry\":true", "\"delta\":\"-1\"", "\"ctx\":\"{\\\"a\\\":1}\"" }) |want| {
+        if (std.mem.indexOf(u8, one, want) == null) {
+            std.debug.print("missing {s} in {s}\n", .{ want, one });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, one, "\"ts\":1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, two, "\"level\":\"warn\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, two, "\"msg\":\"not json at all\"") != null);
+}

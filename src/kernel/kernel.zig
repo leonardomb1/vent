@@ -1,7 +1,10 @@
-//! One `basalt kernel` process. Its stdin and stdout are pipes vent holds, its
-//! stderr is vent's own (the kernel logs JSON lines there), and it runs in the
-//! folder of the SQL file it serves, so the file's relative paths and
-//! `@include`s resolve as they do for `basalt run` from that folder.
+//! One `basalt kernel` process. Its stdin and stdout are pipes vent holds, and it
+//! runs in the folder of the SQL file it serves, so the file's relative paths and
+//! `@include`s resolve as they do for `basalt run` from that folder. Its stderr,
+//! where the kernel logs JSON lines, is vent's own; or, with a `LineSink`, a pipe
+//! whose lines go to the sink: `wait` reads it alongside stdout, and `close`
+//! takes the rest once the process ended, so a kernel never blocks on it while
+//! vent waits on the kernel.
 //!
 //! `wait` returns the next frame, or why none came: the deadline passed, the
 //! client a run serves went away (its socket is watched for RDHUP alongside),
@@ -27,7 +30,19 @@ pub const Spawn = struct {
     scan_cache: ?u64 = null,
     /// The kernel's environment; null passes vent's own.
     env: ?*const std.process.EnvMap = null,
+    /// Where the kernel's log lines go; null leaves them on vent's stderr.
+    stderr: ?LineSink = null,
 };
+
+/// Takes each line a kernel logs, without its newline; called from the thread
+/// waiting on the kernel or closing it.
+pub const LineSink = struct {
+    ctx: *anyopaque,
+    f: *const fn (ctx: *anyopaque, line: []const u8) void,
+};
+
+/// The longest log line kept whole; a longer one is cut there.
+const max_log_line = 64 << 10;
 
 pub const Event = union(enum) {
     header: []const u8,
@@ -45,6 +60,9 @@ pub const Kernel = struct {
     exited: bool = false,
     /// When the kernel last went idle, for the reaper.
     idle_since_ms: i64 = 0,
+    sink: ?LineSink = null,
+    /// The log line read in part, with a sink.
+    err_line: std.ArrayList(u8) = .empty,
 
     pub fn spawn(gpa: std.mem.Allocator, opts: Spawn) !*Kernel {
         const ign = posix.Sigaction{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
@@ -58,10 +76,10 @@ pub const Kernel = struct {
         if (opts.scan_cache) |b| argv.appendSliceAssumeCapacity(&.{ "--scan-cache", try std.fmt.bufPrint(&cbuf, "{d}", .{b}) });
         const k = try gpa.create(Kernel);
         errdefer gpa.destroy(k);
-        k.* = .{ .gpa = gpa, .child = std.process.Child.init(argv.items, gpa) };
+        k.* = .{ .gpa = gpa, .child = std.process.Child.init(argv.items, gpa), .sink = opts.stderr };
         k.child.stdin_behavior = .Pipe;
         k.child.stdout_behavior = .Pipe;
-        k.child.stderr_behavior = .Inherit;
+        k.child.stderr_behavior = if (opts.stderr != null) .Pipe else .Inherit;
         k.child.cwd = opts.cwd;
         k.child.env_map = opts.env;
         try k.child.spawn();
@@ -126,12 +144,14 @@ pub const Kernel = struct {
             if (self.exited) return .exited;
             const left = deadline_ms - clock.ms();
             if (left <= 0) return .timeout;
-            var fds = [2]posix.pollfd{
+            var fds = [3]posix.pollfd{
                 .{ .fd = self.child.stdout.?.handle, .events = posix.POLL.IN, .revents = 0 },
                 .{ .fd = client orelse -1, .events = sys.POLLRDHUP, .revents = 0 },
+                .{ .fd = if (self.child.stderr) |e| e.handle else -1, .events = posix.POLL.IN, .revents = 0 },
             };
             const n = posix.poll(&fds, @intCast(@min(left, std.math.maxInt(i32)))) catch 0;
             if (n == 0) continue;
+            if (fds[2].revents != 0) self.drainErr();
             if (fds[1].revents & (sys.POLLRDHUP | posix.POLL.HUP | posix.POLL.ERR) != 0) return .client_gone;
             if (fds[0].revents != 0) {
                 var buf: [64 << 10]u8 = undefined;
@@ -187,8 +207,48 @@ pub const Kernel = struct {
             std.Thread.sleep(2 * std.time.ns_per_ms);
         }
         if (self.child.stdout) |f| f.close();
+        while (self.child.stderr != null) self.drainErr();
+        self.err_line.deinit(self.gpa);
         self.dec.deinit(self.gpa);
         self.gpa.destroy(self);
+    }
+
+    /// Reads what stderr holds into the sink, line by line; at its end, the
+    /// unfinished line too, and the pipe is closed.
+    fn drainErr(self: *Kernel) void {
+        const f = self.child.stderr orelse return;
+        var buf: [4096]u8 = undefined;
+        const got = posix.read(f.handle, &buf) catch 0;
+        if (got == 0) {
+            if (self.err_line.items.len > 0) self.emitErr(self.err_line.items);
+            self.err_line.clearRetainingCapacity();
+            f.close();
+            self.child.stderr = null;
+            return;
+        }
+        var rest = buf[0..got];
+        while (std.mem.indexOfScalar(u8, rest, '\n')) |nl| {
+            if (self.err_line.items.len == 0) {
+                self.emitErr(rest[0..nl]);
+            } else {
+                self.keepErr(rest[0..nl]);
+                self.emitErr(self.err_line.items);
+                self.err_line.clearRetainingCapacity();
+            }
+            rest = rest[nl + 1 ..];
+        }
+        self.keepErr(rest);
+    }
+
+    fn keepErr(self: *Kernel, part: []const u8) void {
+        const room = max_log_line -| self.err_line.items.len;
+        self.err_line.appendSlice(self.gpa, part[0..@min(part.len, room)]) catch {};
+    }
+
+    fn emitErr(self: *Kernel, line: []const u8) void {
+        const s = self.sink orelse return;
+        const l = std.mem.trimRight(u8, line, "\r");
+        if (l.len > 0) s.f(s.ctx, l);
     }
 
     /// Kills the process at once: for a kernel that would not stop.
@@ -203,3 +263,31 @@ pub const Kernel = struct {
         return r.pid == self.child.id;
     }
 };
+
+test "kernel: a sink gets each line the kernel logs, the last one unfinished too, by the time it is closed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "basalt", .data = "#!/bin/sh\nprintf '{\"level\":\"warn\",\"msg\":\"hello\"}\\nplain line\\r\\ntail without newline' >&2\ncat > /dev/null\n", .flags = .{ .mode = 0o755 } });
+    const dir = try tmp.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(dir);
+    const exe = try std.fs.path.join(std.testing.allocator, &.{ dir, "basalt" });
+    defer std.testing.allocator.free(exe);
+    const Got = struct {
+        lines: std.ArrayList([]u8) = .empty,
+        fn take(ctx: *anyopaque, line: []const u8) void {
+            const g: *@This() = @ptrCast(@alignCast(ctx));
+            g.lines.append(std.testing.allocator, std.testing.allocator.dupe(u8, line) catch return) catch {};
+        }
+    };
+    var got = Got{};
+    defer {
+        for (got.lines.items) |l| std.testing.allocator.free(l);
+        got.lines.deinit(std.testing.allocator);
+    }
+    const k = try Kernel.spawn(std.testing.allocator, .{ .basalt = exe, .cwd = dir, .stderr = .{ .ctx = &got, .f = Got.take } });
+    k.close(5000);
+    try std.testing.expectEqual(@as(usize, 3), got.lines.items.len);
+    try std.testing.expectEqualStrings("{\"level\":\"warn\",\"msg\":\"hello\"}", got.lines.items[0]);
+    try std.testing.expectEqualStrings("plain line", got.lines.items[1]);
+    try std.testing.expectEqualStrings("tail without newline", got.lines.items[2]);
+}

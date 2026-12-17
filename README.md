@@ -330,7 +330,8 @@ $ vent cdc feeds/ --listen 0.0.0.0:9100 --secrets-dir /run/secrets
   reaches a kernel.
 - **Kernels.** A feed keeps its kernel while its file, its modules and its
   secrets stay the same; a run that fails, times out or is stopped closes it.
-  `--kernel-threads` (1) sizes each.
+  `--kernel-threads` (1) sizes each. What a kernel logs goes to vent's log at
+  basalt's level, with `"from":"basalt"`, the feed and the version it runs.
 - **Reloads.** SIGHUP, and `--watch 10s` when a file changes, load the folder
   again and run it once basalt accepts every file; a changed feed starts afresh,
   an unchanged one keeps its schedule, a removed one stops. A folder basalt
