@@ -157,10 +157,15 @@ fn alertFor(e: Fatal) Alert {
 }
 
 const record_max = schedule.header_len + schedule.max_cipher;
-const hs_max = 32 << 10;
+/// The largest handshake message read: a ClientHello as long as RFC 8446's syntax
+/// allows (131396 bytes, its 4-byte header apart); a longer one is decode_error.
+const hs_max = 4 + 131396;
 const flight_max = 32 << 10;
 const poll_slice_ms = 200;
 const max_empty = 32;
+/// 0-RTT data skipped at most, as BoringSSL skips: vent never accepts early
+/// data, so an honest client sends little or none.
+const early_skip_max = 16 << 10;
 /// Records one key seals before vent updates it: RFC 8446 §5.5 keeps AES-GCM safe
 /// to about 2^24.5 full records per key, and one limit for every suite is simpler.
 pub const rekey_after: u64 = 1 << 23;
@@ -201,6 +206,11 @@ pub const Conn = struct {
     group: ?kex.Group = null,
     suite: ?schedule.Suite = null,
     retried: bool = false,
+    /// Whether the client sent its one middlebox ChangeCipherSpec.
+    ccs_seen: bool = false,
+    /// Bytes of 0-RTT data still to skip: a client that offered early_data, which
+    /// vent never accepts, may send it, and RFC 8446 §4.2.10 has it skipped.
+    skip_early: usize = 0,
     sent_alert: ?Alert = null,
     peer_alert: ?u8 = null,
     eof: bool = false,
@@ -303,6 +313,8 @@ pub const Conn = struct {
         self.group = null;
         self.suite = null;
         self.retried = false;
+        self.ccs_seen = false;
+        self.skip_early = 0;
         self.sent_alert = null;
         self.peer_alert = null;
         self.eof = false;
@@ -392,7 +404,8 @@ pub const Conn = struct {
         if (m1[0] != 1) return error.Unexpected;
         if (self.hs_len != m1.len) return error.Unexpected;
         var h = try hello.parse(m1[4..]);
-        if (!h.tls13) return error.ProtocolVersion;
+        if (h.legacy_version <= 0x0300 or !h.tls13) return error.ProtocolVersion;
+        if (h.early_data) self.skip_early = early_skip_max;
         const suite = for (schedule.preference) |s| {
             if (h.offersSuite(@intFromEnum(s))) break s;
         } else return error.HandshakeFailure;
@@ -423,6 +436,7 @@ pub const Conn = struct {
             share = share_buf[0..s.len];
             self.hsConsume(m1.len);
         } else {
+            const first = h.fixed;
             self.hsConsume(m1.len);
             self.session.foldHello();
             var hrr_buf: [128]u8 = undefined;
@@ -436,6 +450,7 @@ pub const Conn = struct {
             if (self.hs_len != m2.len) return error.Unexpected;
             h = try hello.parse(m2[4..]);
             if (!h.tls13 or !h.offersSuite(@intFromEnum(suite)) or h.n_shares != 1 or h.early_data or !std.mem.eql(u8, h.session_id, sid)) return error.IllegalParameter;
+            if (!std.mem.eql(u8, &h.fixed, &first)) return error.IllegalParameter;
             if (!h.offersSig(@intFromEnum(ident.scheme)) or !h.offersGroup(@intFromEnum(group))) return error.IllegalParameter;
             if (h.psk and !h.psk_modes) return error.MissingExtension;
             const s = h.share(@intFromEnum(group)) orelse return error.IllegalParameter;
@@ -560,7 +575,8 @@ pub const Conn = struct {
         }
         const cf = try self.nextHandshake(deadline);
         if (cf[0] != 20) return error.Unexpected;
-        if (cf.len != 4 + expect.len or !std.crypto.timing_safe.eql([48]u8, pad48(cf[4..]), pad48(expect))) return error.DecryptError;
+        if (cf.len != 4 + expect.len) return error.Decode;
+        if (!std.crypto.timing_safe.eql([48]u8, pad48(cf[4..]), pad48(expect))) return error.DecryptError;
         self.hsConsume(cf.len);
         if (self.hs_len != 0) return error.Unexpected;
         switch (self.session) {
@@ -715,6 +731,7 @@ pub const Conn = struct {
     }
 
     fn onAlert(self: *Conn, body: []const u8) !void {
+        if (body.len == 0) return error.Unexpected;
         if (body.len != 2) return error.Decode;
         switch (body[1]) {
             @intFromEnum(Alert.close_notify) => {
@@ -739,7 +756,7 @@ pub const Conn = struct {
         while (true) {
             if (self.hs_len >= 4) {
                 const len: usize = std.mem.readInt(u24, self.hs[1..4], .big);
-                if (4 + len > hs_max) return error.IllegalParameter;
+                if (4 + len > hs_max) return error.Decode;
                 if (self.hs_len >= 4 + len) return self.hs[0 .. 4 + len];
             }
             const rec = try self.nextRecord(deadline);
@@ -756,7 +773,8 @@ pub const Conn = struct {
                     try self.hsAppend(rec.plain);
                 },
                 .change_cipher_spec => {
-                    try self.countEmpty();
+                    if (self.ccs_seen) return error.Unexpected;
+                    self.ccs_seen = true;
                 },
                 else => return error.Unexpected,
             }
@@ -764,7 +782,7 @@ pub const Conn = struct {
     }
 
     fn hsAppend(self: *Conn, bytes: []const u8) !void {
-        if (hs_max - self.hs_len < bytes.len) return error.IllegalParameter;
+        if (hs_max - self.hs_len < bytes.len) return error.Decode;
         @memcpy(self.hs[self.hs_len..][0..bytes.len], bytes);
         self.hs_len += bytes.len;
     }
@@ -779,6 +797,13 @@ pub const Conn = struct {
     /// The next record, opened when read keys are in place. A plaintext record is
     /// returned in place, in `in`; it holds until the next call.
     fn nextRecord(self: *Conn, deadline: i64) !Record {
+        while (true) {
+            if (try self.nextRecordOrSkip(deadline)) |r| return r;
+        }
+    }
+
+    /// The next record, or null for one of the client's 0-RTT records, skipped.
+    fn nextRecordOrSkip(self: *Conn, deadline: i64) !?Record {
         while (self.in_end - self.in_start < schedule.header_len) try self.fill(deadline);
         const hdr = self.in[self.in_start..][0..schedule.header_len];
         const ctype: schedule.ContentType = @enumFromInt(hdr[0]);
@@ -786,8 +811,12 @@ pub const Conn = struct {
         const encrypted = self.readKeys();
         switch (ctype) {
             .application_data => {
-                if (!encrypted) return error.Unexpected;
                 if (len > schedule.max_cipher) return error.RecordOverflow;
+                if (!encrypted) {
+                    if (self.skip_early < len) return error.Unexpected;
+                    try self.skipRecord(len, deadline);
+                    return null;
+                }
             },
             .handshake => if (encrypted) return error.Unexpected,
             .alert => if (!self.in_handshake) return error.Unexpected,
@@ -807,16 +836,32 @@ pub const Conn = struct {
         const header = self.in[start..][0..schedule.header_len].*;
         const opened = switch (self.session) {
             inline else => |*s| blk: {
-                const o = (&s.read.?).open(&header, body, &self.plain) catch |e| return switch (e) {
-                    error.BadRecordMac => error.BadRecordMac,
-                    error.UnexpectedMessage => error.Unexpected,
+                if (body.len > schedule.max_plain + 1 + @TypeOf(s.*).tag_len) return error.RecordOverflow;
+                const o = (&s.read.?).open(&header, body, &self.plain) catch |e| {
+                    if (e == error.BadRecordMac and self.in_handshake and self.skip_early >= len) {
+                        self.skip_early -= len;
+                        return null;
+                    }
+                    return switch (e) {
+                        error.BadRecordMac => error.BadRecordMac,
+                        error.UnexpectedMessage => error.Unexpected,
+                    };
                 };
                 break :blk Record{ .inner = o.inner, .plain = o.plain };
             },
         };
+        self.skip_early = 0;
         if (opened.plain.len > schedule.max_plain) return error.RecordOverflow;
         if (opened.inner == .change_cipher_spec) return error.Unexpected;
         return opened;
+    }
+
+    /// Drops a record of `len` bytes after its header, counting it against the
+    /// 0-RTT budget.
+    fn skipRecord(self: *Conn, len: u16, deadline: i64) !void {
+        while (self.in_end - self.in_start < schedule.header_len + len) try self.fill(deadline);
+        self.in_start += schedule.header_len + len;
+        self.skip_early -= len;
     }
 
     fn session_none(self: *const Conn) bool {
@@ -1236,8 +1281,8 @@ test "server: a key share longer than any group's is refused before it is copied
     try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.illegal_parameter)), try plainAlertFor(try craftedHello(&buf, 0x001d, 1666, true)));
 }
 
-test "server: a handshake length near 2^24 is refused, not wrapped" {
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.illegal_parameter)), try plainAlertFor(&.{ 0x16, 0x03, 0x03, 0x00, 0x04, 0x01, 0xff, 0xff, 0xfd }));
+test "server: a handshake length near 2^24 is refused as decode_error, not wrapped" {
+    try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.decode_error)), try plainAlertFor(&.{ 0x16, 0x03, 0x03, 0x00, 0x04, 0x01, 0xff, 0xff, 0xfd }));
 }
 
 test "server: supported_groups without key_share, and PSK without its modes, are missing_extension" {
@@ -1628,5 +1673,36 @@ test "fuzz: the TLS server takes any client bytes and ends in a handshake, an al
     var b2: [2048]u8 = undefined;
     const x25519 = try craftedHello(&b1, 0x001d, 32, true);
     const hybrid = try craftedHello(&b2, 0x11ec, 1216, true);
-    try std.testing.fuzz(FuzzTls{ .conn = conn }, fuzzHandshake, .{ .corpus = &.{ x25519, hybrid, "" } });
+    try std.testing.fuzz(FuzzTls{ .conn = conn }, fuzzHandshake, .{ .corpus = &.{ x25519, hybrid } });
+}
+
+test "server: a ClientHello legacy_version of 0x0300 or less is protocol_version, whatever supported_versions says" {
+    var buf: [256]u8 = undefined;
+    const ch = try craftedHello(&buf, 0x001d, 32, true);
+    var bytes: [256]u8 = undefined;
+    @memcpy(bytes[0..ch.len], ch);
+    for ([_]u16{ 0x0300, 0x0200, 0x0000 }) |v| {
+        std.mem.writeInt(u16, bytes[9..11], v, .big);
+        try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.protocol_version)), try plainAlertFor(bytes[0..ch.len]));
+    }
+}
+
+test "server: a record whose inner plaintext passes 2^14 + 1 bytes is record_overflow, padding counted" {
+    const c = try RawCase.start(std.testing.allocator, null);
+    defer c.stop();
+    var content: [schedule.max_plain - 8 + 1 + 8]u8 = undefined;
+    @memset(content[0 .. schedule.max_plain - 8], 'a');
+    content[schedule.max_plain - 8] = @intFromEnum(schedule.ContentType.application_data);
+    @memset(content[schedule.max_plain - 7 ..], 0);
+    var out: [record_max + 16]u8 = undefined;
+    var scratch: [schedule.max_plain + 16]u8 = undefined;
+    try c.raw.stream.writeAll(c.raw.c.seal(&out, &scratch, @enumFromInt(0), &content));
+    try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.record_overflow)), try c.raw.alert());
+}
+
+test "server: an empty alert record is unexpected_message" {
+    const c = try RawCase.start(std.testing.allocator, null);
+    defer c.stop();
+    try c.raw.send(.alert, &.{});
+    try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.unexpected_message)), try c.raw.alert());
 }

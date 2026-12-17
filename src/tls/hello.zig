@@ -2,10 +2,16 @@
 //! RFC names: a compression list other than the null method alone, an extension
 //! twice, a key share twice for one group or for a group the client does not list,
 //! a pre_shared_key that is not the last extension, and any length that runs past
-//! its field. Lists stay as the raw bytes they came in, read on demand.
+//! its field. Lists stay as the raw bytes they came in, read on demand. Any number
+//! of extensions and key shares is read, the size of the message the only bound:
+//! a share for a group vent does not know is skipped, not kept. `fixed` digests
+//! all that a second ClientHello must repeat (RFC 8446 §4.1.2): every field and
+//! extension, in order, but the ones it may change (key_share, pre_shared_key,
+//! early_data, cookie, padding).
 
 const std = @import("std");
 const wire = @import("wire.zig");
+const kex = @import("kex.zig");
 
 pub const max_shares = 8;
 
@@ -26,6 +32,8 @@ pub const Ext = enum(u16) {
 pub const Share = struct { group: u16, data: []const u8 };
 
 pub const Hello = struct {
+    legacy_version: u16 = 0x0303,
+    fixed: [32]u8 = undefined,
     random: [32]u8,
     session_id: []const u8,
     suites: []const u8,
@@ -83,26 +91,39 @@ pub const Error = error{ Decode, IllegalParameter };
 /// Parses a ClientHello's body (after its 4-byte handshake header).
 pub fn parse(body: []const u8) Error!Hello {
     var r = wire.Reader{ .buf = body };
-    _ = try r.int(u16);
-    var h = Hello{ .random = (try r.bytes(32))[0..32].*, .session_id = try r.vec(u8), .suites = try r.vec(u16) };
+    const legacy = try r.int(u16);
+    var h = Hello{ .legacy_version = legacy, .random = (try r.bytes(32))[0..32].*, .session_id = try r.vec(u8), .suites = try r.vec(u16) };
     if (h.session_id.len > 32) return error.IllegalParameter;
     if (h.suites.len < 2 or h.suites.len % 2 != 0) return error.Decode;
     const compression = try r.vec(u8);
     if (compression.len != 1 or compression[0] != 0) return error.IllegalParameter;
-    if (r.done()) return h;
+    var fixed = std.crypto.hash.sha2.Sha256.init(.{});
+    fixed.update(body[0..r.pos]);
+    if (r.done()) {
+        fixed.final(&h.fixed);
+        return h;
+    }
     var exts = wire.Reader{ .buf = try r.vec(u16) };
     if (!r.done()) return error.Decode;
 
-    var seen: [64]u16 = undefined;
-    var n_seen: usize = 0;
+    var seen = std.StaticBitSet(1 << 16).initEmpty();
+    var share_seen = std.StaticBitSet(1 << 16).initEmpty();
     while (!exts.done()) {
         if (h.psk) return error.IllegalParameter;
         const t = try exts.int(u16);
         const data = try exts.vec(u16);
-        for (seen[0..n_seen]) |s| if (s == t) return error.IllegalParameter;
-        if (n_seen == seen.len) return error.Decode;
-        seen[n_seen] = t;
-        n_seen += 1;
+        if (seen.isSet(t)) return error.IllegalParameter;
+        seen.set(t);
+        switch (t) {
+            @intFromEnum(Ext.key_share), @intFromEnum(Ext.pre_shared_key), @intFromEnum(Ext.early_data), @intFromEnum(Ext.cookie), padding_ext => {},
+            else => {
+                var hdr: [4]u8 = undefined;
+                std.mem.writeInt(u16, hdr[0..2], t, .big);
+                std.mem.writeInt(u16, hdr[2..4], @intCast(data.len), .big);
+                fixed.update(&hdr);
+                fixed.update(data);
+            },
+        }
         var e = wire.Reader{ .buf = data };
         switch (@as(Ext, @enumFromInt(t))) {
             .supported_versions => {
@@ -125,8 +146,9 @@ pub fn parse(body: []const u8) Error!Hello {
                     const g = try ks.int(u16);
                     const kd = try ks.vec(u16);
                     if (kd.len == 0) return error.Decode;
-                    for (h.shares[0..h.n_shares]) |s| if (s.group == g) return error.IllegalParameter;
-                    if (h.n_shares == max_shares) return error.IllegalParameter;
+                    if (share_seen.isSet(g)) return error.IllegalParameter;
+                    share_seen.set(g);
+                    _ = std.meta.intToEnum(kex.Group, g) catch continue;
                     h.shares[h.n_shares] = .{ .group = g, .data = kd };
                     h.n_shares += 1;
                 }
@@ -160,8 +182,12 @@ pub fn parse(body: []const u8) Error!Hello {
         if (!e.done()) return error.Decode;
     }
     for (h.shares[0..h.n_shares]) |s| if (!h.offersGroup(s.group)) return error.IllegalParameter;
+    fixed.final(&h.fixed);
     return h;
 }
+
+/// RFC 7685's padding extension, which a second ClientHello may change.
+const padding_ext = 21;
 
 fn unhex(comptime s: []const u8) [s.len / 2]u8 {
     var out: [s.len / 2]u8 = undefined;
@@ -239,5 +265,42 @@ fn fuzzHello(_: void, input: []const u8) anyerror!void {
 }
 
 test "fuzz: hello.parse reads any ClientHello body in bounds" {
-    try std.testing.fuzz({}, fuzzHello, .{ .corpus = &.{""} });
+    @setEvalBranchQuota(10_000);
+    const ch = comptime unhex(@import("testdata/rfc8448.zig").client_hello);
+    try std.testing.fuzz({}, fuzzHello, .{ .corpus = &.{ch[4..]} });
+}
+
+test "hello.parse: a thousand unknown extensions and key shares for unknown groups" {
+    var exts: [16384]u8 = undefined;
+    var w = wire.Writer{ .buf = &exts };
+    try w.put(&.{ 0, 43, 0, 3, 2, 3, 4 });
+    try w.put(&.{ 0, 10, 0, 6, 0, 4, 0x00, 0x1d, 0x30, 0x00 });
+    try w.put(&.{ 0, 51, 0, 14, 0, 12, 0x30, 0x00, 0, 2, 9, 9, 0x00, 0x1d, 0, 2, 7, 7 });
+    for (0..1000) |i| {
+        try w.int(u16, @intCast(0x5000 + i));
+        try w.put(&.{ 0, 1, 0xaa });
+    }
+    var buf: [17000]u8 = undefined;
+    const h = try parse(helloWith(&buf, &.{0}, w.written()));
+    try std.testing.expect(h.tls13);
+    try std.testing.expectEqual(@as(usize, 1), h.n_shares);
+    try std.testing.expectEqual(@as(u16, 0x001d), h.shares[0].group);
+    try std.testing.expectEqual(@as(u16, 0x0303), h.legacy_version);
+    var dup: [64]u8 = undefined;
+    var d = wire.Writer{ .buf = &dup };
+    try d.put(&.{ 0, 51, 0, 14, 0, 12, 0x30, 0x00, 0, 2, 9, 9, 0x30, 0x00, 0, 2, 7, 7 });
+    try std.testing.expectError(error.IllegalParameter, parse(helloWith(&buf, &.{0}, d.written())));
+}
+
+test "hello.parse: `fixed` holds through key_share, early_data, cookie and padding, not a reordering" {
+    var buf: [512]u8 = undefined;
+    var b2: [512]u8 = undefined;
+    const versions = [_]u8{ 0, 43, 0, 3, 2, 3, 4 };
+    const groups = [_]u8{ 0, 10, 0, 4, 0, 2, 0, 0x1d };
+    const sigs = [_]u8{ 0, 13, 0, 4, 0, 2, 4, 3 };
+    const a = try parse(helloWith(&buf, &.{0}, &(versions ++ groups ++ sigs ++ [_]u8{ 0, 42, 0, 0 })));
+    const b = try parse(helloWith(&b2, &.{0}, &(versions ++ groups ++ [_]u8{ 0, 21, 0, 3, 0, 0, 0 } ++ sigs ++ [_]u8{ 0, 51, 0, 8, 0, 6, 0, 0x1d, 0, 2, 9, 9 } ++ [_]u8{ 0, 44, 0, 2, 0, 0 })));
+    try std.testing.expectEqualSlices(u8, &a.fixed, &b.fixed);
+    const c = try parse(helloWith(&b2, &.{0}, &(groups ++ versions ++ sigs)));
+    try std.testing.expect(!std.mem.eql(u8, &a.fixed, &c.fixed));
 }

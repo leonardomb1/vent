@@ -250,5 +250,5 @@ fn fuzzUtf8(_: void, input: []const u8) anyerror!void {
 }
 
 test "fuzz: a protobuf string is valid UTF-8 of the length its header says" {
-    try std.testing.fuzz({}, fuzzUtf8, .{ .corpus = &.{ "ok", "\xff", "\xc3\xa9\xe2", "" } });
+    try std.testing.fuzz({}, fuzzUtf8, .{ .corpus = &.{ "ok", "\xff", "\xc3\xa9\xe2" } });
 }
