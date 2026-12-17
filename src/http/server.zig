@@ -289,7 +289,8 @@ pub fn Server(comptime H: type) type {
             self.poller = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, pollLoop, .{self});
         }
 
-        /// Stops accepting; connections finish the request they are serving.
+        /// Stops accepting, refusing new connects; connections finish the request
+        /// they are serving.
         pub fn stop(self: *Self) void {
             self.stopping.store(true, .release);
             self.wake();
@@ -335,7 +336,9 @@ pub fn Server(comptime H: type) type {
         /// Waits in epoll on the listener and on every connection no worker holds:
         /// a new one until its first bytes, an idle one until its next request.
         /// Each that becomes readable goes to the workers; each past its deadline
-        /// is closed.
+        /// is closed. On a stop it takes the listener out of listening, so a new
+        /// connect is refused at once, and a proxy tries another upstream, while
+        /// the requests in flight finish; its owner still closes the descriptor.
         fn pollLoop(self: *Self) void {
             var evs: [128]linux.epoll_event = undefined;
             var last_sweep = clock.ms();
@@ -368,6 +371,7 @@ pub fn Server(comptime H: type) type {
                     };
                 }
             }
+            posix.shutdown(self.listener.fd, .recv) catch {};
         }
 
         /// Accepts up to `accept_batch` waiting connections the limits let in, so

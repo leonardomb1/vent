@@ -912,6 +912,24 @@ test "e2e: a stop closes the connections that wait, and counts none open or idle
     h.stop();
 }
 
+test "e2e: a stop refuses new connections at once, while the request in flight is answered" {
+    const h = try Harness.start(std.testing.allocator, .{});
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const busy = try connectTo(h);
+    defer busy.close();
+    try busy.writeAll("GET /v1/q/slow?upto=600000000 HTTP/1.1\r\nHost: t\r\n\r\n");
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+    h.srv.stop();
+    std.Thread.sleep(100 * std.time.ns_per_ms);
+    try std.testing.expectError(error.ConnectionRefused, connectTo(h));
+    const answer = try drain(busy, a, 30_000);
+    try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 200 "));
+    h.srv.wait();
+    h.stop();
+}
+
 /// Reads `s` to its close or for at most `ms`.
 fn drain(s: std.net.Stream, a: std.mem.Allocator, ms: i32) ![]const u8 {
     var got: std.ArrayList(u8) = .empty;
