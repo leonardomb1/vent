@@ -338,6 +338,22 @@ test "e2e: a kernel killed while idle is replaced, not handed to a request" {
     try std.testing.expectEqual(@as(u16, 200), r.status);
 }
 
+test "e2e: with every kernel spent, the one idle longest is closed, whatever its endpoint" {
+    const h = try Harness.start(std.testing.allocator, .{ .max_total = 2, .per_endpoint = 1 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for ([_][]const u8{ "/v1/q/hello", "/v1/q/slow?upto=100", "/v1/q/hello", "/v1/q/tenant?tenant=alice" }) |t| {
+        const r = try h.get(a, t);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        std.Thread.sleep(20 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(usize, 1), h.pools.snapshot(h.cat.find("hello").?).idle);
+    try std.testing.expectEqual(@as(usize, 0), h.pools.snapshot(h.cat.find("slow").?).idle);
+    try std.testing.expectEqual(@as(usize, 1), h.pools.snapshot(h.cat.find("tenant").?).idle);
+}
+
 test "e2e: a kernel killed mid-run answers 502, and the next request gets a new one" {
     const h = try Harness.start(std.testing.allocator, .{ .per_endpoint = 1 });
     defer h.stop();

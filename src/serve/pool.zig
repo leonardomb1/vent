@@ -7,11 +7,11 @@
 //! `max_total` bounds the kernels of every pool together, `per_endpoint` those of
 //! one. A request that finds none idle starts one when both bounds allow, else
 //! waits for one until its deadline, then is told the server is busy. When the
-//! total is spent, an idle kernel of another pool is closed to make room. The
-//! reaper closes kernels idle past `idle_ms`. Idle kernels are reused newest
-//! first, so the warmest serves next and the coldest is reaped. An idle kernel
-//! that died meanwhile (a crash, the OOM killer, a kill from outside) is found
-//! when it would be handed out, reaped, and replaced.
+//! total is spent, the kernel idle longest in another pool is closed to make
+//! room. The reaper closes kernels idle past `idle_ms`. Idle kernels are reused
+//! newest first, so the warmest serves next and the coldest is reaped. An idle
+//! kernel that died meanwhile (a crash, the OOM killer, a kill from outside) is
+//! found when it would be handed out, reaped, and replaced.
 //!
 //! Waiting is first come, first served: a released kernel goes straight to the
 //! oldest waiting request, a newcomer never passes one that waits, and only the
@@ -273,19 +273,26 @@ pub const Pools = struct {
         }
     }
 
-    /// Closes the oldest idle kernel of a pool other than `except`; false when none.
+    /// Closes the kernel idle longest across the pools other than `except` (each
+    /// pool's idle list starts with its oldest); false when none is idle, or when
+    /// the pool it was found in was emptied meanwhile, as the caller tries again.
     fn evictIdle(self: *Pools, except: usize) bool {
-        var victim: ?*kernel.Kernel = null;
+        var oldest: ?usize = null;
+        var since: i64 = std.math.maxInt(i64);
         for (self.pools, 0..) |*p, j| {
             if (j == except) continue;
             p.mu.lock();
-            if (p.idle.items.len > 0) {
-                victim = p.idle.orderedRemove(0);
-                p.live -= 1;
+            if (p.idle.items.len > 0 and p.idle.items[0].idle_since_ms < since) {
+                since = p.idle.items[0].idle_since_ms;
+                oldest = j;
             }
             p.mu.unlock();
-            if (victim != null) break;
         }
+        const p = &self.pools[oldest orelse return false];
+        p.mu.lock();
+        const victim: ?*kernel.Kernel = if (p.idle.items.len > 0) p.idle.orderedRemove(0) else null;
+        if (victim != null) p.live -= 1;
+        p.mu.unlock();
         const k = victim orelse return false;
         k.close(close_grace_ms);
         self.unreserve(1);
