@@ -163,9 +163,9 @@ const hs_max = 4 + 131396;
 const flight_max = 32 << 10;
 const poll_slice_ms = 200;
 const max_empty = 32;
-/// 0-RTT data skipped at most, as BoringSSL skips: vent never accepts early
+/// 0-RTT ciphertext skipped at most, two full records: vent never accepts early
 /// data, so an honest client sends little or none.
-const early_skip_max = 16 << 10;
+const early_skip_max = 2 * schedule.max_cipher;
 /// Records one key seals before vent updates it: RFC 8446 §5.5 keeps AES-GCM safe
 /// to about 2^24.5 full records per key, and one limit for every suite is simpler.
 pub const rekey_after: u64 = 1 << 23;
@@ -230,6 +230,8 @@ pub const Conn = struct {
     plain_len: usize = 0,
     hs: [hs_max]u8 = undefined,
     hs_len: usize = 0,
+    /// The most of `hs` written since the last wipe, which wipes no more.
+    hs_used: usize = 0,
     flight: [flight_max]u8 = undefined,
     out: [schedule.header_len + schedule.max_plain + 1 + 16]u8 = undefined,
     scratch: [schedule.max_plain + 1]u8 = undefined,
@@ -240,7 +242,8 @@ pub const Conn = struct {
         std.crypto.secureZero(u8, std.mem.asBytes(&self.session));
         std.crypto.secureZero(u8, &self.plain);
         std.crypto.secureZero(u8, &self.scratch);
-        std.crypto.secureZero(u8, &self.hs);
+        std.crypto.secureZero(u8, self.hs[0..self.hs_used]);
+        self.hs_used = 0;
         self.suite = null;
         self.closed = true;
         self.in_handshake = true;
@@ -449,7 +452,8 @@ pub const Conn = struct {
             if (m2[0] != 1) return error.Unexpected;
             if (self.hs_len != m2.len) return error.Unexpected;
             h = try hello.parse(m2[4..]);
-            if (!h.tls13 or !h.offersSuite(@intFromEnum(suite)) or h.n_shares != 1 or h.early_data or !std.mem.eql(u8, h.session_id, sid)) return error.IllegalParameter;
+            self.skip_early = 0;
+            if (!h.tls13 or !h.offersSuite(@intFromEnum(suite)) or h.share_count != 1 or h.early_data or !std.mem.eql(u8, h.session_id, sid)) return error.IllegalParameter;
             if (!std.mem.eql(u8, &h.fixed, &first)) return error.IllegalParameter;
             if (!h.offersSig(@intFromEnum(ident.scheme)) or !h.offersGroup(@intFromEnum(group))) return error.IllegalParameter;
             if (h.psk and !h.psk_modes) return error.MissingExtension;
@@ -785,6 +789,7 @@ pub const Conn = struct {
         if (hs_max - self.hs_len < bytes.len) return error.Decode;
         @memcpy(self.hs[self.hs_len..][0..bytes.len], bytes);
         self.hs_len += bytes.len;
+        self.hs_used = @max(self.hs_used, self.hs_len);
     }
 
     fn hsConsume(self: *Conn, n: usize) void {
@@ -813,7 +818,7 @@ pub const Conn = struct {
             .application_data => {
                 if (len > schedule.max_cipher) return error.RecordOverflow;
                 if (!encrypted) {
-                    if (self.skip_early < len) return error.Unexpected;
+                    if (!self.skippable(len)) return error.Unexpected;
                     try self.skipRecord(len, deadline);
                     return null;
                 }
@@ -838,7 +843,7 @@ pub const Conn = struct {
             inline else => |*s| blk: {
                 if (body.len > schedule.max_plain + 1 + @TypeOf(s.*).tag_len) return error.RecordOverflow;
                 const o = (&s.read.?).open(&header, body, &self.plain) catch |e| {
-                    if (e == error.BadRecordMac and self.in_handshake and self.skip_early >= len) {
+                    if (e == error.BadRecordMac and self.in_handshake and self.skippable(len)) {
                         self.skip_early -= len;
                         return null;
                     }
@@ -854,6 +859,13 @@ pub const Conn = struct {
         if (opened.plain.len > schedule.max_plain) return error.RecordOverflow;
         if (opened.inner == .change_cipher_spec) return error.Unexpected;
         return opened;
+    }
+
+    /// Whether a record of `len` bytes may be skipped as 0-RTT data: the client
+    /// offered early_data, the budget holds the record, it is not empty, and no
+    /// handshake message is half read.
+    fn skippable(self: *const Conn, len: u16) bool {
+        return self.skip_early > 0 and len > 0 and self.skip_early >= len and self.hs_len == 0;
     }
 
     /// Drops a record of `len` bytes after its header, counting it against the
@@ -1705,4 +1717,14 @@ test "server: an empty alert record is unexpected_message" {
     defer c.stop();
     try c.raw.send(.alert, &.{});
     try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.unexpected_message)), try c.raw.alert());
+}
+
+test "server: an empty application_data record is unexpected_message, early_data offered or not" {
+    try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.unexpected_message)), try plainAlertFor(&.{ 0x17, 0x03, 0x03, 0x00, 0x00 }));
+    var buf: [256]u8 = undefined;
+    const ch = try craftedHello(&buf, 0x001d, 32, true);
+    var two: [300]u8 = undefined;
+    @memcpy(two[0..5], &[_]u8{ 0x17, 0x03, 0x03, 0x00, 0x00 });
+    @memcpy(two[5..][0..ch.len], ch);
+    try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.unexpected_message)), try plainAlertFor(two[0 .. 5 + ch.len]));
 }

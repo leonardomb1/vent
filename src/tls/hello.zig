@@ -15,6 +15,10 @@ const kex = @import("kex.zig");
 
 pub const max_shares = 8;
 
+comptime {
+    if (std.meta.fields(kex.Group).len > max_shares) @compileError("a share for each group vent knows must fit in `shares`");
+}
+
 pub const Ext = enum(u16) {
     server_name = 0,
     supported_groups = 10,
@@ -41,6 +45,8 @@ pub const Hello = struct {
     groups: []const u8 = "",
     shares: [max_shares]Share = undefined,
     n_shares: usize = 0,
+    /// Every share the client sent, for groups vent knows or not.
+    share_count: usize = 0,
     sig_algs: []const u8 = "",
     alpn: ?[]const u8 = null,
     sni: ?[]const u8 = null,
@@ -148,6 +154,7 @@ pub fn parse(body: []const u8) Error!Hello {
                     if (kd.len == 0) return error.Decode;
                     if (share_seen.isSet(g)) return error.IllegalParameter;
                     share_seen.set(g);
+                    h.share_count += 1;
                     _ = std.meta.intToEnum(kex.Group, g) catch continue;
                     h.shares[h.n_shares] = .{ .group = g, .data = kd };
                     h.n_shares += 1;
@@ -181,7 +188,8 @@ pub fn parse(body: []const u8) Error!Hello {
         }
         if (!e.done()) return error.Decode;
     }
-    for (h.shares[0..h.n_shares]) |s| if (!h.offersGroup(s.group)) return error.IllegalParameter;
+    var shared = share_seen.iterator(.{});
+    while (shared.next()) |g| if (!h.offersGroup(@intCast(g))) return error.IllegalParameter;
     fixed.final(&h.fixed);
     return h;
 }
@@ -303,4 +311,14 @@ test "hello.parse: `fixed` holds through key_share, early_data, cookie and paddi
     try std.testing.expectEqualSlices(u8, &a.fixed, &b.fixed);
     const c = try parse(helloWith(&b2, &.{0}, &(groups ++ versions ++ sigs)));
     try std.testing.expect(!std.mem.eql(u8, &a.fixed, &c.fixed));
+}
+
+test "hello.parse: every share counts, and one for a group the client does not list is refused, known or not" {
+    var buf: [512]u8 = undefined;
+    const versions = [_]u8{ 0, 43, 0, 3, 2, 3, 4 };
+    const groups = [_]u8{ 0, 10, 0, 6, 0, 4, 0, 0x1d, 0x30, 0x00 };
+    const h = try parse(helloWith(&buf, &.{0}, &(versions ++ groups ++ [_]u8{ 0, 51, 0, 14, 0, 12, 0x30, 0x00, 0, 2, 9, 9, 0, 0x1d, 0, 2, 7, 7 })));
+    try std.testing.expectEqual(@as(usize, 2), h.share_count);
+    try std.testing.expectEqual(@as(usize, 1), h.n_shares);
+    try std.testing.expectError(error.IllegalParameter, parse(helloWith(&buf, &.{0}, &(versions ++ groups ++ [_]u8{ 0, 51, 0, 14, 0, 12, 0x40, 0x00, 0, 2, 9, 9, 0, 0x1d, 0, 2, 7, 7 }))));
 }

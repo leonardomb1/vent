@@ -821,20 +821,10 @@ const Ips = struct {
         self.mu.lock();
         defer self.mu.unlock();
         const burst: f64 = @floatFromInt(@as(u64, rate) * 2);
-        var gone: [256]u128 = undefined;
-        while (true) {
-            var n: usize = 0;
-            var it = self.map.iterator();
-            while (it.next()) |kv| {
-                if (n == gone.len) break;
-                refill(kv.value_ptr, now, rate, burst);
-                if (kv.value_ptr.open == 0 and kv.value_ptr.tokens >= burst) {
-                    gone[n] = kv.key_ptr.*;
-                    n += 1;
-                }
-            }
-            for (gone[0..n]) |k| _ = self.map.remove(k);
-            if (n < gone.len) return;
+        var it = self.map.iterator();
+        while (it.next()) |kv| {
+            refill(kv.value_ptr, now, rate, burst);
+            if (kv.value_ptr.open == 0 and kv.value_ptr.tokens >= burst) self.map.removeByPtr(kv.key_ptr);
         }
     }
 
