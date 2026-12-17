@@ -1,22 +1,31 @@
 //! The HTTP/1.1 server: one listening socket, one poller thread, and a fixed set
 //! of worker threads that serve requests (keep-alive, pipelined requests in
 //! order). The poller holds, in epoll, every connection no worker needs: a new
-//! one until its first bytes arrive, an idle one between requests. A worker gets
-//! a connection only once it has something to read, and gives it back once its
-//! answer is sent and nothing more waits, an idle TLS connection keeping only
-//! its keys (`tls.Saved`), so connections that wait cost no worker.
+//! one until its first bytes arrive, an idle one between requests, and one whose
+//! request is half in. A worker gets a connection only once it has something to
+//! read, reads what has arrived and no more, and gives the connection back once
+//! its answer is sent and nothing more waits, or once a request stops half in
+//! (a head, a body, a TLS record): that request's bytes so far go with the
+//! connection (`Pending`, and `tls.Saved.carry`), within `max_pending` bytes in
+//! all, and its own deadline goes to the poller. No worker waits on a client's
+//! bytes, so a client that sends slowly costs memory, not a worker; a request
+//! whose deadline passes half in is answered 408 by the next worker.
 //!
 //! Limits, checked at accept, where refusing costs least: `max_connections`
 //! open at once; `per_ip` per address (an IPv6 /64 counts as one) and
 //! `accept_rate` new connections a second per address, twice that at once,
 //! loopback exempt unless `exempt_loopback` is off. A refused connection is
 //! closed unanswered. At most half the workers handshake at once, so a flood of
-//! handshakes leaves workers for the clients already in.
+//! handshakes leaves workers for the clients already in, and at most
+//! `per_ip_workers` serve one address at once (loopback exempt): its other
+//! connections wait their turn in order, so a few addresses that are slow to
+//! handshake or to read their answers cannot take every worker.
 //!
-//! Every read has a deadline: a request head must arrive whole within
+//! Every request has deadlines: its head must arrive whole within
 //! `head_timeout_ms` of its first byte, so a client dripping bytes is cut; an
 //! idle keep-alive connection closes after `idle_timeout_ms`; a body must arrive
-//! within `body_timeout_ms`; a response must drain within `write_timeout_ms`.
+//! within `body_timeout_ms` of its head; a response must drain within
+//! `write_timeout_ms`, the one wait a worker still does.
 //! Sockets are close-on-exec, so no kernel process inherits a client's.
 //!
 //! With `tls` set every connection is TLS 1.3 (tls/server.zig): the handshake
@@ -50,6 +59,11 @@ pub const Config = struct {
     /// is served without the round trip through epoll, one that does not costs
     /// the worker no more than this.
     linger_ms: u32 = 1,
+    /// Bytes held at once for requests half in: their heads, bodies so far, and
+    /// TLS records half read. A connection whose request would pass it is closed.
+    max_pending: usize = 64 << 20,
+    /// Workers one address takes at once; 0 is an eighth of them.
+    per_ip_workers: u32 = 0,
     per_ip: u32 = 32,
     accept_rate: u32 = 20,
     exempt_loopback: bool = true,
@@ -64,6 +78,9 @@ pub const Stats = struct {
     refused_full: std.atomic.Value(u64) = .init(0),
     refused_per_ip: std.atomic.Value(u64) = .init(0),
     refused_rate: std.atomic.Value(u64) = .init(0),
+    /// Bytes held for requests half in, and connections closed for want of room.
+    pending_bytes: std.atomic.Value(u64) = .init(0),
+    dropped_pending: std.atomic.Value(u64) = .init(0),
 };
 
 /// How long one poll waits before the loop looks at `stopping` again.
@@ -100,6 +117,35 @@ pub const Conn = struct {
     body: std.ArrayList(u8) = .empty,
     broken: bool = false,
     tls: ?*tls.Conn = null,
+    /// The request being read: when its first byte arrived (0 between requests),
+    /// its head's length once whole, the body it declares, whether that body is
+    /// being read into `body`, its deadline then, and whether 100 Continue went.
+    started: i64 = 0,
+    head_len: usize = 0,
+    want: usize = 0,
+    in_body: bool = false,
+    body_deadline: i64 = 0,
+    continued: bool = false,
+
+    fn begin(self: *Conn, fd: posix.socket_t) void {
+        self.fd = fd;
+        self.len = 0;
+        self.broken = false;
+        self.tls = null;
+        self.started = 0;
+        self.head_len = 0;
+        self.want = 0;
+        self.in_body = false;
+        self.body_deadline = 0;
+        self.continued = false;
+        self.body.clearRetainingCapacity();
+    }
+
+    /// Whether the TLS layer holds bytes of the client's not yet read.
+    fn tlsHolds(self: *const Conn) bool {
+        const t = self.tls orelse return false;
+        return !t.idle();
+    }
 
     /// Sends `parts` in order before the deadline; marks the connection broken
     /// when it cannot. Over TLS they are packed into as few records as fit.
@@ -220,7 +266,8 @@ pub fn Server(comptime H: type) type {
             errdefer self.gpa.free(self.entries);
             for (self.entries, 0..) |*e, i| e.* = .{ .next = @intCast(i + 1) };
             self.slots = .{ .free = 0 };
-            try self.q.init(self.gpa, self.cfg.max_connections, if (self.cfg.tls != null) @max(1, self.cfg.workers / 2) else std.math.maxInt(usize));
+            const per_ip_workers = if (self.cfg.per_ip_workers > 0) self.cfg.per_ip_workers else @max(1, @as(u32, @intCast(@min(self.cfg.workers / 8, std.math.maxInt(u32)))));
+            try self.q.init(self.gpa, self.cfg.max_connections, if (self.cfg.tls != null) @max(1, self.cfg.workers / 2) else std.math.maxInt(usize), per_ip_workers);
             errdefer self.q.deinit(self.gpa);
             self.epfd = try posix.epoll_create1(linux.EPOLL.CLOEXEC);
             errdefer posix.close(self.epfd);
@@ -391,7 +438,7 @@ pub fn Server(comptime H: type) type {
                 if (n == 0) return;
                 for (back[0..n]) |i| {
                     const e = &self.entries[i];
-                    e.deadline = now + self.cfg.idle_timeout_ms;
+                    e.deadline = if (e.pending) |pr| pr.deadline(self.cfg) else now + self.cfg.idle_timeout_ms;
                     e.waiting = true;
                     _ = self.stats.idle.fetchAdd(1, .monotonic);
                     self.watch(.MOD, e.fd, e.tag(i), wait_events) catch self.close(i);
@@ -401,7 +448,17 @@ pub fn Server(comptime H: type) type {
 
         /// Closes the waiting connections past their deadline.
         fn sweep(self: *Self, now: i64) void {
-            for (self.entries, 0..) |*e, i| if (e.waiting and e.deadline <= now) self.close(@intCast(i));
+            for (self.entries, 0..) |*e, i| if (e.waiting and e.deadline <= now) {
+                if (e.pending == null) {
+                    self.close(@intCast(i));
+                    continue;
+                }
+                e.waiting = false;
+                e.expired = true;
+                _ = self.stats.idle.fetchSub(1, .monotonic);
+                posix.epoll_ctl(self.epfd, linux.EPOLL.CTL_DEL, e.fd, null) catch {};
+                self.q.push(@intCast(i), false);
+            };
         }
 
         /// Closes entry `i`'s socket and gives its room back: to the slab, to its
@@ -417,7 +474,9 @@ pub fn Server(comptime H: type) type {
             posix.epoll_ctl(self.epfd, linux.EPOLL.CTL_DEL, e.fd, null) catch {};
             posix.close(e.fd);
             e.fd = -1;
-            e.saved.wipe();
+            self.release(e);
+            e.saved.drop(self.gpa);
+            e.expired = false;
             if (e.limited) self.ips.leave(e.ip);
             e.limited = false;
             _ = self.stats.open.fetchSub(1, .monotonic);
@@ -436,7 +495,7 @@ pub fn Server(comptime H: type) type {
                 t.wipe();
                 self.gpa.destroy(t);
             };
-            while (self.q.take(&self.stopping)) |job| {
+            while (self.q.take(&self.stopping, self.entries)) |job| {
                 self.serveEntry(job.i, job.handshake, &conn, tconn);
                 if (conn.body.capacity > self.cfg.max_body) {
                     conn.body.deinit(self.gpa);
@@ -447,10 +506,10 @@ pub fn Server(comptime H: type) type {
 
         fn serveEntry(self: *Self, i: u32, handshake: bool, conn: *Conn, tconn: ?*tls.Conn) void {
             const e = &self.entries[i];
-            conn.fd = e.fd;
-            conn.len = 0;
-            conn.broken = false;
-            conn.tls = null;
+            const ip = e.ip;
+            const limited = e.limited;
+            defer self.q.done(ip, limited);
+            conn.begin(e.fd);
             if (tconn) |t| {
                 if (e.fresh) {
                     t.reset(e.fd);
@@ -463,17 +522,39 @@ pub fn Server(comptime H: type) type {
                         t.wipe();
                         return self.close(i);
                     }
-                } else t.restore(&e.saved, e.fd);
+                } else t.restore(&e.saved, e.fd, self.gpa);
                 conn.tls = t;
             }
             e.fresh = false;
-            const outcome = self.serveConn(conn);
-            if (outcome == .idle and !self.stopped()) {
-                if (conn.tls) |t| t.save(&e.saved);
-                self.q.handBack(i);
-                self.wake();
-                return;
+            self.unpark(e, conn) catch {
+                if (conn.tls) |t| t.wipe();
+                return self.close(i);
+            };
+            if (e.expired) {
+                e.expired = false;
+                if (conn.len > 0 or conn.in_body or conn.tlsHolds()) {
+                    var ex = Exchange{ .conn = conn, .head = null, .body = "", .keep_alive = false, .write_timeout_ms = self.cfg.write_timeout_ms };
+                    H.refuse(self.handler, &ex, .{ .status = 408, .msg = if (conn.in_body) "the request body did not arrive in time" else "the request head did not arrive in time" });
+                }
+                return self.finish(i, conn);
             }
+            switch (self.serveConn(conn)) {
+                .idle, .wait => if (!self.stopped()) {
+                    if (self.park(e, conn)) {
+                        self.q.handBack(i);
+                        self.wake();
+                        return;
+                    } else |_| {
+                        _ = self.stats.dropped_pending.fetchAdd(1, .monotonic);
+                    }
+                },
+                .done => {},
+            }
+            self.finish(i, conn);
+        }
+
+        /// Ends entry `i`'s connection, close_notify first over TLS.
+        fn finish(self: *Self, i: u32, conn: *Conn) void {
             if (conn.tls) |t| {
                 t.close();
                 t.wipe();
@@ -481,141 +562,202 @@ pub fn Server(comptime H: type) type {
             self.close(i);
         }
 
-        const Outcome = enum { idle, done };
+        /// What a worker made of a connection's turn: `idle` when an answer went
+        /// and nothing of the next request arrived, `wait` when a request stopped
+        /// half in, `done` to close.
+        const Outcome = enum { idle, done, wait };
 
-        /// Serves the requests the connection sends; `idle` once one is answered
-        /// and nothing more waits, so the poller may hold the connection.
+        /// Serves the requests the connection sends with what has arrived, never
+        /// waiting on the client but for the linger after an answer.
         fn serveConn(self: *Self, conn: *Conn) Outcome {
             var served: usize = 0;
             while (!self.stopped() and !conn.broken) {
-                if (conn.len == 0) {
-                    if (served > 0 and (conn.tls == null or conn.tls.?.idle())) {
-                        if (self.q.queued.load(.monotonic) > 0 and served >= turn_max) return .idle;
-                        const linger: i32 = if (self.q.queued.load(.monotonic) > 0) 0 else @intCast(self.cfg.linger_ms);
-                        if (!waitFd(conn.fd, posix.POLL.IN, linger)) return .idle;
+                if (conn.started == 0) {
+                    if (conn.len == 0) {
+                        if (served > 0 and !conn.tlsHolds()) {
+                            if (self.q.queued.load(.monotonic) > 0 and served >= turn_max) return .idle;
+                            const linger: i32 = if (self.q.queued.load(.monotonic) > 0) 0 else @intCast(self.cfg.linger_ms);
+                            if (!waitFd(conn.fd, posix.POLL.IN, linger)) return .idle;
+                        }
+                        switch (self.readNow(conn, conn.buf[0..])) {
+                            .got => |n| conn.len = n,
+                            .closed => return .done,
+                            .none => {
+                                if (!conn.tlsHolds()) return .idle;
+                                conn.started = clock.ms();
+                                return .wait;
+                            },
+                        }
                     }
-                    if (!self.readMore(conn, self.cfg.head_timeout_ms)) return .done;
+                    conn.started = clock.ms();
                 }
-                served += 1;
-                const head_deadline = clock.ms() + self.cfg.head_timeout_ms;
-                var head: request.Head = undefined;
-                while (true) {
-                    switch (request.parse(conn.buf[0..conn.len])) {
-                        .head => |h| {
-                            head = h;
-                            break;
-                        },
-                        .bad => |p| {
+                if (conn.head_len == 0) {
+                    const h = switch (request.parse(conn.buf[0..conn.len])) {
+                        .head => |h| h,
+                        .bad => |pr| {
                             var ex = Exchange{ .conn = conn, .head = null, .body = "", .keep_alive = false, .write_timeout_ms = self.cfg.write_timeout_ms };
-                            H.refuse(self.handler, &ex, p);
+                            H.refuse(self.handler, &ex, pr);
                             return .done;
                         },
                         .partial => {
-                            const left = head_deadline - clock.ms();
-                            if (left <= 0 or !self.readMore(conn, @intCast(left))) {
-                                if (conn.len > 0 and !conn.broken) {
-                                    var ex = Exchange{ .conn = conn, .head = null, .body = "", .keep_alive = false, .write_timeout_ms = self.cfg.write_timeout_ms };
-                                    H.refuse(self.handler, &ex, .{ .status = 408, .msg = "the request head did not arrive in time" });
-                                }
+                            if (clock.ms() >= conn.started + self.cfg.head_timeout_ms) {
+                                var ex = Exchange{ .conn = conn, .head = null, .body = "", .keep_alive = false, .write_timeout_ms = self.cfg.write_timeout_ms };
+                                H.refuse(self.handler, &ex, .{ .status = 408, .msg = "the request head did not arrive in time" });
                                 return .done;
                             }
+                            switch (self.readNow(conn, conn.buf[conn.len..])) {
+                                .got => |n| conn.len += n,
+                                .none => return .wait,
+                                .closed => return .done,
+                            }
+                            continue;
                         },
+                    };
+                    if (h.content_length > self.cfg.max_body) {
+                        var ex = Exchange{ .conn = conn, .head = &h, .body = "", .keep_alive = false, .write_timeout_ms = self.cfg.write_timeout_ms };
+                        H.refuse(self.handler, &ex, .{ .status = 413, .msg = "the request body is larger than --max-body" });
+                        return .done;
+                    }
+                    conn.head_len = h.len;
+                    conn.want = @intCast(h.content_length);
+                    if (conn.len - h.len < conn.want) {
+                        conn.body.clearRetainingCapacity();
+                        conn.body.ensureTotalCapacity(self.gpa, conn.want) catch return .done;
+                        conn.body.appendSliceAssumeCapacity(conn.buf[h.len..conn.len]);
+                        conn.len = h.len;
+                        conn.in_body = true;
+                        conn.body_deadline = clock.ms() + self.cfg.body_timeout_ms;
+                        if (h.expect_continue and !conn.continued) {
+                            conn.continued = true;
+                            conn.sendAll("HTTP/1.1 100 Continue\r\n\r\n", false, self.cfg.write_timeout_ms);
+                        }
                     }
                 }
-                if (head.content_length > self.cfg.max_body) {
-                    var ex = Exchange{ .conn = conn, .head = &head, .body = "", .keep_alive = false, .write_timeout_ms = self.cfg.write_timeout_ms };
-                    H.refuse(self.handler, &ex, .{ .status = 413, .msg = "the request body is larger than --max-body" });
-                    return .done;
-                }
-                const in_buf = conn.len - head.len >= head.content_length;
-                const body = self.readBody(conn, &head) orelse {
-                    if (!conn.broken) {
-                        var ex = Exchange{ .conn = conn, .head = &head, .body = "", .keep_alive = false, .write_timeout_ms = self.cfg.write_timeout_ms };
+                if (conn.in_body) while (conn.body.items.len < conn.want) {
+                    if (clock.ms() >= conn.body_deadline) {
+                        var ex = Exchange{ .conn = conn, .head = null, .body = "", .keep_alive = false, .write_timeout_ms = self.cfg.write_timeout_ms };
                         H.refuse(self.handler, &ex, .{ .status = 408, .msg = "the request body did not arrive in time" });
+                        return .done;
                     }
-                    return .done;
+                    switch (self.readNow(conn, conn.body.allocatedSlice()[conn.body.items.len..conn.want])) {
+                        .got => |n| conn.body.items.len += n,
+                        .none => return .wait,
+                        .closed => return .done,
+                    }
                 };
+                var head = switch (request.parse(conn.buf[0..conn.head_len])) {
+                    .head => |h| h,
+                    else => return .done,
+                };
+                const body = if (conn.in_body) conn.body.items else conn.buf[conn.head_len..][0..conn.want];
                 var ex = Exchange{ .conn = conn, .head = &head, .body = body, .keep_alive = head.keep_alive and !self.stopped(), .write_timeout_ms = self.cfg.write_timeout_ms };
                 H.serve(self.handler, &ex);
                 if (ex.status == 0) H.refuse(self.handler, &ex, .{ .status = 500, .msg = "the handler sent no response" });
                 if (!ex.keep_alive) return .done;
-                const consumed = head.len + if (in_buf) body.len else 0;
+                const consumed = conn.head_len + if (conn.in_body) 0 else conn.want;
                 std.mem.copyForwards(u8, conn.buf[0 .. conn.len - consumed], conn.buf[consumed..conn.len]);
                 conn.len -= consumed;
+                conn.started = 0;
+                conn.head_len = 0;
+                conn.want = 0;
+                conn.in_body = false;
+                conn.continued = false;
+                conn.body.clearRetainingCapacity();
+                served += 1;
             }
             return .done;
         }
 
-        /// The body of `head`: in `conn.buf` when it arrived with the head, else read
-        /// into `conn.body`. Null when it did not arrive in time.
-        fn readBody(self: *Self, conn: *Conn, head: *const request.Head) ?[]const u8 {
-            const want: usize = @intCast(head.content_length);
-            const have = conn.len - head.len;
-            if (have >= want) return conn.buf[head.len .. head.len + want];
-            if (head.expect_continue) conn.sendAll("HTTP/1.1 100 Continue\r\n\r\n", false, self.cfg.write_timeout_ms);
-            conn.body.clearRetainingCapacity();
-            conn.body.ensureTotalCapacity(self.gpa, want) catch return null;
-            conn.body.appendSliceAssumeCapacity(conn.buf[head.len..conn.len]);
-            conn.len = head.len;
-            const deadline = clock.ms() + self.cfg.body_timeout_ms;
-            while (conn.body.items.len < want) {
-                const left = deadline - clock.ms();
-                if (left <= 0) return null;
-                const room = conn.body.allocatedSlice()[conn.body.items.len..want];
-                const n = self.recvInto(conn, room, @intCast(left)) orelse return null;
-                conn.body.items.len += n;
-            }
-            return conn.body.items;
-        }
+        const Read = union(enum) { got: usize, none, closed };
 
-        /// Reads what arrived into `conn.buf` within `timeout_ms`; false on timeout,
-        /// a closed peer, a full buffer or a stop.
-        fn readMore(self: *Self, conn: *Conn, timeout_ms: u32) bool {
-            if (conn.len == conn.buf.len) return false;
-            const n = self.recvInto(conn, conn.buf[conn.len..], timeout_ms) orelse return false;
-            conn.len += n;
-            return true;
-        }
-
-        /// What arrived into `buf` within `timeout_ms`, decrypted over TLS; null on
-        /// timeout, a closed peer or a stop.
-        fn recvInto(self: *Self, conn: *Conn, buf: []u8, timeout_ms: u32) ?usize {
+        /// What has arrived into `buf`, decrypted over TLS, without waiting.
+        fn readNow(self: *Self, conn: *Conn, buf: []u8) Read {
+            _ = self;
+            if (buf.len == 0) return .none;
             if (conn.tls) |t| {
-                const n = t.read(buf, clock.ms() + timeout_ms) catch |e| {
-                    if (e != error.Timeout) conn.broken = true;
-                    return null;
-                };
-                if (n == 0) conn.broken = true;
-                return if (n == 0) null else n;
-            }
-            const deadline = clock.ms() + timeout_ms;
-            while (true) {
-                const left = deadline - clock.ms();
-                if (left <= 0 or !self.waitReadable(conn.fd, @intCast(left))) return null;
-                const n = posix.recv(conn.fd, buf, posix.MSG.DONTWAIT) catch |e| switch (e) {
-                    error.WouldBlock => continue,
-                    else => {
-                        conn.broken = true;
-                        return null;
-                    },
+                const n = t.read(buf, clock.ms()) catch |e| {
+                    if (e == error.Timeout) return .none;
+                    conn.broken = true;
+                    return .closed;
                 };
                 if (n == 0) {
                     conn.broken = true;
-                    return null;
+                    return .closed;
                 }
-                return n;
+                return .{ .got = n };
             }
+            const n = posix.recv(conn.fd, buf, posix.MSG.DONTWAIT) catch |e| switch (e) {
+                error.WouldBlock => return .none,
+                else => {
+                    conn.broken = true;
+                    return .closed;
+                },
+            };
+            if (n == 0) {
+                conn.broken = true;
+                return .closed;
+            }
+            return .{ .got = n };
         }
 
-        /// Waits for `fd` to be readable, in slices so a stop is seen.
-        fn waitReadable(self: *Self, fd: posix.fd_t, timeout_ms: u32) bool {
-            const deadline = clock.ms() + timeout_ms;
-            while (!self.stopped()) {
-                const left = deadline - clock.ms();
-                if (left <= 0) return false;
-                if (waitFd(fd, posix.POLL.IN, @intCast(@min(left, poll_slice_ms)))) return true;
+        /// Gives what entry `e`'s connection holds to the entry, while the poller
+        /// waits on it: over TLS its keys and the client's bytes not yet read, and
+        /// a request half in, with its progress. Fails, and frees what it took,
+        /// when `max_pending` has no room for it or memory runs short.
+        fn park(self: *Self, e: *Entry, conn: *Conn) !void {
+            const half = conn.started != 0;
+            const body_len = if (conn.in_body) conn.body.items.len else 0;
+            const carry = if (conn.tls) |t| t.carryLen() else 0;
+            const cost = (if (half) conn.len + body_len else 0) + carry;
+            if (self.stats.pending_bytes.fetchAdd(cost, .monotonic) + cost > self.cfg.max_pending) {
+                _ = self.stats.pending_bytes.fetchSub(cost, .monotonic);
+                return error.PendingFull;
             }
-            return false;
+            errdefer _ = self.stats.pending_bytes.fetchSub(cost, .monotonic);
+            var pr: ?*Pending = null;
+            if (half) {
+                const bytes = try self.gpa.alloc(u8, conn.len + body_len);
+                errdefer self.gpa.free(bytes);
+                @memcpy(bytes[0..conn.len], conn.buf[0..conn.len]);
+                if (conn.in_body) @memcpy(bytes[conn.len..], conn.body.items);
+                const made = try self.gpa.create(Pending);
+                made.* = .{ .bytes = bytes, .buf_len = conn.len, .started = conn.started, .head_len = conn.head_len, .want = conn.want, .in_body = conn.in_body, .body_deadline = conn.body_deadline, .continued = conn.continued };
+                pr = made;
+            }
+            errdefer if (pr) |made| self.freePending(made);
+            if (conn.tls) |t| try t.save(&e.saved, self.gpa);
+            e.pending = pr;
+            e.cost = cost;
+        }
+
+        /// Puts what `park` kept back into the worker's `conn`.
+        fn unpark(self: *Self, e: *Entry, conn: *Conn) !void {
+            defer self.release(e);
+            const pr = e.pending orelse return;
+            if (pr.in_body) try conn.body.ensureTotalCapacity(self.gpa, pr.want);
+            @memcpy(conn.buf[0..pr.buf_len], pr.bytes[0..pr.buf_len]);
+            conn.len = pr.buf_len;
+            if (pr.in_body) conn.body.appendSliceAssumeCapacity(pr.bytes[pr.buf_len..]);
+            conn.started = pr.started;
+            conn.head_len = pr.head_len;
+            conn.want = pr.want;
+            conn.in_body = pr.in_body;
+            conn.body_deadline = pr.body_deadline;
+            conn.continued = pr.continued;
+        }
+
+        /// Frees entry `e`'s request half in, and gives back what it counted.
+        fn release(self: *Self, e: *Entry) void {
+            if (e.pending) |pr| self.freePending(pr);
+            e.pending = null;
+            _ = self.stats.pending_bytes.fetchSub(e.cost, .monotonic);
+            e.cost = 0;
+        }
+
+        fn freePending(self: *Self, pr: *Pending) void {
+            std.crypto.secureZero(u8, pr.bytes);
+            self.gpa.free(pr.bytes);
+            self.gpa.destroy(pr);
         }
     };
 }
@@ -648,9 +790,32 @@ const Entry = struct {
     gen: u32 = 0,
     next: u32 = 0,
     saved: tls.Saved = .{},
+    /// A request half in, its bytes counted as `cost` with the TLS carry; and
+    /// whether its deadline passed, for the worker to answer 408.
+    pending: ?*Pending = null,
+    cost: usize = 0,
+    expired: bool = false,
 
     fn tag(self: *const Entry, i: u32) u64 {
         return tag_base + ((@as(u64, self.gen) << 32) | i);
+    }
+};
+
+/// A request half in, kept with its connection while the poller holds it: what
+/// arrived (`buf_len` bytes for the head buffer, then the body so far) and how far
+/// the request got.
+const Pending = struct {
+    bytes: []u8,
+    buf_len: usize,
+    started: i64,
+    head_len: usize,
+    want: usize,
+    in_body: bool,
+    body_deadline: i64,
+    continued: bool,
+
+    fn deadline(self: *const Pending, cfg: Config) i64 {
+        return if (self.in_body) self.body_deadline else self.started + cfg.head_timeout_ms;
     }
 };
 
@@ -701,7 +866,10 @@ const Ring = struct {
 /// What passes between the poller and the workers: connections with bytes to
 /// read (`ready`), new TLS ones whose handshake waits for a slot (`fresh`), and
 /// idle ones a worker gave back (`back`). At most `hs_slots` workers handshake at
-/// once, so a flood of handshakes leaves workers for the clients already in.
+/// once, so a flood of handshakes leaves workers for the clients already in. At
+/// most `per_ip` workers serve one counted address at once: a connection of an
+/// address at its count is parked behind that address's others, in order, and
+/// goes back to its queue when one of them is done.
 const Queue = struct {
     mu: std.Thread.Mutex = .{},
     cond: std.Thread.Condition = .{},
@@ -713,23 +881,80 @@ const Queue = struct {
     /// Connections in `ready` and `fresh`, which a worker reads without the lock
     /// to tell whether others wait.
     queued: std.atomic.Value(usize) = .init(0),
+    per_ip: u32 = std.math.maxInt(u32),
+    gpa: std.mem.Allocator = undefined,
+    busy: std.AutoHashMapUnmanaged(u128, Busy) = .empty,
+    /// Per entry: the next parked entry of its address, and whether it waits
+    /// for a handshake slot.
+    park_next: []u32 = &.{},
+    park_fresh: []bool = &.{},
 
     const Job = struct { i: u32, handshake: bool };
+    const none = std.math.maxInt(u32);
+    const Busy = struct { n: u32 = 0, head: u32 = none, tail: u32 = none };
 
-    fn init(self: *Queue, gpa: std.mem.Allocator, cap: usize, slots: usize) !void {
+    fn init(self: *Queue, gpa: std.mem.Allocator, cap: usize, slots: usize, per_ip: u32) !void {
+        self.gpa = gpa;
         self.ready.buf = try gpa.alloc(u32, cap);
         errdefer gpa.free(self.ready.buf);
         self.fresh.buf = try gpa.alloc(u32, cap);
         errdefer gpa.free(self.fresh.buf);
         self.back.buf = try gpa.alloc(u32, cap);
+        errdefer gpa.free(self.back.buf);
+        self.park_next = try gpa.alloc(u32, cap);
+        errdefer gpa.free(self.park_next);
+        self.park_fresh = try gpa.alloc(bool, cap);
         self.hs_slots = slots;
+        self.per_ip = per_ip;
     }
 
     fn deinit(self: *Queue, gpa: std.mem.Allocator) void {
         gpa.free(self.ready.buf);
         gpa.free(self.fresh.buf);
         gpa.free(self.back.buf);
+        gpa.free(self.park_next);
+        gpa.free(self.park_fresh);
+        self.busy.deinit(gpa);
         self.* = .{};
+    }
+
+    /// Whether a worker may take entry `i` for its address; when not, it is
+    /// parked. Under `mu`.
+    fn admit(self: *Queue, entries: []const Entry, i: u32, fresh: bool) bool {
+        const e = &entries[i];
+        if (!e.limited) return true;
+        const gop = self.busy.getOrPut(self.gpa, e.ip) catch return true;
+        if (!gop.found_existing) gop.value_ptr.* = .{};
+        const b = gop.value_ptr;
+        if (b.n < self.per_ip) {
+            b.n += 1;
+            return true;
+        }
+        self.park_next[i] = none;
+        self.park_fresh[i] = fresh;
+        if (b.tail == none) b.head = i else self.park_next[b.tail] = i;
+        b.tail = i;
+        return false;
+    }
+
+    /// A worker is done with a connection of address `ip`: the next of its parked
+    /// connections goes back to its queue.
+    fn done(self: *Queue, ip: u128, limited: bool) void {
+        if (!limited) return;
+        self.mu.lock();
+        defer self.mu.unlock();
+        const b = self.busy.getPtr(ip) orelse return;
+        b.n -|= 1;
+        if (b.head != none) {
+            const i = b.head;
+            b.head = self.park_next[i];
+            if (b.head == none) b.tail = none;
+            if (self.park_fresh[i]) self.fresh.push(i) else self.ready.push(i);
+            _ = self.queued.fetchAdd(1, .monotonic);
+            self.cond.signal();
+        } else if (b.n == 0) {
+            _ = self.busy.remove(ip);
+        }
     }
 
     fn push(self: *Queue, i: u32, handshake: bool) void {
@@ -741,21 +966,24 @@ const Queue = struct {
     }
 
     /// The next connection for a worker; null once stopping, the connections
-    /// still queued left for `wait` to close.
-    fn take(self: *Queue, stopping: *const std.atomic.Value(bool)) ?Job {
+    /// still queued or parked left for `wait` to close.
+    fn take(self: *Queue, stopping: *const std.atomic.Value(bool), entries: []const Entry) ?Job {
         self.mu.lock();
         defer self.mu.unlock();
         while (true) {
             if (stopping.load(.acquire)) return null;
-            if (self.ready.pop()) |i| {
+            while (self.ready.pop()) |i| {
                 _ = self.queued.fetchSub(1, .monotonic);
-                return .{ .i = i, .handshake = false };
+                if (self.admit(entries, i, false)) return .{ .i = i, .handshake = false };
             }
-            if (self.hs_busy < self.hs_slots) if (self.fresh.pop()) |i| {
+            while (self.hs_busy < self.hs_slots) {
+                const i = self.fresh.pop() orelse break;
                 _ = self.queued.fetchSub(1, .monotonic);
-                self.hs_busy += 1;
-                return .{ .i = i, .handshake = true };
-            };
+                if (self.admit(entries, i, true)) {
+                    self.hs_busy += 1;
+                    return .{ .i = i, .handshake = true };
+                }
+            }
             self.cond.wait(&self.mu);
         }
     }
@@ -927,4 +1155,24 @@ test "server.Ips: every quiet address is forgotten at a sweep, and a full table 
     ips.prune(10_000, 2);
     try std.testing.expectEqual(@as(usize, 0), ips.map.count());
     try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, Ips.max_ips + 1, 10_000, 10, 2));
+}
+
+test "server.Queue: an address at its worker count waits behind the others, in order" {
+    const gpa = std.testing.allocator;
+    var q = Queue{};
+    try q.init(gpa, 8, std.math.maxInt(usize), 1);
+    defer q.deinit(gpa);
+    var entries = [_]Entry{ .{ .ip = 1, .limited = true }, .{ .ip = 1, .limited = true }, .{ .ip = 2, .limited = true }, .{ .ip = 1, .limited = true }, .{ .ip = 0, .limited = false } };
+    var stop = std.atomic.Value(bool).init(false);
+    for ([_]u32{ 0, 1, 3, 2, 4 }) |i| q.push(i, false);
+    try std.testing.expectEqual(@as(u32, 0), q.take(&stop, &entries).?.i);
+    try std.testing.expectEqual(@as(u32, 2), q.take(&stop, &entries).?.i);
+    try std.testing.expectEqual(@as(u32, 4), q.take(&stop, &entries).?.i);
+    q.done(1, true);
+    try std.testing.expectEqual(@as(u32, 1), q.take(&stop, &entries).?.i);
+    q.done(1, true);
+    try std.testing.expectEqual(@as(u32, 3), q.take(&stop, &entries).?.i);
+    q.done(1, true);
+    q.done(2, true);
+    try std.testing.expectEqual(@as(usize, 0), q.busy.count());
 }

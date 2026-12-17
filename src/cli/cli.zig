@@ -353,6 +353,8 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
             .max_connections = max_conns,
             .per_ip = @intCast(@min(opts.per_ip, std.math.maxInt(u32))),
             .accept_rate = @intCast(@min(opts.per_ip_rate, max_per_ip_rate)),
+            .per_ip_workers = if (opts.per_ip_workers) |w| @intCast(@min(w, std.math.maxInt(u32))) else 0,
+            .max_pending = opts.max_pending,
         },
         .handler = &app,
     };

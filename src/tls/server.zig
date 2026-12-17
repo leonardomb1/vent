@@ -177,8 +177,12 @@ pub const read_limit: u64 = 2 * rekey_after;
 pub const max_key_updates = 128;
 const alpn_http11 = "http/1.1";
 
-/// What an established connection keeps while it waits for its next request:
-/// its keys and counters, apart from the buffers a worker serves it with.
+/// What an established connection keeps while it waits for its next request,
+/// or for the rest of one: its keys and counters, apart from the buffers a worker
+/// serves it with, and in `carry` what the client sent that was not yet read (a
+/// record half in, plaintext decrypted and not yet taken, a piece of a
+/// post-handshake message), held in memory from `save`'s allocator until
+/// `restore` puts it back or `drop` lets it go.
 pub const Saved = struct {
     session: schedule.Any = undefined,
     group: ?kex.Group = null,
@@ -190,9 +194,22 @@ pub const Saved = struct {
     asked_update: bool = false,
     peer_name_buf: [128]u8 = undefined,
     peer_name_len: usize = 0,
+    carry: []u8 = &.{},
+    carry_in: usize = 0,
+    carry_plain: usize = 0,
+
+    /// Zeroes and frees the carry, then zeroes the rest.
+    pub fn drop(self: *Saved, gpa: std.mem.Allocator) void {
+        if (self.carry.len > 0) {
+            std.crypto.secureZero(u8, self.carry);
+            gpa.free(self.carry);
+        }
+        self.wipe();
+    }
 
     pub fn wipe(self: *Saved) void {
         std.crypto.secureZero(u8, std.mem.asBytes(self));
+        self.carry = &.{};
     }
 };
 
@@ -260,11 +277,24 @@ pub const Conn = struct {
         return !self.in_handshake and !self.closed and self.in_start == self.in_end and self.plain_pos == self.plain_len and self.hs_len == 0;
     }
 
-    /// Moves what an idle connection needs between requests into `out`, so this
-    /// one, with its buffers, may serve another socket; what is left here, its
-    /// keys and the plaintext it read and wrote, is wiped.
-    pub fn save(self: *Conn, out: *Saved) void {
-        std.debug.assert(self.idle());
+    /// The bytes of the client's that `save` would carry.
+    pub fn carryLen(self: *const Conn) usize {
+        return (self.in_end - self.in_start) + (self.plain_len - self.plain_pos) + self.hs_len;
+    }
+
+    /// Moves what an established connection needs into `out`, so this one, with
+    /// its buffers, may serve another socket; what is left here, its keys and the
+    /// plaintext it read and wrote, is wiped. What the client sent and was not yet
+    /// read is carried, in memory from `gpa`; when that cannot be had, this Conn is
+    /// left as it was.
+    pub fn save(self: *Conn, out: *Saved, gpa: std.mem.Allocator) !void {
+        std.debug.assert(!self.in_handshake and !self.closed);
+        const n_in = self.in_end - self.in_start;
+        const n_plain = self.plain_len - self.plain_pos;
+        const carry: []u8 = if (self.carryLen() > 0) try gpa.alloc(u8, self.carryLen()) else &.{};
+        @memcpy(carry[0..n_in], self.in[self.in_start..self.in_end]);
+        @memcpy(carry[n_in..][0..n_plain], self.plain[self.plain_pos..self.plain_len]);
+        @memcpy(carry[n_in + n_plain ..], self.hs[0..self.hs_len]);
         out.* = .{
             .session = self.session,
             .group = self.group,
@@ -276,15 +306,20 @@ pub const Conn = struct {
             .asked_update = self.asked_update,
             .peer_name_buf = [_]u8{0} ** 128,
             .peer_name_len = self.peer_name_len,
+            .carry = carry,
+            .carry_in = n_in,
+            .carry_plain = n_plain,
         };
         @memcpy(out.peer_name_buf[0..self.peer_name_len], self.peer_name_buf[0..self.peer_name_len]);
+        std.crypto.secureZero(u8, self.in[self.in_start..self.in_end]);
         self.wipe();
     }
 
-    /// Serves `fd` from the state `save` kept, which is zeroed after. The
-    /// buffers are not wiped, as `reset` does once per connection: what another
-    /// connection left there lies past the lengths set here, never read.
-    pub fn restore(self: *Conn, from: *Saved, fd: posix.socket_t) void {
+    /// Serves `fd` from the state `save` kept, its carry put back where it was
+    /// read from; `from` is dropped after. The buffers are not wiped, as `reset`
+    /// does once per connection: what another connection left there lies past the
+    /// lengths set here, never read.
+    pub fn restore(self: *Conn, from: *Saved, fd: posix.socket_t, gpa: std.mem.Allocator) void {
         self.fd = fd;
         self.retried = false;
         self.sent_alert = null;
@@ -305,7 +340,15 @@ pub const Conn = struct {
         self.peer_name_buf = from.peer_name_buf;
         self.peer_name_len = from.peer_name_len;
         self.in_handshake = false;
-        from.wipe();
+        const n_hs = from.carry.len - from.carry_in - from.carry_plain;
+        @memcpy(self.in[0..from.carry_in], from.carry[0..from.carry_in]);
+        self.in_end = from.carry_in;
+        @memcpy(self.plain[0..from.carry_plain], from.carry[from.carry_in..][0..from.carry_plain]);
+        self.plain_len = from.carry_plain;
+        @memcpy(self.hs[0..n_hs], from.carry[from.carry_in + from.carry_plain ..]);
+        self.hs_len = n_hs;
+        self.hs_used = @max(self.hs_used, n_hs);
+        from.drop(gpa);
     }
 
     /// Readies the connection for a new socket, keeping its buffers.
@@ -339,7 +382,8 @@ pub const Conn = struct {
     }
 
     /// Up to `out.len` bytes of application data; 0 once the client sent
-    /// close_notify.
+    /// close_notify. A deadline already past reads what has arrived and no more,
+    /// ending in error.Timeout when that is not a whole record.
     pub fn read(self: *Conn, out: []u8, deadline_ms: i64) Error!usize {
         if (self.closed) return error.Closed;
         return self.readApp(out, deadline_ms) catch |e| return self.fatal(e);
@@ -904,13 +948,14 @@ pub const Conn = struct {
         if (self.in_end == self.in.len) return error.RecordOverflow;
         while (true) {
             if (self.stop) |s| if (s.load(.acquire)) return error.Timeout;
-            const left = deadline - clock.ms();
-            if (left <= 0) return error.Timeout;
-            var fds = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
-            const ready = posix.poll(&fds, @intCast(@min(left, poll_slice_ms))) catch return error.Closed;
-            if (ready == 0) continue;
             const n = posix.recv(self.fd, self.in[self.in_end..], posix.MSG.DONTWAIT) catch |e| switch (e) {
-                error.WouldBlock => continue,
+                error.WouldBlock => {
+                    const left = deadline - clock.ms();
+                    if (left <= 0) return error.Timeout;
+                    var fds = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
+                    _ = posix.poll(&fds, @intCast(@min(left, poll_slice_ms))) catch return error.Closed;
+                    continue;
+                },
                 else => return error.Closed,
             };
             if (n == 0) return error.Closed;
@@ -1142,10 +1187,10 @@ const Handoff = struct {
         self.idle_seen = self.a.idle();
         var saved = Saved{};
         @memset(self.a.peer_name_buf[0..], 'x');
-        self.a.save(&saved);
+        try self.a.save(&saved, std.testing.allocator);
         self.zeroed = std.mem.allEqual(u8, std.mem.asBytes(&self.a.session), 0) and std.mem.allEqual(u8, &self.a.plain, 0) and
             std.mem.allEqual(u8, &self.a.scratch, 0) and std.mem.allEqual(u8, &saved.peer_name_buf, 0);
-        self.b.restore(&saved, fd);
+        self.b.restore(&saved, fd, std.testing.allocator);
         const m = try self.b.read(&buf, clock.ms() + 5000);
         try self.b.write(&.{ "two:", buf[0..m] }, clock.ms() + 5000);
         self.b.close();
@@ -1727,4 +1772,92 @@ test "server: an empty application_data record is unexpected_message, early_data
     @memcpy(two[0..5], &[_]u8{ 0x17, 0x03, 0x03, 0x00, 0x00 });
     @memcpy(two[5..][0..ch.len], ch);
     try std.testing.expectEqual(@as(?u8, @intFromEnum(Alert.unexpected_message)), try plainAlertFor(two[0 .. 5 + ch.len]));
+}
+
+/// One request read in two halves of one record: the first half reaches `a`,
+/// whose read with a deadline already past finds no whole record; its state,
+/// the half record carried, moves to `b`, which reads the request whole.
+const HalfRecord = struct {
+    cfg: Config,
+    a: *Conn,
+    b: *Conn,
+    err: ?anyerror = null,
+    carried: usize = 0,
+    got: [64]u8 = undefined,
+    got_len: usize = 0,
+    half_in: std.Thread.ResetEvent = .{},
+    rest_sent: std.Thread.ResetEvent = .{},
+
+    fn serve(self: *HalfRecord, listen_fd: posix.socket_t) void {
+        self.run(listen_fd) catch |e| {
+            self.err = e;
+        };
+    }
+
+    fn run(self: *HalfRecord, listen_fd: posix.socket_t) !void {
+        const fd = try posix.accept(listen_fd, null, null, posix.SOCK.CLOEXEC);
+        defer posix.close(fd);
+        self.a.reset(fd);
+        try self.a.handshake(clock.ms() + 5000);
+        self.half_in.timedWait(5 * std.time.ns_per_s) catch return error.TestNoHalf;
+        std.Thread.sleep(50 * std.time.ns_per_ms);
+        var buf: [64]u8 = undefined;
+        try std.testing.expectError(error.Timeout, self.a.read(&buf, clock.ms()));
+        self.carried = self.a.carryLen();
+        var saved = Saved{};
+        try self.a.save(&saved, std.testing.allocator);
+        self.rest_sent.timedWait(5 * std.time.ns_per_s) catch return error.TestNoRest;
+        self.b.restore(&saved, fd, std.testing.allocator);
+        self.got_len = try self.b.read(&self.got, clock.ms() + 5000);
+        try self.b.write(&.{"ok"}, clock.ms() + 5000);
+        self.b.close();
+    }
+};
+
+test "server: a record half in is carried with the saved state and read whole after" {
+    const gpa = std.testing.allocator;
+    var why = identity.Refusal{};
+    var id = try identity.load(gpa, "tests/tls/p256.crt", "tests/tls/p256.key", &why);
+    defer id.deinit();
+    const a = try gpa.create(Conn);
+    defer gpa.destroy(a);
+    const b = try gpa.create(Conn);
+    defer gpa.destroy(b);
+    var hr = HalfRecord{ .cfg = .init(&id, false), .a = a, .b = b };
+    a.* = .{ .cfg = &hr.cfg };
+    b.* = .{ .cfg = &hr.cfg };
+    const addr = try std.net.Address.parseIp("127.0.0.1", 0);
+    var listener = try addr.listen(.{});
+    defer listener.deinit();
+    const t = try std.Thread.spawn(.{}, HalfRecord.serve, .{ &hr, listener.stream.handle });
+    var joined = false;
+    defer if (!joined) t.join();
+    const stream = try std.net.tcpConnectToAddress(listener.listen_address);
+    defer stream.close();
+    var rbuf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var wbuf: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var sr = stream.reader(&rbuf);
+    var sw = stream.writer(&wbuf);
+    var crb: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var cwb: [std.crypto.tls.Client.min_buffer_len]u8 = undefined;
+    var client = try std.crypto.tls.Client.init(sr.interface(), &sw.interface, .{ .host = .no_verification, .ca = .no_verification, .read_buffer = &crb, .write_buffer = &cwb });
+    try client.writer.writeAll("one whole request");
+    try client.writer.flush();
+    const record = sw.interface.buffered();
+    const cut = record.len / 2;
+    try stream.writeAll(record[0..cut]);
+    hr.half_in.set();
+    std.Thread.sleep(150 * std.time.ns_per_ms);
+    try stream.writeAll(record[cut..]);
+    sw.interface.end = 0;
+    hr.rest_sent.set();
+    var got: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("ok", got[0..try client.reader.readSliceShort(got[0..2])]);
+    t.join();
+    joined = true;
+    if (hr.err) |e| return e;
+    try std.testing.expectEqual(@as(usize, cut), hr.carried);
+    try std.testing.expectEqualStrings("one whole request", hr.got[0..hr.got_len]);
+    a.wipe();
+    b.wipe();
 }

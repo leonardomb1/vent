@@ -253,7 +253,12 @@ public CAs do not take them yet.
   record, a run of empty records) with the matching alert.
 - **Connections that wait cost no worker.** One epoll thread holds every
   connection that is not being served: a new one until its first bytes, an idle
-  one between requests (an idle TLS connection keeps only its keys, under 1 KiB).
+  one between requests (an idle TLS connection keeps only its keys, under 1 KiB),
+  and one whose request is half in. A worker reads what has arrived and no more:
+  a head, a body or a TLS record that stops half in goes back to the poller with
+  its bytes, within `--max-pending` (64MiB) in all, until the rest arrives or its
+  deadline passes (head 10 s from its first byte, body 30 s), when it is answered
+  408. A client that sends slowly costs memory, not a worker.
   `--connections` (64) is the requests served at once; `--max-connections` (4096,
   lowered to fit the open-file limit, which vent raises to its hard limit) the
   connections open at once.
@@ -262,7 +267,10 @@ public CAs do not take them yet.
   that at once. A connection past a limit is closed at accept, unanswered, and
   counted in `vent_connections_refused_total`. At most half the workers
   handshake at once, so a flood of handshakes leaves workers for the clients
-  already in.
+  already in, and at most `--per-ip-workers` (an eighth of the workers) serve one
+  address at once: its other connections wait their turn, so a few addresses
+  slow to handshake or to read their answers, the waits a worker still does,
+  cannot take every worker.
 
 ## Development
 

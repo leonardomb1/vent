@@ -193,6 +193,10 @@ pub const Metrics = struct {
             try w.print("vent_connections_accepted_total {d}\n", .{c.accepted.load(.monotonic)});
             try head(w, "vent_connections_idle", "gauge", "Connections waiting for their first or next request, held by no worker");
             try w.print("vent_connections_idle {d}\n", .{c.idle.load(.monotonic)});
+            try head(w, "vent_pending_bytes", "gauge", "Bytes held for requests half in, waiting for the rest (--max-pending)");
+            try w.print("vent_pending_bytes {d}\n", .{c.pending_bytes.load(.monotonic)});
+            try head(w, "vent_connections_dropped_total", "counter", "Connections closed because their request half in found no room in --max-pending");
+            try w.print("vent_connections_dropped_total{{reason=\"max_pending\"}} {d}\n", .{c.dropped_pending.load(.monotonic)});
             try head(w, "vent_connections_refused_total", "counter", "Connections closed at accept, by the limit they passed");
             try w.print("vent_connections_refused_total{{reason=\"max_connections\"}} {d}\nvent_connections_refused_total{{reason=\"per_ip\"}} {d}\nvent_connections_refused_total{{reason=\"per_ip_rate\"}} {d}\n", .{ c.refused_full.load(.monotonic), c.refused_per_ip.load(.monotonic), c.refused_rate.load(.monotonic) });
         }

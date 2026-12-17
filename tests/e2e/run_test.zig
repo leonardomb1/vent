@@ -29,6 +29,7 @@ const Opts = struct {
     per_ip: u32 = 32,
     accept_rate: u32 = 20,
     exempt_loopback: bool = true,
+    max_pending: usize = 64 << 20,
 };
 
 const Harness = struct {
@@ -102,6 +103,7 @@ const Harness = struct {
             .per_ip = opts.per_ip,
             .accept_rate = opts.accept_rate,
             .exempt_loopback = opts.exempt_loopback,
+            .max_pending = opts.max_pending,
         }, .handler = &h.app };
         h.metrics.conns = &h.srv.stats;
         h.metrics.slots = opts.workers;
@@ -908,4 +910,128 @@ test "e2e: a stop closes the connections that wait, and counts none open or idle
     try std.testing.expectEqual(@as(u64, 0), h.srv.stats.idle.load(.monotonic));
     for (silent) |c| try std.testing.expect(closedWithin(c, 1000));
     h.stop();
+}
+
+/// Reads `s` to its close or for at most `ms`.
+fn drain(s: std.net.Stream, a: std.mem.Allocator, ms: i32) ![]const u8 {
+    var got: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    const t0 = std.time.milliTimestamp();
+    while (std.time.milliTimestamp() - t0 < ms) {
+        var fds = [_]posix.pollfd{.{ .fd = s.handle, .events = posix.POLL.IN, .revents = 0 }};
+        if (try posix.poll(&fds, 50) == 0) continue;
+        const n = posix.read(s.handle, &buf) catch break;
+        if (n == 0) break;
+        try got.appendSlice(a, buf[0..n]);
+    }
+    return got.items;
+}
+
+test "e2e: heads and bodies dripped in hold no worker, and are served whole when the rest arrives" {
+    const h = try Harness.start(std.testing.allocator, .{ .workers = 2 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var heads: [6]std.net.Stream = undefined;
+    for (&heads) |*c| {
+        c.* = try connectTo(h);
+        try c.writeAll("GET /v1/q/hel");
+    }
+    defer for (heads) |c| c.close();
+    const body = "{\"params\":{}}";
+    var bodies: [6]std.net.Stream = undefined;
+    for (&bodies) |*c| {
+        c.* = try connectTo(h);
+        try c.writeAll(try std.fmt.allocPrint(a, "POST /v1/q/hello HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body[0..4] }));
+    }
+    defer for (bodies) |c| c.close();
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+    const t0 = std.time.milliTimestamp();
+    try std.testing.expectEqual(@as(u16, 200), (try h.get(a, "/v1/q/hello")).status);
+    try std.testing.expect(std.time.milliTimestamp() - t0 < 1000);
+    try std.testing.expect(h.srv.stats.pending_bytes.load(.monotonic) > 0);
+    for (heads) |c| try c.writeAll("lo HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    for (bodies) |c| try c.writeAll(body[4..]);
+    for (heads) |c| try std.testing.expect(std.mem.startsWith(u8, try drain(c, a, 3000), "HTTP/1.1 200"));
+    for (bodies) |c| try std.testing.expect(std.mem.startsWith(u8, try drain(c, a, 3000), "HTTP/1.1 200"));
+    try std.testing.expectEqual(@as(u64, 0), h.srv.stats.pending_bytes.load(.monotonic));
+}
+
+test "e2e: a head that stays half in past its deadline is answered 408 by a worker" {
+    const h = try Harness.start(std.testing.allocator, .{ .workers = 2, .head_timeout_ms = 800 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const c = try connectTo(h);
+    defer c.close();
+    try c.writeAll("GET /v1/q/hello HTTP/1.1\r\nHost:");
+    try std.testing.expect(std.mem.startsWith(u8, try drain(c, a, 3000), "HTTP/1.1 408"));
+}
+
+test "e2e: requests half in hold at most --max-pending bytes; past it the connection is closed" {
+    const h = try Harness.start(std.testing.allocator, .{ .workers = 2, .max_pending = 1000 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const filler = "GET /v1/q/hello HTTP/1.1\r\nHost: t\r\nX-Pad: " ++ "p" ** 400;
+    var cs: [3]std.net.Stream = undefined;
+    for (&cs) |*c| {
+        c.* = try connectTo(h);
+        try c.writeAll(filler);
+        std.Thread.sleep(100 * std.time.ns_per_ms);
+    }
+    defer for (cs) |c| c.close();
+    try std.testing.expect(closedWithin(cs[2], 1000));
+    try std.testing.expectEqual(@as(u64, 1), h.srv.stats.dropped_pending.load(.monotonic));
+    try cs[0].writeAll("\r\nConnection: close\r\n\r\n");
+    try std.testing.expect(std.mem.startsWith(u8, try drain(cs[0], a, 3000), "HTTP/1.1 200"));
+}
+
+test "e2e: TLS records half in hold no worker, and the request is served whole after" {
+    const h = try Harness.start(std.testing.allocator, .{ .tls = true, .workers = 2 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const Tls = std.crypto.tls.Client;
+    const Half = struct {
+        stream: std.net.Stream,
+        bufs: []u8,
+        sr: std.net.Stream.Reader,
+        sw: std.net.Stream.Writer,
+        client: Tls,
+        rest: []const u8,
+    };
+    var halves: [3]*Half = undefined;
+    for (&halves) |*hp| {
+        const x = try a.create(Half);
+        x.stream = try connectTo(h);
+        x.bufs = try a.alloc(u8, 4 * Tls.min_buffer_len);
+        x.sr = x.stream.reader(x.bufs[0..Tls.min_buffer_len]);
+        x.sw = x.stream.writer(x.bufs[Tls.min_buffer_len .. 2 * Tls.min_buffer_len]);
+        x.client = try Tls.init(x.sr.interface(), &x.sw.interface, .{ .host = .no_verification, .ca = .no_verification, .read_buffer = x.bufs[2 * Tls.min_buffer_len .. 3 * Tls.min_buffer_len], .write_buffer = x.bufs[3 * Tls.min_buffer_len ..] });
+        try x.client.writer.writeAll("GET /v1/q/hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        try x.client.writer.flush();
+        const record = x.sw.interface.buffered();
+        const cut = record.len / 2;
+        try x.stream.writeAll(record[0..cut]);
+        x.rest = try a.dupe(u8, record[cut..]);
+        x.sw.interface.end = 0;
+        hp.* = x;
+    }
+    defer for (halves) |x| x.stream.close();
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+    const t0 = std.time.milliTimestamp();
+    const r = try httpsExchange(h, a, "GET /v1/q/hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.time.milliTimestamp() - t0 < 1500);
+    for (halves) |x| try x.stream.writeAll(x.rest);
+    for (halves) |x| {
+        var got: [12]u8 = undefined;
+        const n = try x.client.reader.readSliceShort(&got);
+        try std.testing.expectEqualStrings("HTTP/1.1 200", got[0..n]);
+    }
 }
