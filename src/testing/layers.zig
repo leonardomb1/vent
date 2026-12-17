@@ -1,4 +1,4 @@
-//! The layer order of src/, held by a test: base → http and kernel (peers of one
+//! The layer order of src/, held by a test: base → tls, http and kernel (peers of one
 //! another) → serve → cli. A file imports only from its own layer or one below
 //! it; tests are exempt, as a test may check a lower layer against a higher one.
 //! testing/ holds test support any layer may name. root.zig and main.zig sit at
@@ -12,7 +12,7 @@ const Layer = enum(u8) { base, io, serve, cli, testing, top };
 fn layerOf(path: []const u8) Layer {
     const head = if (std.mem.indexOfScalar(u8, path, '/')) |i| path[0..i] else return .top;
     const names = .{
-        .{ "base", Layer.base },   .{ "http", Layer.io }, .{ "kernel", Layer.io },
+        .{ "base", Layer.base },   .{ "http", Layer.io }, .{ "kernel", Layer.io },       .{ "tls", Layer.io },
         .{ "serve", Layer.serve }, .{ "cli", Layer.cli }, .{ "testing", Layer.testing },
     };
     inline for (names) |n| if (std.mem.eql(u8, head, n[0])) return n[1];
