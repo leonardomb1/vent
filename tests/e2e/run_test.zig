@@ -912,17 +912,20 @@ test "e2e: a stop closes the connections that wait, and counts none open or idle
     h.stop();
 }
 
-test "e2e: a stop refuses new connections at once, while the request in flight is answered" {
+test "e2e: a stop refuses new connections and closes idle ones at once, while the request in flight is answered" {
     const h = try Harness.start(std.testing.allocator, .{});
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
+    const idle = try connectTo(h);
+    defer idle.close();
+    try std.testing.expectEqual(@as(u16, 200), (try keepAlive(idle, a, "/healthz")).status);
     const busy = try connectTo(h);
     defer busy.close();
-    try busy.writeAll("GET /v1/q/slow?upto=600000000 HTTP/1.1\r\nHost: t\r\n\r\n");
+    try busy.writeAll("GET /v1/q/slow?upto=1500000000 HTTP/1.1\r\nHost: t\r\n\r\n");
     std.Thread.sleep(200 * std.time.ns_per_ms);
     h.srv.stop();
-    std.Thread.sleep(100 * std.time.ns_per_ms);
+    try std.testing.expect(closedWithin(idle, 500));
     try std.testing.expectError(error.ConnectionRefused, connectTo(h));
     const answer = try drain(busy, a, 30_000);
     try std.testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 200 "));
