@@ -96,6 +96,8 @@ pub const Scheduler = struct {
     mu: std.Thread.Mutex = .{},
     cond: std.Thread.Condition = .{},
     list: std.ArrayList(*Feed) = .empty,
+    /// Every script a feed or a run still holds; under `mu`.
+    scripts: std.ArrayList(*Script) = .empty,
     stopping: std.atomic.Value(bool) = .init(false),
     workers: std.ArrayList(std.Thread) = .empty,
     /// The version in use, as /readyz and `cdc_version_info` name it; under `mu`.
@@ -142,6 +144,7 @@ pub const Scheduler = struct {
             self.gpa.destroy(f);
         }
         self.list.deinit(self.gpa);
+        self.scripts.deinit(self.gpa);
         self.workers.deinit(self.gpa);
     }
 
@@ -152,11 +155,14 @@ pub const Scheduler = struct {
         {
             self.mu.lock();
             defer self.mu.unlock();
+            if (self.stopping.load(.acquire)) return error.Stopped;
             const now = clock.ms();
             for (set.feeds) |sf| {
                 const f = try self.feedNamed(sf.name);
                 if (f.script) |old| if (old.hash == sf.hash and std.mem.eql(u8, old.dir, sf.dir)) continue;
+                try self.scripts.ensureUnusedCapacity(self.gpa, 1);
                 const s = try newScript(self.gpa, sf);
+                self.scripts.appendAssumeCapacity(s);
                 const changed = if (f.script) |old| old.hash != sf.hash else true;
                 if (f.script) |old| self.release(old);
                 f.script = s;
@@ -188,12 +194,21 @@ pub const Scheduler = struct {
         for (closing.items) |k| k.close(close_grace_ms);
     }
 
-    /// Records that the newest version was refused, while the one in use runs on.
-    pub fn rejected(self: *Scheduler) void {
+    /// Records a read of the source: whether its newest version was refused, the
+    /// one in use running on.
+    pub fn synced(self: *Scheduler, rejected_newest: bool) void {
         self.mu.lock();
         defer self.mu.unlock();
-        self.rejected_newest = true;
+        self.rejected_newest = rejected_newest;
         self.last_sync_ms = std.time.milliTimestamp();
+    }
+
+    /// Whether a feed or a run still holds a script from under the folder `dir`.
+    pub fn uses(self: *Scheduler, dir: []const u8) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (self.scripts.items) |s| if (std.mem.startsWith(u8, s.dir, dir) and (s.dir.len == dir.len or s.dir[dir.len] == '/')) return true;
+        return false;
     }
 
     /// The version in use, copied into `buf`; null before any.
@@ -217,9 +232,14 @@ pub const Scheduler = struct {
     }
 
     /// Lets go of `s`; under `mu`.
-    fn release(_: *Scheduler, s: *Script) void {
+    fn release(self: *Scheduler, s: *Script) void {
         s.refs -= 1;
-        if (s.refs == 0) s.arena.deinit();
+        if (s.refs > 0) return;
+        for (self.scripts.items, 0..) |x, i| if (x == s) {
+            _ = self.scripts.swapRemove(i);
+            break;
+        };
+        s.arena.deinit();
     }
 
     fn work(self: *Scheduler, heavy: bool) void {

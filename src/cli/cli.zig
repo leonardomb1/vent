@@ -479,16 +479,7 @@ pub fn otlpEndpoint(a: std.mem.Allocator, u: []const u8, err: *std.Io.Writer) !?
 }
 
 /// Logs what basalt said of a folder's files.
-pub fn logProblems(gpa: std.mem.Allocator, lg: *log.Log, problems: []const catalog.Problem) void {
-    for (problems) |p| {
-        var l = lg.line(gpa, if (p.fatal) .@"error" else .warn);
-        _ = l.str("msg", if (p.fatal) "file refused" else "file warning").str("file", p.file);
-        if (p.line) |n| _ = l.int("line", n);
-        if (p.col) |n| _ = l.int("col", n);
-        _ = l.str("problem", p.msg);
-        l.done();
-    }
-}
+pub const logProblems = catalog.logProblems;
 
 /// Loads the folder again and serves it when basalt accepts every file in it;
 /// otherwise the log says why and the folder served stays. `why` names what

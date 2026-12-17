@@ -1290,3 +1290,7 @@ test "e2e: TLS records half in hold no worker, and the request is served whole a
 test {
     _ = @import("cdc_test.zig");
 }
+
+test {
+    _ = @import("github_test.zig");
+}

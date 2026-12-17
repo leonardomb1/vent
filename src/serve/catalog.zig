@@ -20,6 +20,7 @@ const std = @import("std");
 const json = @import("../base/json.zig");
 const kernel = @import("../kernel/kernel.zig");
 const protocol = @import("../kernel/protocol.zig");
+const log = @import("log.zig");
 
 pub const max_file = 1 << 20;
 const probe_timeout_ms = 60_000;
@@ -262,6 +263,18 @@ pub fn check(a: std.mem.Allocator, probe: *kernel.Kernel, f: File, problems: *st
         if (!transient) ok = false;
     }
     return ok;
+}
+
+/// Logs what basalt said of a folder's files.
+pub fn logProblems(gpa: std.mem.Allocator, lg: *log.Log, problems: []const Problem) void {
+    for (problems) |p| {
+        var l = lg.line(gpa, if (p.fatal) .@"error" else .warn);
+        _ = l.str("msg", if (p.fatal) "file refused" else "file warning").str("file", p.file);
+        if (p.line) |n| _ = l.int("line", n);
+        if (p.col) |n| _ = l.int("col", n);
+        _ = l.str("problem", p.msg);
+        l.done();
+    }
 }
 
 fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, f: File, problems: *std.ArrayList(Problem)) !?Endpoint {

@@ -343,6 +343,15 @@ $ vent cdc feeds/ --listen 0.0.0.0:9100 --secrets-dir /run/secrets
   `cdc_halted`, `cdc_paused`, `cdc_version_info{commit}`, `cdc_commit_rejected`
   and `cdc_last_sync_timestamp_seconds`, the names basalt-cdc uses. With
   `--otlp-endpoint` each run is a span.
+- **From GitHub.** `vent cdc --repo acme/feeds` runs the feeds of a repository
+  instead of a folder: every `--sync` (60s) it lists the newest commits of
+  `--ref` (main) and puts in use the newest one basalt accepts, unpacked under
+  `--work-dir`; a commit basalt refuses is remembered and the one before it runs
+  on (`cdc_commit_rejected` 1). `/readyz` answers 503 until a commit is in use;
+  SIGHUP reads the repository at once. A private repository takes a token in
+  `--github-token-file` (read before each request) or `GITHUB_TOKEN`; it is sent
+  to the API's own origin only, never on the tarball's redirect.
+  `--github-api` points at GitHub Enterprise.
 - **One writer.** Two `vent cdc` on the same feeds would run each twice into its
   target, so keep one replica and replace it stopped first (Kubernetes'
   `strategy: Recreate`). SIGTERM cancels the runs in flight (basalt commits a load

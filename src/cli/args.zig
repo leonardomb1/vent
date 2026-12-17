@@ -64,6 +64,12 @@ pub const Cdc = struct {
     log_keep: ?usize = null,
     otlp_endpoint: ?[]const u8 = null,
     otlp_sample: ?f64 = null,
+    repo: ?[]const u8 = null,
+    ref: ?[]const u8 = null,
+    github_token_file: ?[]const u8 = null,
+    github_api: ?[]const u8 = null,
+    sync_ms: ?u64 = null,
+    work_dir: ?[]const u8 = null,
 };
 
 /// The proxies whose X-Forwarded-For names the client (`--trusted-proxy`).
@@ -138,6 +144,12 @@ pub const cdc_specs = [_]Spec{
     .{ .flag = "--poll-slots", .field = "poll_slots", .kind = .count, .what = "the feeds run at once past their first load, a number from 1" },
     .{ .flag = "--heavy-slots", .field = "heavy_slots", .kind = .count, .what = "the feeds run at once on their first load, a number from 1" },
     .{ .flag = "--secrets-dir", .field = "secrets_dir", .kind = .text, .what = "a folder whose files the kernels get as environment variables, one a file, named by it" },
+    .{ .flag = "--repo", .field = "repo", .kind = .text, .what = "a GitHub repository, owner/repo, to run the feeds of instead of a folder" },
+    .{ .flag = "--ref", .field = "ref", .kind = .text, .what = "the branch of --repo to follow (main when not given)" },
+    .{ .flag = "--github-token-file", .field = "github_token_file", .kind = .text, .what = "a file holding the token of a private --repo, read before each request (GITHUB_TOKEN when not given)" },
+    .{ .flag = "--github-api", .field = "github_api", .kind = .text, .what = "the GitHub API's base URL, such as https://ghe.example.com/api/v3 (https://api.github.com when not given)" },
+    .{ .flag = "--sync", .field = "sync_ms", .kind = .duration, .what = "how often --repo is read for a new commit, such as 60s (the default)" },
+    .{ .flag = "--work-dir", .field = "work_dir", .kind = .text, .what = "where --repo's commits are unpacked (/tmp/vent-cdc when not given)" },
 } ++ common;
 
 /// Parses `args` (the command's own, after its name) into `out`; null after a

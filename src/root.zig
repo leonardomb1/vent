@@ -37,6 +37,7 @@ pub const cdc_settings = @import("cdc/settings.zig");
 pub const cdc_state = @import("cdc/state.zig");
 pub const cdc_feeds = @import("cdc/feeds.zig");
 pub const cdc_scheduler = @import("cdc/scheduler.zig");
+pub const cdc_github = @import("cdc/github.zig");
 pub const args = @import("cli/args.zig");
 pub const cli = @import("cli/cli.zig");
 pub const key_cmd = @import("cli/key.zig");
