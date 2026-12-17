@@ -3,7 +3,8 @@
 //! two servers in a chain could read differently: a bare LF, a space before a
 //! header's colon, a folded line, two Content-Length headers, any
 //! Transfer-Encoding (no request vent takes needs chunking), a missing or doubled
-//! Host, and any target that is not a path. Each refusal names the status the
+//! Host, two Authorization headers (which one counts is a guess), and any target
+//! that is not a path. Each refusal names the status the
 //! connection answers before it closes.
 
 const std = @import("std");
@@ -70,6 +71,7 @@ pub fn parse(buf: []const u8) Result {
 
     var hosts: usize = 0;
     var lengths: usize = 0;
+    var auths: usize = 0;
     var conn_close = false;
     var conn_keep = false;
     while (lines.next()) |h| {
@@ -86,6 +88,8 @@ pub fn parse(buf: []const u8) Result {
 
         if (std.ascii.eqlIgnoreCase(name, "host")) {
             hosts += 1;
+        } else if (std.ascii.eqlIgnoreCase(name, "authorization")) {
+            auths += 1;
         } else if (std.ascii.eqlIgnoreCase(name, "content-length")) {
             lengths += 1;
             if (value.len == 0 or value.len > 19) return bad(400, "a Content-Length that is not a number of bytes");
@@ -105,6 +109,7 @@ pub fn parse(buf: []const u8) Result {
         }
     }
     if (lengths > 1) return bad(400, "more than one Content-Length header");
+    if (auths > 1) return bad(400, "more than one Authorization header; send one");
     if (!head.http10 and hosts != 1) return bad(400, if (hosts == 0) "an HTTP/1.1 request needs a Host header" else "more than one Host header");
     head.keep_alive = if (head.http10) conn_keep and !conn_close else !conn_close;
     return .{ .head = head };
@@ -224,6 +229,12 @@ test "request.parse: the smuggling shapes are refused" {
 test "request.parse: Host is required once on HTTP/1.1" {
     try expectBad(400, "GET / HTTP/1.1\r\n\r\n");
     try expectBad(400, "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n");
+}
+
+test "request.parse: Authorization is taken once" {
+    try expectBad(400, "GET / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\r\nauthorization: Bearer b\r\n\r\n");
+    const h = try expectHead("GET / HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer a\r\n\r\n");
+    try std.testing.expectEqualStrings("Bearer a", h.header("authorization").?);
 }
 
 test "request.parse: targets, versions, limits" {
