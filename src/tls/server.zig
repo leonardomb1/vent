@@ -1594,3 +1594,37 @@ test "server: a KeyUpdate arriving at the read limit renews the key instead of e
     try posix.shutdown(c.raw.stream.handle, .send);
     try std.testing.expectEqual(@as(?u8, null), try c.raw.alert());
 }
+
+const FuzzTls = struct { conn: *Conn };
+
+fn fuzzHandshake(ctx: FuzzTls, input: []const u8) anyerror!void {
+    var fds: [2]posix.socket_t = undefined;
+    if (std.os.linux.socketpair(posix.AF.UNIX, posix.SOCK.STREAM | posix.SOCK.CLOEXEC, 0, &fds) != 0) return error.SocketPair;
+    defer posix.close(fds[0]);
+    defer posix.close(fds[1]);
+    const n = @min(input.len, 32 << 10);
+    var off: usize = 0;
+    while (off < n) off += posix.write(fds[1], input[off..n]) catch break;
+    posix.shutdown(fds[1], .send) catch {};
+    ctx.conn.reset(fds[0]);
+    defer ctx.conn.wipe();
+    ctx.conn.handshake(clock.ms() + 500) catch return;
+    var buf: [256]u8 = undefined;
+    _ = ctx.conn.read(&buf, clock.ms() + 100) catch {};
+}
+
+test "fuzz: the TLS server takes any client bytes and ends in a handshake, an alert or a close" {
+    const gpa = std.testing.allocator;
+    var why = identity.Refusal{};
+    var id = try identity.load(gpa, "tests/tls/p256.crt", "tests/tls/p256.key", &why);
+    defer id.deinit();
+    var cfg = Config.init(&id, false);
+    const conn = try gpa.create(Conn);
+    defer gpa.destroy(conn);
+    conn.* = .{ .cfg = &cfg };
+    var b1: [256]u8 = undefined;
+    var b2: [2048]u8 = undefined;
+    const x25519 = try craftedHello(&b1, 0x001d, 32, true);
+    const hybrid = try craftedHello(&b2, 0x11ec, 1216, true);
+    try std.testing.fuzz(FuzzTls{ .conn = conn }, fuzzHandshake, .{ .corpus = &.{ x25519, hybrid, "" } });
+}

@@ -253,3 +253,29 @@ test "request.parse: Expect 100-continue is noted" {
     const h = try expectHead("POST /v1/q/a HTTP/1.1\r\nHost: x\r\nContent-Length: 2000\r\nExpect: 100-continue\r\n\r\n");
     try std.testing.expect(h.expect_continue);
 }
+
+fn fuzzParse(_: void, input: []const u8) anyerror!void {
+    switch (parse(input)) {
+        .head => |h| {
+            try std.testing.expect(h.len <= input.len and h.len >= 4);
+            try std.testing.expect(std.mem.endsWith(u8, input[0..h.len], "\r\n\r\n"));
+            try std.testing.expect(h.path.len > 0 and h.path[0] == '/');
+            try std.testing.expect(h.n_headers <= max_headers);
+            try std.testing.expect(h.method_text.len > 0);
+            for (h.headers[0..h.n_headers]) |hd| try std.testing.expect(hd.name.len > 0);
+            _ = h.header("host");
+        },
+        .bad => |b| try std.testing.expect(b.status >= 400 and b.status < 600),
+        .partial => try std.testing.expect(std.mem.indexOf(u8, input, "\r\n\r\n") == null),
+    }
+}
+
+test "fuzz: request.parse ends in a head, a refusal, or wants more, and a head lies in its input" {
+    try std.testing.fuzz({}, fuzzParse, .{ .corpus = &.{
+        "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "POST /v1/q/x HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{}",
+        "GET /v1/q/finance/revenue?desde=1995-01-01 HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\nExpect: 100-continue\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "GET / HTTP/1.1\nHost: a\n\n",
+    } });
+}

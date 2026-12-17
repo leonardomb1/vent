@@ -107,3 +107,14 @@ test "trace.new: 32 lowercase hex digits, distinct per call" {
     for (a) |c| try std.testing.expect(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'));
     try std.testing.expect(!std.mem.eql(u8, &a, &b));
 }
+
+fn fuzzParent(_: void, input: []const u8) anyerror!void {
+    const p = parent(input) orelse return;
+    for (p.trace) |c| try std.testing.expect(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'));
+    try std.testing.expect(!std.mem.allEqual(u8, &p.trace, '0'));
+    try std.testing.expect(!std.mem.allEqual(u8, &p.span, 0));
+}
+
+test "fuzz: trace.parent takes only a well-formed traceparent" {
+    try std.testing.fuzz({}, fuzzParent, .{ .corpus = &.{ "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-x", "ff-" } });
+}

@@ -68,3 +68,16 @@ test "url.pairs: split, decode, skip empty parts" {
     try std.testing.expectEqualStrings("a b", ps[3].value);
     try std.testing.expect((try pairs(ar.allocator(), "a=%G0")) == null);
 }
+
+fn fuzzPairs(_: void, input: []const u8) anyerror!void {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const ps = try pairs(ar.allocator(), input) orelse return;
+    var total: usize = 0;
+    for (ps) |p| total += p.key.len + p.value.len;
+    try std.testing.expect(total <= input.len);
+}
+
+test "fuzz: url.pairs decodes within its input or refuses" {
+    try std.testing.fuzz({}, fuzzPairs, .{ .corpus = &.{ "a=1&b=%41%2b+c", "desde=1995-01-01&ate=", "%", "%zz", "=&&=x", "a=%C3%A9" } });
+}

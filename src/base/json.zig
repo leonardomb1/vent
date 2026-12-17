@@ -77,3 +77,16 @@ test "json.string: the output parses back to the input" {
     defer back.deinit();
     try std.testing.expectEqualStrings(in, back.value);
 }
+
+fn fuzzString(_: void, input: []const u8) anyerror!void {
+    var buf: [1 << 16]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    string(&w, input[0..@min(input.len, 8 << 10)]) catch return;
+    const back = try std.json.parseFromSlice([]const u8, std.testing.allocator, w.buffered(), .{});
+    defer back.deinit();
+    if (std.unicode.utf8ValidateSlice(input[0..@min(input.len, 8 << 10)])) try std.testing.expectEqualStrings(input[0..@min(input.len, 8 << 10)], back.value);
+}
+
+test "fuzz: json.string always writes one JSON string, the input itself when it is UTF-8" {
+    try std.testing.fuzz({}, fuzzString, .{ .corpus = &.{ "plain", "q\"uote\\back\nline\x00nul\x1f", "\xff\xfe bad \xc3", "✓ ok \u{10FFFF}" } });
+}

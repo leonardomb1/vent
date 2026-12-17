@@ -38,7 +38,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     unit_module.addOptions("build_options", opts);
-    const unit_tests = b.addTest(.{ .root_module = unit_module, .filters = filters });
+    const use_llvm = b.option(bool, "llvm", "Build the tests with LLVM, which `--fuzz` needs for its coverage") orelse false;
+    const unit_tests = b.addTest(.{ .root_module = unit_module, .filters = filters, .use_llvm = if (use_llvm) true else null });
     const run_unit_tests = b.addRunArtifact(unit_tests);
     run_unit_tests.setCwd(b.path("."));
 

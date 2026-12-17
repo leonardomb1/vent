@@ -487,3 +487,22 @@ test "x509.keyUsage: bits past the unused-bits count are refused, not read" {
     try std.testing.expectError(error.Malformed, keyUsage(&.{ 0x03, 0x02, 0x07, 0x81 }));
     try std.testing.expectError(error.Malformed, keyUsage(&.{ 0x03, 0x01, 0x03 }));
 }
+
+fn fuzzCert(_: void, input: []const u8) anyerror!void {
+    const p = parse(input) orelse return;
+    _ = usage(p) catch {};
+    _ = commonName(p);
+    _ = (Certificate{ .buffer = input, .index = 0 }).parse() catch return;
+}
+
+test "fuzz: x509.parse, usage and commonName read any bytes in bounds" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try std.testing.fuzz({}, fuzzCert, .{ .corpus = &.{
+        try pemFirst(a, "tests/tls/p256.crt"),
+        try pemFirst(a, "tests/tls/rsa.crt"),
+        try pemFirst(a, "tests/tls/clients/nc.crt"),
+        try pemFirst(a, "tests/tls/clients/int0.crt"),
+    } });
+}

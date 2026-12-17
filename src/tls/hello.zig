@@ -233,3 +233,11 @@ test "hello.parse: no input is read past its end, whatever is cut off" {
         if (parse(&buf)) |_| {} else |_| {}
     }
 }
+
+fn fuzzHello(_: void, input: []const u8) anyerror!void {
+    _ = parse(input) catch return;
+}
+
+test "fuzz: hello.parse reads any ClientHello body in bounds" {
+    try std.testing.fuzz({}, fuzzHello, .{ .corpus = &.{""} });
+}

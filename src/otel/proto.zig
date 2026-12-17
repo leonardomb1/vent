@@ -232,3 +232,23 @@ test "proto: a string that is not UTF-8 is written as UTF-8, its bad bytes repla
     try w.string(1, "ok ✓");
     try std.testing.expectEqualSlices(u8, "\x0a\x06ok ✓", w.buf.items);
 }
+
+fn fuzzUtf8(_: void, input: []const u8) anyerror!void {
+    var w = Writer{ .gpa = std.testing.allocator };
+    defer w.deinit();
+    try w.stringPresent(1, input);
+    var i: usize = 1;
+    var n: u64 = 0;
+    var shift: u6 = 0;
+    while (true) : (i += 1) {
+        n |= @as(u64, w.buf.items[i] & 0x7f) << shift;
+        if (w.buf.items[i] & 0x80 == 0) break;
+        shift += 7;
+    }
+    try std.testing.expectEqual(w.buf.items.len - i - 1, n);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(w.buf.items[i + 1 ..]));
+}
+
+test "fuzz: a protobuf string is valid UTF-8 of the length its header says" {
+    try std.testing.fuzz({}, fuzzUtf8, .{ .corpus = &.{ "ok", "\xff", "\xc3\xa9\xe2", "" } });
+}

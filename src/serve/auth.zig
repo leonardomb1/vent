@@ -230,3 +230,15 @@ test "auth.newKey: prefixed, URL-safe, distinct" {
     for (a[key_prefix.len..]) |ch| try std.testing.expect(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_');
     try std.testing.expect(!std.mem.eql(u8, &a, &b));
 }
+
+fn fuzzKeys(_: void, input: []const u8) anyerror!void {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    var why = Refusal{};
+    const callers = parse(ar.allocator(), input, "keys.txt", &why) catch return;
+    for (callers) |c| try std.testing.expect(validName(c.name));
+}
+
+test "fuzz: auth.parse takes a keys file or refuses it, never a bad name" {
+    try std.testing.fuzz({}, fuzzKeys, .{ .corpus = &.{ "ops 3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c *\nalice cert finance/*,hr/x\n# c\n", "a cert x\na cert y\n" } });
+}
