@@ -570,33 +570,50 @@ fn paramRefused(ep: *const catalog.Endpoint, msg: []const u8) ?[]const u8 {
     return if (ep.param(name) != null) name else null;
 }
 
-/// A kernel's message for the log: each param value of the run (`bound`, the
-/// JSON object the kernel was given) of 3 bytes or more becomes `…`, longest
-/// first, and so does all of the value of a param it refused (`refused`), after
-/// the message's "PARAM `<name>`:" head. Shorter values are left, as they also
-/// spell line numbers and words.
+/// A kernel's message for the log, with the run's param values (`bound`, the
+/// JSON object the kernel was given) taken out:
+///   - each value of 3 bytes or more becomes `…`, longest first, and so does a
+///     message's end that is the start of one (basalt cuts long messages short);
+///   - after the "PARAM `<name>`: `" of a value basalt refused (`refused`),
+///     everything up to its closing "` is not ", or to the end, becomes `…`, as
+///     basalt may cut it or show it rewritten (a URL loses its credentials).
+/// Shorter values are left, as they also spell line numbers and words.
 fn redact(a: std.mem.Allocator, msg: []const u8, bound: []const u8, refused: ?[]const u8) []const u8 {
-    const withheld = "(the kernel's message is withheld: the run's params could not be read back to keep them out of it)";
-    const v = std.json.parseFromSliceLeaky(std.json.Value, a, bound, .{}) catch return withheld;
-    if (v != .object) return withheld;
+    return redactOr(a, msg, bound, refused) catch "(the kernel's message is withheld: the run's params could not be read back to keep them out of it)";
+}
+
+fn redactOr(a: std.mem.Allocator, msg: []const u8, bound: []const u8, refused: ?[]const u8) ![]const u8 {
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, bound, .{});
+    if (v != .object) return error.NotParams;
     var values: std.ArrayList([]const u8) = .empty;
     var it = v.object.iterator();
     while (it.next()) |e| {
-        if (e.value_ptr.* != .string) continue;
-        const val = e.value_ptr.string;
-        const named = refused != null and std.mem.eql(u8, refused.?, e.key_ptr.*);
-        if (val.len == 0 or (val.len < 3 and !named)) continue;
-        values.append(a, val) catch return withheld;
+        if (e.value_ptr.* == .string and e.value_ptr.string.len >= 3) try values.append(a, e.value_ptr.string);
     }
     const vs = values.items;
-    for (1..vs.len) |i| {
+    for (0..vs.len) |i| {
         var j = i;
         while (j > 0 and vs[j - 1].len < vs[j].len) : (j -= 1) std.mem.swap([]const u8, &vs[j - 1], &vs[j]);
     }
-    const keep = if (refused) |r| "PARAM `".len + r.len + 2 else 0;
-    var tail = msg[@min(keep, msg.len)..];
-    for (values.items) |val| tail = std.mem.replaceOwned(u8, a, tail, val, "…") catch return withheld;
-    return std.mem.concat(a, u8, &.{ msg[0..@min(keep, msg.len)], tail }) catch withheld;
+    var head: []const u8 = "";
+    var rest = msg;
+    if (refused) |r| {
+        const open = try std.mem.concat(a, u8, &.{ "PARAM `", r, "`: `" });
+        if (std.mem.startsWith(u8, msg, open)) {
+            const close = std.mem.lastIndexOf(u8, msg, "` is not ");
+            head = try std.mem.concat(a, u8, &.{ open, "…" });
+            rest = if (close) |c| if (c >= open.len) msg[c..] else "" else "";
+        }
+    }
+    for (vs) |val| rest = try std.mem.replaceOwned(u8, a, rest, val, "…");
+    for (vs) |val| {
+        var k = @min(val.len - 1, rest.len);
+        while (k >= 3) : (k -= 1) if (std.mem.endsWith(u8, rest, val[0..k])) {
+            rest = try std.mem.concat(a, u8, &.{ rest[0 .. rest.len - k], "…" });
+            break;
+        };
+    }
+    return std.mem.concat(a, u8, &.{ head, rest });
 }
 
 /// The first 16 bytes of HMAC-SHA256(key, bound params), as hex.
@@ -677,6 +694,13 @@ test "handler.redact: the run's values leave the kernel's message, longest first
     try std.testing.expectEqualStrings("PARAM `at`: `…` is not a timestamp", redact(a, "PARAM `at`: `x` is not a timestamp", bound, "at"));
     try std.testing.expectEqualStrings("line 7: no row for … nor …", redact(a, "line 7: no row for alice nor alice-2", bound, null));
     try std.testing.expectEqualStrings("(the kernel's message is withheld: the run's params could not be read back to keep them out of it)", redact(a, "alice", "not json", null));
+    try std.testing.expectEqualStrings("boom", redact(a, "boom", "{}", null));
+    try std.testing.expectEqualStrings("boom at 7", redact(a, "boom at 7", "{\"n\":\"7\"}", null));
+    try std.testing.expectEqualStrings("one …", redact(a, "one alice", "{\"w\":\"alice\"}", null));
+    const with_url = "{\"at\":\"https://u:p@db.internal/x\"}";
+    try std.testing.expectEqualStrings("PARAM `at`: `…` is not a timestamp", redact(a, "PARAM `at`: `https://db.internal/x` is not a timestamp", with_url, "at"));
+    try std.testing.expectEqualStrings("PARAM `at`: `…", redact(a, "PARAM `at`: `https://db.int", with_url, "at"));
+    try std.testing.expectEqualStrings("cannot open /data/…", redact(a, "cannot open /data/secretvalu", "{\"f\":\"secretvalue-123\"}", null));
 }
 
 test "handler.paramsMac: HMAC-SHA256 under the server's key, so a value cannot be guessed back" {

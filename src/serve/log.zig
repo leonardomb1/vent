@@ -41,6 +41,7 @@ pub const Log = struct {
         defer self.mu.unlock();
         if (self.file != null) std.posix.close(self.fd);
         self.fd = fd;
+        self.cut = false;
         self.file = .{ .path = path, .max_size = max_size, .keep = keep, .size = @intCast(st.size) };
     }
 
@@ -58,13 +59,14 @@ pub const Log = struct {
         if (self.file == null) return;
         std.posix.close(self.fd);
         self.fd = std.posix.STDERR_FILENO;
+        self.cut = false;
         self.file = null;
     }
 
     fn reopenLocked(self: *Log) void {
         const f = &(self.file orelse return);
         const fd = openAppend(f.path) catch {
-            self.write("{\"level\":\"error\",\"msg\":\"the log file cannot be opened again; this one stays\"}\n");
+            _ = self.put("{\"level\":\"error\",\"msg\":\"the log file cannot be opened again; this one stays\"}\n");
             return;
         };
         const st = std.posix.fstat(fd) catch {
@@ -73,6 +75,7 @@ pub const Log = struct {
         };
         std.posix.close(self.fd);
         self.fd = fd;
+        self.cut = false;
         f.size = @intCast(st.size);
     }
 
@@ -100,7 +103,7 @@ pub const Log = struct {
     }
 
     fn rotateFailed(self: *Log) void {
-        self.write("{\"level\":\"error\",\"msg\":\"the log file cannot be rotated; writing on to it\"}\n");
+        _ = self.put("{\"level\":\"error\",\"msg\":\"the log file cannot be rotated; writing on to it\"}\n");
     }
 
     pub fn line(self: *Log, gpa: std.mem.Allocator, level: Level) Line {
@@ -116,20 +119,25 @@ pub const Log = struct {
     fn emit(self: *Log, bytes: []const u8) void {
         self.mu.lock();
         defer self.mu.unlock();
-        if (self.cut) {
-            if (self.writeAll("\n") != 1) return;
-            self.cut = false;
-        }
-        const n = self.writeAll(bytes);
-        if (n > 0 and n < bytes.len) self.cut = true;
+        const n = self.put(bytes);
         if (self.file) |*f| {
-            f.size += bytes.len;
+            f.size += n;
             if (f.max_size > 0 and f.size >= f.max_size) self.rotate();
         }
     }
 
-    fn write(self: *Log, bytes: []const u8) void {
-        _ = self.writeAll(bytes);
+    /// Writes one whole line, first ending a line a failed write left unended;
+    /// the bytes written. Under `mu`.
+    fn put(self: *Log, text: []const u8) usize {
+        var n: usize = 0;
+        if (self.cut) {
+            if (self.writeAll("\n") != 1) return 0;
+            self.cut = false;
+            n = 1;
+        }
+        const w = self.writeAll(text);
+        if (w > 0 and w < text.len) self.cut = true;
+        return n + w;
     }
 
     /// The bytes of `bytes` written before the first failure.
