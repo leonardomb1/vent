@@ -496,7 +496,7 @@ pub fn Server(comptime H: type) type {
                 self.gpa.destroy(t);
             };
             while (self.q.take(&self.stopping, self.entries)) |job| {
-                self.serveEntry(job.i, job.handshake, &conn, tconn);
+                self.serveEntry(job, &conn, tconn);
                 if (conn.body.capacity > self.cfg.max_body) {
                     conn.body.deinit(self.gpa);
                     conn.body = .empty;
@@ -504,10 +504,12 @@ pub fn Server(comptime H: type) type {
             }
         }
 
-        fn serveEntry(self: *Self, i: u32, handshake: bool, conn: *Conn, tconn: ?*tls.Conn) void {
+        fn serveEntry(self: *Self, job: Queue.Job, conn: *Conn, tconn: ?*tls.Conn) void {
+            const i = job.i;
+            const handshake = job.handshake;
             const e = &self.entries[i];
             const ip = e.ip;
-            defer self.q.done(i, ip);
+            defer self.q.done(job, ip);
             conn.begin(e.fd);
             if (tconn) |t| {
                 if (e.fresh) {
@@ -892,12 +894,13 @@ const Queue = struct {
     per_ip: u32 = std.math.maxInt(u32),
     gpa: std.mem.Allocator = undefined,
     busy: std.AutoHashMapUnmanaged(u128, Busy) = .empty,
-    /// Per entry: the next parked entry of its address, and whether a worker
-    /// that took it is counted against its address.
+    /// Per entry: the next parked entry of its address.
     park_next: []u32 = &.{},
-    counted: []bool = &.{},
 
-    const Job = struct { i: u32, handshake: bool };
+    /// A connection for a worker, and whether taking it counted against its
+    /// address: the worker's own to give back, never the slot's, which another
+    /// worker may take again before this one is done.
+    const Job = struct { i: u32, handshake: bool, counted: bool = false };
     const none = std.math.maxInt(u32);
     /// An address's workers, and its parked connections, those with a request
     /// to serve apart from those to handshake, which come out after them.
@@ -913,9 +916,6 @@ const Queue = struct {
         self.back.buf = try gpa.alloc(u32, cap);
         errdefer gpa.free(self.back.buf);
         self.park_next = try gpa.alloc(u32, cap);
-        errdefer gpa.free(self.park_next);
-        self.counted = try gpa.alloc(bool, cap);
-        @memset(self.counted, false);
         self.hs_slots = slots;
         self.per_ip = per_ip;
     }
@@ -925,29 +925,27 @@ const Queue = struct {
         gpa.free(self.fresh.buf);
         gpa.free(self.back.buf);
         gpa.free(self.park_next);
-        gpa.free(self.counted);
         self.busy.deinit(gpa);
         self.* = .{};
     }
 
-    /// Whether a worker may take entry `i` for its address; when not, it is
-    /// parked. Under `mu`.
-    fn admit(self: *Queue, entries: []const Entry, i: u32, fresh: bool) bool {
+    /// Whether a worker may take entry `i` for its address, and if so whether
+    /// that counts against it; null when it is parked instead. Under `mu`.
+    fn admit(self: *Queue, entries: []const Entry, i: u32, fresh: bool) ?bool {
         const e = &entries[i];
-        if (!e.limited) return true;
-        const gop = self.busy.getOrPut(self.gpa, e.ip) catch return true;
+        if (!e.limited) return false;
+        const gop = self.busy.getOrPut(self.gpa, e.ip) catch return false;
         if (!gop.found_existing) gop.value_ptr.* = .{};
         const b = gop.value_ptr;
         if (b.n < self.per_ip) {
             b.n += 1;
-            self.counted[i] = true;
             return true;
         }
         const l = if (fresh) &b.fresh else &b.ready;
         self.park_next[i] = none;
         if (l.tail == none) l.head = i else self.park_next[l.tail] = i;
         l.tail = i;
-        return false;
+        return null;
     }
 
     fn unpark(self: *Queue, l: *List) ?u32 {
@@ -958,13 +956,12 @@ const Queue = struct {
         return i;
     }
 
-    /// A worker is done with entry `i`, of address `ip`: when it counted, the
-    /// next of that address's parked connections goes back to its queue.
-    fn done(self: *Queue, i: u32, ip: u128) void {
+    /// A worker is done with `job`, of address `ip`: when taking it counted,
+    /// the next of that address's parked connections goes back to its queue.
+    fn done(self: *Queue, job: Job, ip: u128) void {
+        if (!job.counted) return;
         self.mu.lock();
         defer self.mu.unlock();
-        if (!self.counted[i]) return;
-        self.counted[i] = false;
         const b = self.busy.getPtr(ip) orelse return;
         b.n -|= 1;
         if (self.unpark(&b.ready)) |j| {
@@ -996,14 +993,14 @@ const Queue = struct {
             if (stopping.load(.acquire)) return null;
             while (self.ready.pop()) |i| {
                 _ = self.queued.fetchSub(1, .monotonic);
-                if (self.admit(entries, i, false)) return .{ .i = i, .handshake = false };
+                if (self.admit(entries, i, false)) |counted| return .{ .i = i, .handshake = false, .counted = counted };
             }
             while (self.hs_busy < self.hs_slots) {
                 const i = self.fresh.pop() orelse break;
                 _ = self.queued.fetchSub(1, .monotonic);
-                if (self.admit(entries, i, true)) {
+                if (self.admit(entries, i, true)) |counted| {
                     self.hs_busy += 1;
-                    return .{ .i = i, .handshake = true };
+                    return .{ .i = i, .handshake = true, .counted = counted };
                 }
             }
             self.cond.wait(&self.mu);
@@ -1187,16 +1184,22 @@ test "server.Queue: an address at its worker count waits behind the others, in o
     var entries = [_]Entry{ .{ .ip = 1, .limited = true }, .{ .ip = 1, .limited = true }, .{ .ip = 2, .limited = true }, .{ .ip = 1, .limited = true }, .{ .ip = 0, .limited = false } };
     var stop = std.atomic.Value(bool).init(false);
     for ([_]u32{ 0, 1, 3, 2, 4 }) |i| q.push(i, false);
-    try std.testing.expectEqual(@as(u32, 0), q.take(&stop, &entries).?.i);
-    try std.testing.expectEqual(@as(u32, 2), q.take(&stop, &entries).?.i);
-    try std.testing.expectEqual(@as(u32, 4), q.take(&stop, &entries).?.i);
-    q.done(4, 0);
-    q.done(0, 1);
-    try std.testing.expectEqual(@as(u32, 1), q.take(&stop, &entries).?.i);
-    q.done(1, 1);
-    try std.testing.expectEqual(@as(u32, 3), q.take(&stop, &entries).?.i);
-    q.done(3, 1);
-    q.done(2, 2);
+    const j0 = q.take(&stop, &entries).?;
+    try std.testing.expectEqual(@as(u32, 0), j0.i);
+    const j2 = q.take(&stop, &entries).?;
+    try std.testing.expectEqual(@as(u32, 2), j2.i);
+    const j4 = q.take(&stop, &entries).?;
+    try std.testing.expectEqual(@as(u32, 4), j4.i);
+    try std.testing.expect(!j4.counted);
+    q.done(j4, 0);
+    q.done(j0, 1);
+    const j1 = q.take(&stop, &entries).?;
+    try std.testing.expectEqual(@as(u32, 1), j1.i);
+    q.done(j1, 1);
+    const j3 = q.take(&stop, &entries).?;
+    try std.testing.expectEqual(@as(u32, 3), j3.i);
+    q.done(j3, 1);
+    q.done(j2, 2);
     try std.testing.expectEqual(@as(usize, 0), q.busy.count());
 }
 
@@ -1208,7 +1211,8 @@ test "server.Queue: an address's parked request goes before its parked handshake
     var entries = [_]Entry{ .{ .ip = 1, .limited = true }, .{ .ip = 1, .limited = true }, .{ .ip = 1, .limited = true } };
     var stop = std.atomic.Value(bool).init(false);
     q.push(0, false);
-    try std.testing.expectEqual(@as(u32, 0), q.take(&stop, &entries).?.i);
+    const j0 = q.take(&stop, &entries).?;
+    try std.testing.expectEqual(@as(u32, 0), j0.i);
     q.hs_slots = 1;
     q.push(1, true);
     q.push(2, false);
@@ -1220,6 +1224,22 @@ test "server.Queue: an address's parked request goes before its parked handshake
     _ = q.queued.fetchSub(2, .monotonic);
     q.mu.unlock();
     q.hs_slots = 0;
-    q.done(0, 1);
+    q.done(j0, 1);
     try std.testing.expectEqual(@as(u32, 2), q.take(&stop, &entries).?.i);
+}
+
+test "server.Queue: a slot taken again before the first worker is done counts each worker once" {
+    const gpa = std.testing.allocator;
+    var q = Queue{};
+    try q.init(gpa, 4, std.math.maxInt(usize), 4);
+    defer q.deinit(gpa);
+    var entries = [_]Entry{.{ .ip = 7, .limited = true }};
+    var stop = std.atomic.Value(bool).init(false);
+    q.push(0, false);
+    const first = q.take(&stop, &entries).?;
+    q.push(0, false);
+    const second = q.take(&stop, &entries).?;
+    q.done(first, 7);
+    q.done(second, 7);
+    try std.testing.expectEqual(@as(usize, 0), q.busy.count());
 }
