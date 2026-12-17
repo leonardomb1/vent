@@ -23,6 +23,12 @@
 //! kernel, and the kernel killed if the run has not stopped within the grace: a
 //! load basalt commits whole, so a cut one is not half written.
 //!
+//! The admin commands (admin.zig) act through `run`, `pause` and `resume`: a
+//! pause given so holds until `resume` or vent's next start, through reloads,
+//! and is dropped if the feed leaves the folder; `resume` lifts a timeout's halt
+//! too; `run` makes a feed due at once. `writeStatus` is what `vent cdc status`
+//! shows.
+//!
 //! `apply` hands a new set of feeds in: a feed whose file or modules changed
 //! starts afresh (its state reset, due at once, a new kernel); one whose hash
 //! stayed keeps its state and schedule, and moves to a new kernel only if its
@@ -35,6 +41,7 @@ const server = @import("../http/server.zig");
 const request = @import("../http/request.zig");
 const kernel = @import("../kernel/kernel.zig");
 const protocol = @import("../kernel/protocol.zig");
+const json = @import("../base/json.zig");
 const log = @import("../serve/log.zig");
 const metrics = @import("../serve/metrics.zig");
 const proto = @import("../otel/proto.zig");
@@ -89,10 +96,19 @@ const Feed = struct {
     rows: u64 = 0,
     loads_failed: u64 = 0,
     last_success_ms: i64 = 0,
+    /// Paused by an admin command, until `resume` or vent's next start.
+    cmd_paused: bool = false,
+    /// The last run: how it ended, when (wall clock), how long it took, and what
+    /// basalt said when it failed.
+    last_kind: ?state.Kind = null,
+    last_end_ms: i64 = 0,
+    last_took_ms: u64 = 0,
+    last_error: [256]u8 = undefined,
+    last_error_len: usize = 0,
 
     fn runnable(self: *const Feed) bool {
         const s = self.script orelse return false;
-        return !self.st.halted and !s.settings.paused;
+        return !self.st.halted and !s.settings.paused and !self.cmd_paused;
     }
 };
 
@@ -187,6 +203,7 @@ pub const Scheduler = struct {
                 if (!kept) if (f.script) |old| {
                     self.release(old);
                     f.script = null;
+                    f.cmd_paused = false;
                 };
                 if (!f.running and !f.runnable()) if (f.kernel) |k| {
                     try closing.append(self.gpa, k);
@@ -210,6 +227,80 @@ pub const Scheduler = struct {
         defer self.mu.unlock();
         self.rejected_newest = rejected_newest;
         self.last_sync_ms = std.time.milliTimestamp();
+    }
+
+    pub const Refusal = error{ NoSuchFeed, Paused, Halted, Running };
+
+    /// Makes feed `name` due at once.
+    pub fn run(self: *Scheduler, name: []const u8) Refusal!void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const f = self.find(name) orelse return error.NoSuchFeed;
+        if (f.running) return error.Running;
+        if (f.st.halted) return error.Halted;
+        if (!f.runnable()) return error.Paused;
+        f.due_ms = clock.ms();
+        self.cond.broadcast();
+    }
+
+    /// Pauses feed `name` until `resume` or vent's next start; a run in flight
+    /// goes on to its end.
+    pub fn pause(self: *Scheduler, name: []const u8) Refusal!void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const f = self.find(name) orelse return error.NoSuchFeed;
+        f.cmd_paused = true;
+    }
+
+    /// Lifts a pause given by command and a timeout's halt; the feed is due at
+    /// once. A `paused=true` header still holds.
+    pub fn @"resume"(self: *Scheduler, name: []const u8) Refusal!void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const f = self.find(name) orelse return error.NoSuchFeed;
+        f.cmd_paused = false;
+        f.st.halted = false;
+        f.due_ms = clock.ms();
+        self.cond.broadcast();
+    }
+
+    fn find(self: *Scheduler, name: []const u8) ?*Feed {
+        for (self.list.items) |f| if (f.script != null and std.mem.eql(u8, f.name, name)) return f;
+        return null;
+    }
+
+    /// Every feed in use and how it stands, as JSON: what `vent cdc status` reads.
+    pub fn writeStatus(self: *Scheduler, w: *std.Io.Writer) !void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const now = clock.ms();
+        try w.writeAll("{\"version\":");
+        if (self.commit_len > 0) try json.string(w, self.commit_buf[0..self.commit_len]) else try w.writeAll("null");
+        try w.print(",\"rejected_newest\":{},\"feeds\":[", .{self.rejected_newest});
+        var first = true;
+        for (self.list.items) |f| {
+            const s = f.script orelse continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            const st: []const u8 = if (f.running) "running" else if (f.st.halted) "halted" else if (f.cmd_paused) "paused_by_command" else if (s.settings.paused) "paused" else "waiting";
+            try w.writeAll("{\"name\":");
+            try json.string(w, f.name);
+            try w.print(",\"state\":\"{s}\",\"first_load\":{}", .{ st, f.st.first });
+            if (!f.running and f.runnable()) try w.print(",\"next_in_ms\":{d}", .{@max(f.due_ms - now, 0)});
+            if (f.last_kind) |k| {
+                try w.print(",\"last\":{{\"result\":\"{s}\",\"ended_ms\":{d},\"took_ms\":{d}", .{ @tagName(k), f.last_end_ms, f.last_took_ms });
+                if (f.last_error_len > 0) {
+                    try w.writeAll(",\"error\":");
+                    try json.string(w, f.last_error[0..f.last_error_len]);
+                }
+                try w.writeByte('}');
+            }
+            if (f.last_success_ms > 0) try w.print(",\"last_success_ms\":{d}", .{f.last_success_ms});
+            try w.print(",\"rows\":{d},\"failures_in_a_row\":{d},\"runs\":{{", .{ f.rows, f.st.failures });
+            for (std.enums.values(state.Kind), 0..) |k, i| try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", @tagName(k), f.runs.get(k) });
+            try w.print("}},\"every_ms\":{d},\"idle_ms\":{d},\"timeout_ms\":{d}}}", .{ s.settings.every_ms, s.settings.idle_ms, s.settings.timeout_ms });
+        }
+        try w.writeAll("]}");
     }
 
     /// Whether a feed or a run still holds a script from under the folder `dir`.
@@ -290,6 +381,16 @@ pub const Scheduler = struct {
                 f.loads_failed += ran.loads_failed;
                 f.last_success_ms = std.time.milliTimestamp();
             }
+            f.last_kind = kind;
+            f.last_end_ms = std.time.milliTimestamp();
+            f.last_took_ms = ms;
+            const why: []const u8 = switch (ran.outcome) {
+                .failed => |x| x.msg,
+                .timeout => "the run passed its timeout",
+                else => "",
+            };
+            f.last_error_len = @min(why.len, f.last_error.len);
+            @memcpy(f.last_error[0..f.last_error_len], why[0..f.last_error_len]);
             var wait_ms: u64 = 0;
             if (f.script) |cur| if (cur.hash == s.hash) {
                 const r = state.next(f.st, ran.outcome, s.settings);
@@ -499,8 +600,8 @@ pub const Scheduler = struct {
         for (self.list.items) |f| if (f.script != null) try w.print("cdc_last_success_timestamp_seconds{{feed=\"{s}\"}} {d}.{d:0>3}\n", .{ f.name, @divTrunc(f.last_success_ms, 1000), @as(u64, @intCast(@mod(f.last_success_ms, 1000))) });
         try head(w, "cdc_halted", "gauge", "Whether a feed halted after a run past its timeout, until its SQL changes");
         for (self.list.items) |f| if (f.script != null) try w.print("cdc_halted{{feed=\"{s}\"}} {d}\n", .{ f.name, @intFromBool(f.st.halted) });
-        try head(w, "cdc_paused", "gauge", "Whether a feed is paused by its header");
-        for (self.list.items) |f| if (f.script) |s| try w.print("cdc_paused{{feed=\"{s}\"}} {d}\n", .{ f.name, @intFromBool(s.settings.paused) });
+        try head(w, "cdc_paused", "gauge", "Whether a feed is paused, by its header or by a command");
+        for (self.list.items) |f| if (f.script) |s| try w.print("cdc_paused{{feed=\"{s}\"}} {d}\n", .{ f.name, @intFromBool(s.settings.paused or f.cmd_paused) });
         if (self.commit_len > 0) {
             try head(w, "cdc_version_info", "gauge", "The version of the feeds in use, as a label");
             try w.print("cdc_version_info{{commit=\"{s}\"}} 1\n", .{self.commit_buf[0..self.commit_len]});

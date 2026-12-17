@@ -52,6 +52,9 @@ const usage =
     \\                                  JSON HTTP API
     \\  vent cdc <folder> [options]     run every .sql file under <folder> as a feed,
     \\                                  on the schedule its `-- @cdc` line gives
+    \\  vent cdc status|run|pause|resume|reload [<feed>] [--admin ADDR] [--json]
+    \\                                  ask a running `vent cdc` on this host (its
+    \\                                  --admin-listen) how its feeds stand, or act
     \\  vent check http <folder> [--basalt PATH]
     \\                                  check the folder and list its endpoints
     \\  vent check cdc <folder> [--basalt PATH]
@@ -90,7 +93,7 @@ pub fn run(gpa: std.mem.Allocator) !u8 {
     const cmd = argv[1];
     const rest: []const []const u8 = @ptrCast(argv[2..]);
     if (std.mem.eql(u8, cmd, "http")) return httpCmd(gpa, rest, err);
-    if (std.mem.eql(u8, cmd, "cdc")) return cdc_cmd.run(gpa, rest, err);
+    if (std.mem.eql(u8, cmd, "cdc")) return cdc_cmd.run(gpa, rest, out, err);
     if (std.mem.eql(u8, cmd, "check")) return check(gpa, rest, out, err);
     if (std.mem.eql(u8, cmd, "key")) return key_cmd.run(gpa, rest, out, err);
     if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version")) {
@@ -674,7 +677,7 @@ fn takesScanCache(gpa: std.mem.Allocator, basalt: []const u8, bytes: usize) !boo
     return (try k.ask(arena.allocator(), "check", "SELECT 1 AS one;", null, 10_000)) != null;
 }
 
-fn loopback(addr: std.net.Address) bool {
+pub fn loopback(addr: std.net.Address) bool {
     return switch (addr.any.family) {
         std.posix.AF.INET => @as(*const [4]u8, @ptrCast(&addr.in.sa.addr))[0] == 127,
         std.posix.AF.INET6 => std.mem.eql(u8, &addr.in6.sa.addr, &(([_]u8{0} ** 15) ++ [_]u8{1})),

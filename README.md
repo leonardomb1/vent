@@ -353,6 +353,25 @@ $ vent cdc feeds/ --listen 0.0.0.0:9100 --secrets-dir /run/secrets
   `--github-token-file` (read before each request) or `GITHUB_TOKEN`; it is sent
   to the API's own origin only, never on the tarball's redirect.
   `--github-api` points at GitHub Enterprise.
+- **Admin commands.** `vent cdc status` lists each feed: its state, how its last
+  run ended and when, when it runs next, its rows and its last error. `vent cdc
+  run <feed>` runs one at once, `pause <feed>` stops scheduling it (until
+  `resume` or a restart: the `paused=true` header is the lasting switch),
+  `resume <feed>` undoes that and lifts a timeout's halt, and `reload` reads the
+  folder or the repository now. They talk to `--admin-listen` (127.0.0.1:9101,
+  `off` to close it), plain HTTP on loopback only, as whoever reaches it may
+  stop a feed: in Kubernetes, `kubectl exec <pod> -- vent cdc status`, or
+  `kubectl port-forward` and `--admin`. `status --json` gives the API's answer
+  (`GET /v1/feeds`) as it is.
+
+  ```console
+  $ vent cdc status
+  version 9dda01115a65eab9
+  FEED   STATE                 LAST     ENDED   NEXT    ROWS  ERROR
+  fails  waiting (first load)  failed   4s ago  in 25s  0     CAST: 'x0' is not an INT: ...
+  loads  waiting               loaded   0s ago  in 0s   15
+  slow   halted                timeout  3s ago  -       0     the run passed its timeout
+  ```
 - **One writer.** Two `vent cdc` on the same feeds would run each twice into its
   target, so keep one replica and replace it stopped first (Kubernetes'
   `strategy: Recreate`). SIGTERM cancels the runs in flight (basalt commits a load

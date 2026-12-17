@@ -255,3 +255,77 @@ test "cdc e2e: --listen answers /healthz, /readyz with the version in use, and /
     try std.testing.expect(std.mem.indexOf(u8, m, "cdc_commit_rejected 0\n") != null);
     try std.testing.expect(std.mem.startsWith(u8, try get(port, a, "/nope"), "HTTP/1.1 404"));
 }
+
+/// Sends `method path` with no body to the admin listener; the status and body.
+fn call(port: u16, a: std.mem.Allocator, method: []const u8, path: []const u8) !struct { status: u16, body: []const u8 } {
+    const s = try std.net.tcpConnectToAddress(try std.net.Address.parseIp("127.0.0.1", port));
+    defer s.close();
+    try s.writeAll(try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{ method, path }));
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [16 << 10]u8 = undefined;
+    while (true) {
+        const n = try posix.read(s.handle, &buf);
+        if (n == 0) break;
+        try out.appendSlice(a, buf[0..n]);
+    }
+    const all = out.items;
+    const end = std.mem.indexOf(u8, all, "\r\n\r\n") orelse return error.NoHead;
+    return .{ .status = try std.fmt.parseInt(u16, all[9..12], 10), .body = all[end + 4 ..] };
+}
+
+test "cdc e2e: the admin API shows the feeds, pauses, resumes, runs, lifts a halt and asks for a reload" {
+    const r = try Rig.start(std.testing.allocator, &.{
+        .{ "feeds/a.sql", "-- @cdc every=50ms\nLOAD INTO 'out/a.csv' REPLACE AS SELECT 1 AS x;" },
+        .{ "feeds/slow.sql", "-- @cdc every=50ms timeout=300ms\nLOAD INTO 'out/s.csv' REPLACE AS " ++ slow_query ++ ";" },
+    });
+    defer r.stop();
+    var reload = std.atomic.Value(bool).init(false);
+    var adm = vent.cdc_admin.Admin{ .gpa = std.testing.allocator, .sched = &r.sched, .reload = &reload };
+    const listener = try vent.server.Listener.open(try std.net.Address.parseIp("127.0.0.1", 0));
+    var srv = vent.server.Server(vent.cdc_admin.Admin){ .gpa = std.testing.allocator, .listener = listener, .cfg = .{ .workers = 2, .max_connections = 16 }, .handler = &adm };
+    try srv.start();
+    defer {
+        srv.stop();
+        srv.wait();
+        listener.close();
+    }
+    const port = listener.address.getPort();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+
+    try r.waitRuns("a", .loaded, 2, 10_000);
+    const st = try call(port, a, "GET", "/v1/feeds");
+    try std.testing.expectEqual(@as(u16, 200), st.status);
+    try std.testing.expect(std.mem.indexOf(u8, st.body, "{\"name\":\"a\",\"state\":\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, st.body, "\"version\":\"v1\"") != null);
+
+    try std.testing.expectEqual(@as(u16, 202), (try call(port, a, "POST", "/v1/feeds/a/pause")).status);
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+    const paused_at = r.runs("a", .loaded);
+    std.Thread.sleep(300 * std.time.ns_per_ms);
+    try std.testing.expectEqual(paused_at, r.runs("a", .loaded));
+    try std.testing.expect(std.mem.indexOf(u8, (try call(port, a, "GET", "/v1/feeds")).body, "{\"name\":\"a\",\"state\":\"paused_by_command\"") != null);
+    const refused = try call(port, a, "POST", "/v1/feeds/a/run");
+    try std.testing.expectEqual(@as(u16, 409), refused.status);
+    try std.testing.expect(std.mem.indexOf(u8, refused.body, "vent cdc resume") != null);
+    try std.testing.expectEqual(@as(u16, 202), (try call(port, a, "POST", "/v1/feeds/a/resume")).status);
+    try r.waitRuns("a", .loaded, paused_at + 2, 10_000);
+
+    try r.waitRuns("slow", .timeout, 1, 10_000);
+    var waited: u64 = 0;
+    while (!r.halted("slow")) : (waited += 20) {
+        if (waited > 10_000) return error.TestTimedOut;
+        std.Thread.sleep(20 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(u16, 409), (try call(port, a, "POST", "/v1/feeds/slow/run")).status);
+    try std.testing.expectEqual(@as(u16, 202), (try call(port, a, "POST", "/v1/feeds/slow/resume")).status);
+    try r.waitRuns("slow", .timeout, 2, 10_000);
+
+    try std.testing.expectEqual(@as(u16, 202), (try call(port, a, "POST", "/v1/feeds/a/run")).status);
+    try std.testing.expectEqual(@as(u16, 202), (try call(port, a, "POST", "/v1/reload")).status);
+    try std.testing.expect(reload.load(.acquire));
+    try std.testing.expectEqual(@as(u16, 404), (try call(port, a, "POST", "/v1/feeds/nope/run")).status);
+    try std.testing.expectEqual(@as(u16, 405), (try call(port, a, "GET", "/v1/feeds/a/run")).status);
+    try std.testing.expectEqual(@as(u16, 405), (try call(port, a, "POST", "/v1/feeds")).status);
+}

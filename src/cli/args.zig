@@ -52,6 +52,7 @@ pub const Http = struct {
 pub const Cdc = struct {
     dir: ?[]const u8 = null,
     listen: []const u8 = "127.0.0.1:9100",
+    admin_listen: []const u8 = "127.0.0.1:9101",
     basalt: ?[]const u8 = null,
     kernel_threads: ?u32 = null,
     poll_slots: usize = 4,
@@ -140,6 +141,7 @@ pub const specs = [_]Spec{
 /// `vent cdc`'s own flags, then the common ones.
 pub const cdc_specs = [_]Spec{
     .{ .flag = "--listen", .field = "listen", .kind = .text, .what = "the address and port of /healthz, /readyz and /metrics, in plain HTTP, such as 0.0.0.0:9100" },
+    .{ .flag = "--admin-listen", .field = "admin_listen", .kind = .text, .what = "the loopback address and port of the admin commands (`vent cdc status` ...), such as 127.0.0.1:9101 (the default), or off" },
     .{ .flag = "--kernel-threads", .field = "kernel_threads", .kind = .count, .what = "the threads each feed's kernel runs on, a number from 1 (1 when not given)" },
     .{ .flag = "--poll-slots", .field = "poll_slots", .kind = .count, .what = "the feeds run at once past their first load, a number from 1" },
     .{ .flag = "--heavy-slots", .field = "heavy_slots", .kind = .count, .what = "the feeds run at once on their first load, a number from 1" },
