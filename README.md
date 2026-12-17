@@ -7,7 +7,8 @@ kernel sees it, and answers in JSON. One static binary, no dependencies, written
 in Zig.
 
 Clients never send SQL. The operator writes the SQL files; clients call them by
-name and pass their `PARAM`s.
+name and pass their `PARAM`s. vent speaks HTTPS itself, TLS 1.3 with hybrid
+post-quantum key exchange first.
 
 ## Quick start
 
@@ -32,6 +33,13 @@ $ curl 'http://127.0.0.1:8080/v1/q/finance/revenue?desde=1995-01-01'
  "trace_id":"4bf92f3577b34da6a3ce929d0e0e4736"}
 $ curl -X POST -H 'Content-Type: application/json' \
        -d '{"params":{"desde":"1995-01-01"}}' http://127.0.0.1:8080/v1/q/finance/revenue
+```
+
+Over HTTPS, on any address:
+
+```console
+$ vent serve queries/ --listen 0.0.0.0:8443 --tls-cert fullchain.pem --tls-key key.pem
+$ curl 'https://api.example.com:8443/v1/q/finance/revenue?desde=1995-01-01'
 ```
 
 `vent check queries/` loads the folder as `serve` would and lists what it would
@@ -96,11 +104,38 @@ name files, hosts and tables the caller has no business seeing.
   run in its kernel; a kernel that does not stop in time is killed. A kernel that
   dies, while busy or idle, is replaced.
 - **Caching.** `--cache-ttl 60s` keeps each answer for that long, keyed by the
-  endpoint and its params, within `--cache-size`. `--scan-cache 2GiB` (a basalt
-  newer than 0.17.1) has each kernel keep the files it read in memory, validated
-  against the file's version on every read, so any params are served from memory.
+  endpoint and its params, within `--cache-size`. `--scan-cache 2GiB` (basalt
+  0.17.2 or newer) has each kernel keep the files it read in memory, validated
+  against the file's version on every read, so any params are served from memory:
+  on TPC-H sf1 `lineitem`, a date-range revenue query goes from 25 ms to 5 ms after
+  its first run. Each kernel holds its own cache, so size it per kernel.
 - **Logs.** One JSON line per request on stderr: trace id, endpoint, status, rows,
   bytes, milliseconds. Param values are never logged.
+
+## HTTPS
+
+vent's TLS is its own, written on Zig's standard crypto, with no dependency:
+
+- **TLS 1.3 only.** A full handshake every time: no session tickets, so no
+  resumption and no 0-RTT data to replay.
+- **Key exchange, hybrid post-quantum first:** X25519MLKEM768, SecP256r1MLKEM768,
+  SecP384r1MLKEM1024, then X25519, P-256, P-384. A hybrid holds while either of its
+  halves does, so traffic recorded today stays sealed against a future quantum
+  computer. A client that lists a hybrid group but sent no share for it is asked
+  for one (HelloRetryRequest) rather than settled with a classical share.
+  `--tls-pq-only` refuses clients with no hybrid group.
+- **Suites:** AES-256-GCM, ChaCha20-Poly1305, AES-128-GCM, in that order.
+- **Certificates:** ECDSA P-256 or P-384, or Ed25519, as PEM (PKCS#8 or SEC1 keys);
+  RSA and encrypted keys are refused at start, as is a key that is not the
+  certificate's and a certificate that is not valid now. Let's Encrypt issues
+  ECDSA certificates (`--key-type ecdsa` in certbot).
+- **Renewal:** `kill -HUP` reloads the certificate and key; a file that no longer
+  loads keeps the one in use, and the log says why.
+- **Logs:** each request line carries `tls_group` and `tls_suite`, so how much
+  traffic is post-quantum shows in the logs.
+
+Post-quantum signatures (ML-DSA certificates) are not served yet: browsers and
+public CAs do not take them yet.
 
 ## Security
 
@@ -109,11 +144,14 @@ name files, hosts and tables the caller has no business seeing.
   Content-Lengths, any Transfer-Encoding and a missing Host are refused, so no
   proxy in front reads a request differently. Heads, bodies and slow clients are
   bounded.
-- Plain HTTP is served on loopback only (`127.0.0.1`, `::1`). Until vent speaks TLS
-  itself, reach it from elsewhere through a TLS proxy on the same host.
+- Plain HTTP is served on loopback only (`127.0.0.1`, `::1`); every other address
+  takes HTTPS.
+- The TLS record layer refuses what RFC 8446 forbids at each step (a plaintext
+  record after the keys, a handshake message across a key change, an oversized
+  record, a run of empty records) with the matching alert.
 
-Planned: TLS 1.3 with hybrid post-quantum key exchange (X25519MLKEM768), API keys
-and mutual TLS, and OpenTelemetry traces and Prometheus metrics.
+Planned: API keys and mutual TLS, and OpenTelemetry traces and Prometheus
+metrics.
 
 ## Development
 
@@ -126,7 +164,13 @@ zig build test-unit           # unit tests beside the code
 zig build test-e2e            # tests/e2e against basalt kernels
 zig build test                # both
 zig fmt --check src tests build.zig
+tests/interop/run.sh          # TLS against OpenSSL 3.5+ s_client and curl
 ```
+
+The interop script runs every certificate type, group and suite against OpenSSL,
+with the HelloRetryRequest, `--tls-pq-only`, the TLS 1.2 and ALPN refusals and a
+KeyUpdate. The TLS key schedule and record layer are checked against RFC 8448's
+traces in the unit tests.
 
 How changes are named and releases numbered: [CONTRIBUTING.md](CONTRIBUTING.md).
 

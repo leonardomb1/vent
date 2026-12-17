@@ -1,9 +1,13 @@
 //! The commands: `serve` answers HTTP for a folder of SQL files, `check` loads the
 //! folder as `serve` would and lists what it would serve, `version` and `help`.
 //!
-//! `serve` refuses to start rather than serve a folder with a broken file in it,
-//! and serves plain HTTP on loopback only (127.0.0.1, ::1): until vent speaks
-//! TLS itself, another address must be reached through a TLS proxy on the host.
+//! `serve` refuses to start rather than serve a folder with a broken file in it.
+//! With `--tls-cert` and `--tls-key` it serves HTTPS (TLS 1.3, hybrid
+//! post-quantum key exchange first) on any address; without them, plain HTTP on
+//! loopback only (127.0.0.1, ::1), so no request or answer crosses a network in
+//! the clear. SIGHUP reloads the certificate and key from the same files: a
+//! renewed certificate is served without a restart, and a file that no longer
+//! loads keeps the one in use (the log says why).
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -15,6 +19,8 @@ const cache = @import("../serve/cache.zig");
 const log = @import("../serve/log.zig");
 const server = @import("../http/server.zig");
 const kernel = @import("../kernel/kernel.zig");
+const tls = @import("../tls/server.zig");
+const identity = @import("../tls/identity.zig");
 
 const usage =
     \\vent: an HTTP JSON API over a folder of basalt SQL files
@@ -71,9 +77,14 @@ fn help(w: *std.Io.Writer) !void {
 }
 
 var stop_requested = std.atomic.Value(bool).init(false);
+var reload_requested = std.atomic.Value(bool).init(false);
 
 fn onStop(_: i32) callconv(.c) void {
     stop_requested.store(true, .release);
+}
+
+fn onReload(_: i32) callconv(.c) void {
+    reload_requested.store(true, .release);
 }
 
 fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) !u8 {
@@ -87,17 +98,45 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         try err.print("error: --listen takes an address and port, such as 127.0.0.1:8080 or [::1]:8080, not `{s}`\n", .{opts.listen});
         return 2;
     };
-    if (!loopback(addr)) {
-        try err.print("error: --listen {s}: plain HTTP is served on loopback only (127.0.0.1, ::1); reach other addresses through a TLS proxy on this host\n", .{opts.listen});
+    if ((opts.tls_cert == null) != (opts.tls_key == null)) {
+        try err.writeAll("error: HTTPS takes both --tls-cert and --tls-key\n");
+        return 2;
+    }
+    if (opts.tls_cert == null and opts.tls_pq_only) {
+        try err.writeAll("error: --tls-pq-only needs HTTPS: give --tls-cert and --tls-key\n");
+        return 2;
+    }
+    if (opts.tls_cert == null and !loopback(addr)) {
+        try err.print("error: --listen {s}: plain HTTP is served on loopback only (127.0.0.1, ::1); give --tls-cert and --tls-key to serve HTTPS on other addresses\n", .{opts.listen});
         return 2;
     }
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const basalt = try findBasalt(arena.allocator(), opts.basalt, err) orelse return 2;
 
+    var idents: std.ArrayList(*identity.Identity) = .empty;
+    defer {
+        for (idents.items) |id| {
+            id.deinit();
+            gpa.destroy(id);
+        }
+        idents.deinit(gpa);
+    }
+    var tls_cfg: tls.Config = undefined;
+    if (opts.tls_cert) |cert| {
+        var why = identity.Refusal{};
+        const id = loadIdentity(gpa, cert, opts.tls_key.?, &why) catch |e| {
+            if (e == error.Refused) try err.print("error: {s}\n", .{why.msg}) else try err.print("error: cannot load the TLS identity: {s}\n", .{@errorName(e)});
+            return 2;
+        };
+        try idents.append(gpa, id);
+        tls_cfg = .init(id, opts.tls_pq_only);
+    }
+    const https = idents.items.len > 0;
+
     if (opts.scan_cache) |b| {
         if (!try takesScanCache(gpa, basalt, b)) {
-            try err.print("error: --scan-cache: `{s}` does not take it (a basalt newer than 0.17.1 does); upgrade basalt or drop --scan-cache\n", .{basalt});
+            try err.print("error: --scan-cache: `{s}` does not take it (basalt 0.17.2 and newer do); upgrade basalt or drop --scan-cache\n", .{basalt});
             return 2;
         }
     }
@@ -157,26 +196,31 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     var srv = server.Server(handler.App){
         .gpa = gpa,
         .listener = listener,
-        .cfg = .{ .workers = opts.connections, .max_body = opts.max_body },
+        .cfg = .{ .workers = opts.connections, .max_body = opts.max_body, .tls = if (https) &tls_cfg else null },
         .handler = &app,
     };
 
     const act = std.posix.Sigaction{ .handler = .{ .handler = onStop }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
     std.posix.sigaction(std.posix.SIG.TERM, &act, null);
+    const hup = std.posix.Sigaction{ .handler = .{ .handler = onReload }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(std.posix.SIG.HUP, &hup, null);
 
     try srv.start();
     var started = lg.line(gpa, .info);
     var abuf: [64]u8 = undefined;
     _ = started.str("msg", "listening").str("address", std.fmt.bufPrint(&abuf, "{f}", .{listener.address}) catch opts.listen)
         .str("folder", cat.root).int("endpoints", cat.endpoints.len).str("basalt", basalt)
-        .int("max_kernels", max_total).str("isolation", @tagName(opts.isolation)).int("cache_ttl_ms", opts.cache_ttl_ms);
+        .int("max_kernels", max_total).str("isolation", @tagName(opts.isolation)).int("cache_ttl_ms", opts.cache_ttl_ms)
+        .str("scheme", if (https) "https" else "http");
+    if (https) _ = started.flag("tls_pq_only", opts.tls_pq_only).str("tls_signature", @tagName(idents.items[0].scheme)).int("tls_cert_not_after", idents.items[0].not_after);
     started.done();
 
     var last_reap = std.time.milliTimestamp();
     while (!stop_requested.load(.acquire)) {
         std.Thread.sleep(100 * std.time.ns_per_ms);
         const now = std.time.milliTimestamp();
+        if (reload_requested.swap(false, .acq_rel) and https) reload(gpa, &opts, &tls_cfg, &idents, &lg);
         if (now - last_reap >= 1000) {
             pools.reap(now);
             last_reap = now;
@@ -188,6 +232,34 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     srv.stop();
     srv.wait();
     return 0;
+}
+
+fn loadIdentity(gpa: std.mem.Allocator, cert: []const u8, key: []const u8, why: *identity.Refusal) !*identity.Identity {
+    const id = try gpa.create(identity.Identity);
+    errdefer gpa.destroy(id);
+    id.* = try identity.load(gpa, cert, key, why);
+    return id;
+}
+
+/// Loads the certificate and key again and serves them from the next handshake;
+/// the identity they replace stays alive for the handshakes still using it.
+fn reload(gpa: std.mem.Allocator, opts: *const args_mod.Serve, cfg: *tls.Config, idents: *std.ArrayList(*identity.Identity), lg: *log.Log) void {
+    var why = identity.Refusal{};
+    const id = loadIdentity(gpa, opts.tls_cert.?, opts.tls_key.?, &why) catch |e| {
+        var l = lg.line(gpa, .@"error");
+        _ = l.str("msg", "tls identity not reloaded; the one in use stays").str("error", if (e == error.Refused) why.msg else @errorName(e));
+        l.done();
+        return;
+    };
+    idents.append(gpa, id) catch {
+        id.deinit();
+        gpa.destroy(id);
+        return;
+    };
+    cfg.identity.store(id, .release);
+    var l = lg.line(gpa, .info);
+    _ = l.str("msg", "tls identity reloaded").str("tls_signature", @tagName(id.scheme)).int("tls_cert_not_after", id.not_after);
+    l.done();
 }
 
 fn check(gpa: std.mem.Allocator, rest: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {

@@ -1,7 +1,7 @@
 //! End to end: vent serving tests/e2e/queries over real `basalt kernel`
 //! processes (the binary `VENT_BASALT` names, else `basalt` on the PATH), asked
-//! by a plain HTTP client over loopback. Each test starts its own server on a
-//! free port, with its log sent to /dev/null.
+//! by a plain HTTP client over loopback, or over HTTPS by Zig std's TLS client.
+//! Each test starts its own server on a free port, with its log sent to /dev/null.
 
 const std = @import("std");
 const vent = @import("vent");
@@ -16,6 +16,11 @@ const Opts = struct {
     max_total: usize = 4,
     isolation: vent.pool.Isolation = .query,
     max_rows: u64 = 100_000,
+    tls: bool = false,
+    head_timeout_ms: u32 = 10_000,
+    scan_cache: ?u64 = null,
+    /// Where the log goes; /dev/null when null.
+    log_fd: ?posix.fd_t = null,
 };
 
 const Harness = struct {
@@ -29,6 +34,8 @@ const Harness = struct {
     srv: vent.server.Server(vent.handler.App),
     dirs: [][]const u8,
     port: u16,
+    ident: ?vent.tls_identity.Identity = null,
+    tls_cfg: vent.tls_server.Config = undefined,
 
     fn start(gpa: std.mem.Allocator, opts: Opts) !*Harness {
         const h = try gpa.create(Harness);
@@ -48,9 +55,10 @@ const Harness = struct {
             .idle_ms = 60_000,
             .isolation = opts.isolation,
             .basalt = h.basalt,
+            .scan_cache = opts.scan_cache,
         }, h.dirs);
         h.cache = vent.cache.Cache.init(gpa, opts.cache_ttl_ms, 8 << 20);
-        h.log = .{ .fd = try posix.open("/dev/null", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0) };
+        h.log = .{ .fd = if (opts.log_fd) |fd| try posix.dup(fd) else try posix.open("/dev/null", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0) };
         h.app = .{
             .gpa = gpa,
             .cat = &h.cat,
@@ -59,9 +67,20 @@ const Harness = struct {
             .cfg = .{ .timeout_ms = opts.timeout_ms, .cancel_grace_ms = 3000, .max_rows = opts.max_rows },
             .log = &h.log,
         };
+        h.ident = null;
+        if (opts.tls) {
+            var why = vent.tls_identity.Refusal{};
+            h.ident = try vent.tls_identity.load(gpa, "tests/tls/p256.crt", "tests/tls/p256.key", &why);
+            h.tls_cfg = .init(&h.ident.?, false);
+        }
         const listener = try vent.server.Listener.open(try std.net.Address.parseIp("127.0.0.1", 0));
         h.port = listener.address.getPort();
-        h.srv = .{ .gpa = gpa, .listener = listener, .cfg = .{ .workers = 8, .idle_timeout_ms = 2000 }, .handler = &h.app };
+        h.srv = .{ .gpa = gpa, .listener = listener, .cfg = .{
+            .workers = 8,
+            .idle_timeout_ms = 2000,
+            .head_timeout_ms = opts.head_timeout_ms,
+            .tls = if (opts.tls) &h.tls_cfg else null,
+        }, .handler = &h.app };
         try h.srv.start();
         return h;
     }
@@ -72,6 +91,7 @@ const Harness = struct {
         h.srv.listener.close();
         h.pools.deinit();
         h.cache.deinit();
+        if (h.ident) |*id| id.deinit();
         posix.close(h.log.fd);
         h.gpa.free(h.dirs);
         h.cat.deinit();
@@ -368,4 +388,108 @@ test "e2e: HTTP refusals, routes, and pipelined requests" {
     const both = try h.exchange(a, "GET /healthz HTTP/1.1\r\nHost: t\r\n\r\nGET /v1/q/hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
     const second = std.mem.indexOf(u8, both[10..], "HTTP/1.1 200 OK") orelse return error.SecondMissing;
     try std.testing.expect(std.mem.indexOf(u8, both[10 + second ..], "\"name\":\"vent\"") != null);
+}
+
+/// Sends `request` over HTTPS with Zig std's TLS client, which offers
+/// X25519MLKEM768 first, and reads the answer to the server's close.
+fn httpsExchange(h: *Harness, a: std.mem.Allocator, request: []const u8) !Reply {
+    const stream = try std.net.tcpConnectToAddress(try std.net.Address.parseIp("127.0.0.1", h.port));
+    defer stream.close();
+    const Tls = std.crypto.tls.Client;
+    const bufs = try a.alloc(u8, 4 * Tls.min_buffer_len);
+    var sr = stream.reader(bufs[0..Tls.min_buffer_len]);
+    var sw = stream.writer(bufs[Tls.min_buffer_len .. 2 * Tls.min_buffer_len]);
+    var client = try Tls.init(sr.interface(), &sw.interface, .{
+        .host = .no_verification,
+        .ca = .no_verification,
+        .read_buffer = bufs[2 * Tls.min_buffer_len .. 3 * Tls.min_buffer_len],
+        .write_buffer = bufs[3 * Tls.min_buffer_len ..],
+    });
+    try client.writer.writeAll(request);
+    try client.writer.flush();
+    try sw.interface.flush();
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = client.reader.readSliceShort(&buf) catch break;
+        if (n == 0) break;
+        try out.appendSlice(a, buf[0..n]);
+    }
+    return Reply.parse(out.items);
+}
+
+test "e2e: HTTPS answers the revenue endpoint over a hybrid post-quantum handshake" {
+    const h = try Harness.start(std.testing.allocator, .{ .tls = true });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    for (0..3) |_| {
+        const r = try httpsExchange(h, a, "GET /v1/q/finance/revenue?desde=1995-01-01 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expectEqualStrings(revenue_1995, try r.rows());
+    }
+    const body = "{\"params\":{\"desde\":\"1995-06-01\",\"ate\":\"1995-06-30\"}}";
+    const p = try httpsExchange(h, a, try std.fmt.allocPrint(a, "POST /v1/q/finance/revenue HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }));
+    try std.testing.expectEqualStrings("{\"l_shipmode\":\"AIR\",\"revenue\":\"200.00\",\"n\":1}", try p.rows());
+}
+
+test "e2e: mutated, cut and garbage handshakes never take the HTTPS server down" {
+    const h = try Harness.start(std.testing.allocator, .{ .tls = true, .head_timeout_ms = 1500 });
+    defer h.stop();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var ch_buf: [vent.tls_rfc8448.client_hello.len / 2]u8 = undefined;
+    const ch = try std.fmt.hexToBytes(&ch_buf, vent.tls_rfc8448.client_hello);
+    var record: std.ArrayList(u8) = .empty;
+    try record.appendSlice(a, &.{ 0x16, 0x03, 0x01, @intCast(ch.len >> 8), @intCast(ch.len & 0xff) });
+    try record.appendSlice(a, ch);
+    var prng = std.Random.DefaultPrng.init(0x7e57);
+    const rnd = prng.random();
+    var buf: [1024]u8 = undefined;
+    for (0..300) |i| {
+        const m = try a.dupe(u8, record.items);
+        var send: []const u8 = m;
+        switch (i % 3) {
+            0 => for (0..rnd.uintLessThan(usize, 8) + 1) |_| {
+                m[rnd.uintLessThan(usize, m.len)] = rnd.int(u8);
+            },
+            1 => send = m[0..rnd.uintLessThan(usize, m.len)],
+            else => rnd.bytes(m),
+        }
+        const s = try std.net.tcpConnectToAddress(try std.net.Address.parseIp("127.0.0.1", h.port));
+        defer s.close();
+        const tv = posix.timeval{ .sec = 5, .usec = 0 };
+        try posix.setsockopt(s.handle, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv));
+        s.writeAll(send) catch continue;
+        posix.shutdown(s.handle, .send) catch {};
+        while (true) {
+            const n = posix.read(s.handle, &buf) catch break;
+            if (n == 0) break;
+        }
+    }
+    const r = try httpsExchange(h, a, "GET /healthz HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    try std.testing.expectEqualStrings("{\"ok\":true}", r.body);
+}
+
+test "e2e: the basalt scan cache serves repeats from memory, any params, same rows" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const logf = try tmp.dir.createFile("log", .{ .read = true });
+    defer logf.close();
+    const h = try Harness.start(std.testing.allocator, .{ .scan_cache = 64 << 20, .per_endpoint = 1, .log_fd = logf.handle });
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const first = try h.get(a, "/v1/q/finance/revenue?desde=1995-01-01");
+    try std.testing.expectEqualStrings(revenue_1995, try first.rows());
+    const narrow = try h.get(a, "/v1/q/finance/revenue?desde=1995-06-01&ate=1995-06-30");
+    try std.testing.expectEqualStrings("{\"l_shipmode\":\"AIR\",\"revenue\":\"200.00\",\"n\":1}", try narrow.rows());
+    const again = try h.get(a, "/v1/q/finance/revenue?desde=1995-01-01");
+    try std.testing.expectEqualStrings(revenue_1995, try again.rows());
+    h.stop();
+    const text = try tmp.dir.readFileAlloc(a, "log", 1 << 20);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"scan_misses\":1"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "\"scan_hits\":1"));
 }

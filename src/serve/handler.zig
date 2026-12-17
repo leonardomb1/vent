@@ -20,6 +20,7 @@
 
 const std = @import("std");
 const server = @import("../http/server.zig");
+const tls = @import("../tls/server.zig");
 const request = @import("../http/request.zig");
 const url = @import("../http/url.zig");
 const json = @import("../base/json.zig");
@@ -79,6 +80,17 @@ pub const App = struct {
         if (acc.endpoint.len > 0) _ = l.str("endpoint", acc.endpoint).int("rows", acc.rows).flag("cached", acc.cached);
         if (acc.pid != 0) _ = l.int("kernel_pid", @intCast(acc.pid));
         if (acc.scan) |s| _ = l.int("scan_hits", s.hits).int("scan_misses", s.misses).int("scan_bytes", s.bytes);
+        if (ex.tlsInfo()) |t| _ = l.str("tls_group", t.group).str("tls_suite", t.suite);
+        l.done();
+    }
+
+    /// Logs a failed TLS handshake: what vent or the client said, and how far it got.
+    pub fn tlsFailed(self: *App, t: *tls.Conn, e: anyerror) void {
+        var l = self.log.line(self.gpa, .info);
+        _ = l.str("msg", "tls handshake failed").str("error", @errorName(e));
+        if (t.sent_alert) |a| _ = l.str("sent_alert", @tagName(a));
+        if (t.peer_alert) |a| _ = l.int("peer_alert", a);
+        if (t.group) |g| _ = l.str("tls_group", g.name());
         l.done();
     }
 

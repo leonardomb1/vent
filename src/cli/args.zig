@@ -1,6 +1,6 @@
 //! The flags of `vent serve` and `vent check`. Each takes `--flag value` or
-//! `--flag=value`; a bad value is refused with what the flag takes, and the
-//! command exits 2.
+//! `--flag=value`, but a switch (`--tls-pq-only`) takes no value; a bad value is
+//! refused with what the flag takes, and the command exits 2.
 
 const std = @import("std");
 const units = @import("../base/units.zig");
@@ -25,10 +25,13 @@ pub const Serve = struct {
     cache_ttl_ms: u64 = 0,
     cache_size: usize = 256 << 20,
     scan_cache: ?usize = null,
+    tls_cert: ?[]const u8 = null,
+    tls_key: ?[]const u8 = null,
+    tls_pq_only: bool = false,
     log_level: log.Level = .info,
 };
 
-const Kind = enum { text, count, duration, size, isolation, level };
+const Kind = enum { text, count, duration, size, isolation, level, switch_ };
 
 const Spec = struct { flag: []const u8, field: []const u8, kind: Kind, what: []const u8 };
 
@@ -49,7 +52,10 @@ pub const specs = [_]Spec{
     .{ .flag = "--connections", .field = "connections", .kind = .count, .what = "the connections served at once, a number from 1" },
     .{ .flag = "--cache-ttl", .field = "cache_ttl_ms", .kind = .duration, .what = "how long an answer is cached, such as 60s (0 turns the cache off)" },
     .{ .flag = "--cache-size", .field = "cache_size", .kind = .size, .what = "the response cache's memory, a size such as 256MiB" },
-    .{ .flag = "--scan-cache", .field = "scan_cache", .kind = .size, .what = "the memory each kernel keeps of the files it read, such as 2GiB (needs a basalt newer than 0.17.1)" },
+    .{ .flag = "--scan-cache", .field = "scan_cache", .kind = .size, .what = "the memory each kernel keeps of the files it read, such as 2GiB (needs basalt 0.17.2 or newer)" },
+    .{ .flag = "--tls-cert", .field = "tls_cert", .kind = .text, .what = "the PEM certificate chain to serve HTTPS with, leaf first" },
+    .{ .flag = "--tls-key", .field = "tls_key", .kind = .text, .what = "the PEM private key of the leaf: ECDSA P-256 or P-384, or Ed25519" },
+    .{ .flag = "--tls-pq-only", .field = "tls_pq_only", .kind = .switch_, .what = "nothing: it refuses clients without a hybrid post-quantum key exchange" },
     .{ .flag = "--log-level", .field = "log_level", .kind = .level, .what = "debug, info, warn or error" },
 };
 
@@ -75,6 +81,14 @@ pub fn parseServe(args: []const []const u8, out: *Serve, err: *std.Io.Writer) !?
             try err.print("error: unknown option `{s}`; see `vent help`\n", .{flag});
             return null;
         };
+        if (spec.kind == .switch_) {
+            if (eq != null) {
+                try err.print("error: {s} takes no value\n", .{flag});
+                return null;
+            }
+            _ = set(out, spec, "");
+            continue;
+        }
         const value = if (eq) |e| a[e + 1 ..] else blk: {
             i += 1;
             if (i == args.len) {
@@ -101,6 +115,7 @@ fn set(out: *Serve, spec: Spec, value: []const u8) bool {
                 .size => if (T == usize or T == ?usize) if (units.size(value)) |n| @as(?T, @as(usize, @intCast(n))) else null else null,
                 .isolation => if (T == pool.Isolation) std.meta.stringToEnum(pool.Isolation, value) else null,
                 .level => if (T == log.Level) std.meta.stringToEnum(log.Level, value) else null,
+                .switch_ => if (T == bool) true else null,
             };
             if (v) |x| {
                 @field(out, f.name) = x;
@@ -155,8 +170,11 @@ test "args.parseServe: both spellings, every kind" {
     try std.testing.expectEqual(@as(?u32, 2), s.kernel_threads);
     try std.testing.expectEqual(log.Level.warn, s.log_level);
     try std.testing.expectEqual(@as(?usize, null), s.scan_cache);
-    const c = try parseOk(&.{ "q", "--scan-cache", "2GiB" });
+    const c = try parseOk(&.{ "q", "--scan-cache", "2GiB", "--tls-pq-only", "--tls-cert", "c.pem" });
     try std.testing.expectEqual(@as(?usize, 2 << 30), c.scan_cache);
+    try std.testing.expect(c.tls_pq_only);
+    try std.testing.expectEqualStrings("c.pem", c.tls_cert.?);
+    try std.testing.expectEqualStrings("error: --tls-pq-only takes no value\n", try parseRefusal(&.{"--tls-pq-only=yes"}));
 }
 
 test "args.parseServe: refusals name the flag and what it takes" {

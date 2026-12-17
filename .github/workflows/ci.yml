@@ -22,8 +22,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  BASALT_VERSION: v0.17.1
-  BASALT_SHA256: b589748263a3c17372de9349194fad0e80944b22f7586775247cf0d002947aa5
+  BASALT_VERSION: v0.17.2
+  BASALT_SHA256: 1bf2232de571a34bc4083e296bb2adeb1fe3f9bde3cb2ce81df9a25f870f5cbb
 
 jobs:
   test:
@@ -49,3 +49,32 @@ jobs:
 
       - name: Release-flag build
         run: zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dstrip=true
+
+  # The TLS interop matrix needs OpenSSL 3.5 or newer for the hybrid
+  # post-quantum groups; Alpine 3.22 ships it, the hosted runner does not.
+  interop:
+    name: tls interop (OpenSSL 3.5)
+    runs-on: ubuntu-latest
+    container: alpine:3.22
+    timeout-minutes: 20
+    steps:
+      - name: Tools
+        run: apk add --no-cache bash curl xz tar openssl git coreutils grep
+
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-zig
+
+      - name: basalt
+        shell: bash
+        run: |
+          curl -fsSL -o /usr/local/bin/basalt "https://github.com/leonardomb1/basalt/releases/download/$BASALT_VERSION/basalt-x86_64-linux-baseline"
+          echo "$BASALT_SHA256  /usr/local/bin/basalt" | sha256sum -c -
+          chmod +x /usr/local/bin/basalt
+
+      - name: Build
+        run: zig build
+
+      - name: Interop
+        shell: bash
+        run: tests/interop/run.sh

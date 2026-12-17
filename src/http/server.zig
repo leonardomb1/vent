@@ -9,15 +9,20 @@
 //! within `body_timeout_ms`; a response must drain within `write_timeout_ms`.
 //! Sockets are close-on-exec, so no kernel process inherits a client's.
 //!
+//! With `tls` set every connection is TLS 1.3 (tls/server.zig): the handshake
+//! must end within `head_timeout_ms`, and the connection ends with close_notify.
+//!
 //! The handler type `H` has `serve(*H, *Exchange)` for each parsed request, and
 //! `refuse(*H, *Exchange, request.Problem)` for a head the parser refused: the
-//! handler owns the body's format, the server only HTTP.
+//! handler owns the body's format, the server only HTTP. `tlsFailed(*H,
+//! *tls.Conn, anyerror)`, when `H` declares it, hears of each failed handshake.
 
 const std = @import("std");
 const posix = std.posix;
 const request = @import("request.zig");
 const response = @import("response.zig");
 const sys = @import("../base/sys.zig");
+const tls = @import("../tls/server.zig");
 
 pub const Config = struct {
     workers: usize = 64,
@@ -26,6 +31,7 @@ pub const Config = struct {
     idle_timeout_ms: u32 = 5_000,
     body_timeout_ms: u32 = 30_000,
     write_timeout_ms: u32 = 30_000,
+    tls: ?*const tls.Config = null,
 };
 
 /// How long one poll waits before the loop looks at `stopping` again.
@@ -61,11 +67,24 @@ pub const Conn = struct {
     len: usize = 0,
     body: std.ArrayList(u8) = .empty,
     broken: bool = false,
+    tls: ?*tls.Conn = null,
 
-    /// Sends all of `bytes` before the deadline; marks the connection broken when
-    /// it cannot.
+    /// Sends `parts` in order before the deadline; marks the connection broken
+    /// when it cannot. Over TLS they are packed into as few records as fit.
+    fn sendParts(self: *Conn, parts: []const []const u8, timeout_ms: u32) void {
+        if (self.broken) return;
+        if (self.tls) |t| {
+            t.write(parts, std.time.milliTimestamp() + timeout_ms) catch {
+                self.broken = true;
+            };
+            return;
+        }
+        for (parts, 0..) |part, i| self.sendAll(part, i + 1 < parts.len, timeout_ms);
+    }
+
     fn sendAll(self: *Conn, bytes: []const u8, more: bool, timeout_ms: u32) void {
         if (self.broken) return;
+        if (self.tls != null) return self.sendParts(&.{bytes}, timeout_ms);
         const deadline = std.time.milliTimestamp() + timeout_ms;
         var off: usize = 0;
         const flags: u32 = posix.MSG.NOSIGNAL | (if (more) @as(u32, posix.MSG.MORE) else 0);
@@ -114,9 +133,16 @@ pub const Exchange = struct {
             self.conn.broken = true;
             return;
         };
-        self.conn.sendAll(w.buffered(), body.len > 0, self.write_timeout_ms);
-        self.conn.sendAll(body, false, self.write_timeout_ms);
+        self.conn.sendParts(&.{ w.buffered(), body }, self.write_timeout_ms);
         self.sent = w.buffered().len + body.len;
+    }
+
+    pub const TlsInfo = struct { group: []const u8, suite: []const u8 };
+
+    /// The group and suite the connection negotiated; null over plain HTTP.
+    pub fn tlsInfo(self: *const Exchange) ?TlsInfo {
+        const t = self.conn.tls orelse return null;
+        return .{ .group = if (t.group) |g| g.name() else "", .suite = if (t.suite) |s| s.name() else "" };
     }
 
     /// Whether the client closed or reset its side: a run it waits on can stop.
@@ -179,6 +205,12 @@ pub fn Server(comptime H: type) type {
         fn worker(self: *Self) void {
             var conn = Conn{ .fd = -1 };
             defer conn.body.deinit(self.gpa);
+            var tconn: ?*tls.Conn = null;
+            if (self.cfg.tls) |tc| {
+                tconn = self.gpa.create(tls.Conn) catch return;
+                tconn.?.* = .{ .cfg = tc, .stop = &self.stopping };
+            }
+            defer if (tconn) |t| self.gpa.destroy(t);
             while (!self.stopped()) {
                 const fd = posix.accept(self.listener.fd, null, null, posix.SOCK.CLOEXEC) catch |e| switch (e) {
                     error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => {
@@ -194,7 +226,19 @@ pub fn Server(comptime H: type) type {
                 conn.fd = fd;
                 conn.len = 0;
                 conn.broken = false;
+                conn.tls = null;
+                if (tconn) |t| {
+                    t.reset(fd);
+                    if (t.handshake(std.time.milliTimestamp() + self.cfg.head_timeout_ms)) {
+                        conn.tls = t;
+                    } else |e| {
+                        if (@hasDecl(H, "tlsFailed")) H.tlsFailed(self.handler, t, e);
+                        posix.close(fd);
+                        continue;
+                    }
+                }
                 self.serveConn(&conn);
+                if (conn.tls) |t| t.close();
                 posix.close(fd);
                 if (conn.body.capacity > self.cfg.max_body) {
                     conn.body.deinit(self.gpa);
@@ -270,16 +314,8 @@ pub fn Server(comptime H: type) type {
             while (conn.body.items.len < want) {
                 const left = deadline - std.time.milliTimestamp();
                 if (left <= 0) return null;
-                if (!self.waitReadable(conn.fd, @intCast(left))) return null;
                 const room = conn.body.allocatedSlice()[conn.body.items.len..want];
-                const n = posix.recv(conn.fd, room, 0) catch {
-                    conn.broken = true;
-                    return null;
-                };
-                if (n == 0) {
-                    conn.broken = true;
-                    return null;
-                }
+                const n = self.recvInto(conn, room, @intCast(left)) orelse return null;
                 conn.body.items.len += n;
             }
             return conn.body.items;
@@ -289,17 +325,32 @@ pub fn Server(comptime H: type) type {
         /// a closed peer, a full buffer or a stop.
         fn readMore(self: *Self, conn: *Conn, timeout_ms: u32) bool {
             if (conn.len == conn.buf.len) return false;
-            if (!self.waitReadable(conn.fd, timeout_ms)) return false;
-            const n = posix.recv(conn.fd, conn.buf[conn.len..], 0) catch {
+            const n = self.recvInto(conn, conn.buf[conn.len..], timeout_ms) orelse return false;
+            conn.len += n;
+            return true;
+        }
+
+        /// What arrived into `buf` within `timeout_ms`, decrypted over TLS; null on
+        /// timeout, a closed peer or a stop.
+        fn recvInto(self: *Self, conn: *Conn, buf: []u8, timeout_ms: u32) ?usize {
+            if (conn.tls) |t| {
+                const n = t.read(buf, std.time.milliTimestamp() + timeout_ms) catch |e| {
+                    if (e != error.Timeout) conn.broken = true;
+                    return null;
+                };
+                if (n == 0) conn.broken = true;
+                return if (n == 0) null else n;
+            }
+            if (!self.waitReadable(conn.fd, timeout_ms)) return null;
+            const n = posix.recv(conn.fd, buf, 0) catch {
                 conn.broken = true;
-                return false;
+                return null;
             };
             if (n == 0) {
                 conn.broken = true;
-                return false;
+                return null;
             }
-            conn.len += n;
-            return true;
+            return n;
         }
 
         /// Waits for `fd` to be readable, in slices so a stop is seen.
