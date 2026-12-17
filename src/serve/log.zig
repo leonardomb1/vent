@@ -3,6 +3,12 @@
 //! endpoint problems, kernel failures) their own. A line is built whole and
 //! written in one call under a lock, so lines of different threads never mix.
 //! Param values are never logged: a line names what ran, not with what.
+//!
+//! `openFile` writes to a file instead, appended to and readable by its owner and
+//! group. Past `max_size` bytes it is rotated as logrotate does: PATH.1 is the
+//! newest old file, at most `keep` are kept, and a line is never split across
+//! two. A `max_size` of 0 leaves rotation to `reopen`, which SIGHUP calls: after an
+//! outside tool moved the file away, the next line goes to a new file at PATH.
 
 const std = @import("std");
 const json = @import("../base/json.zig");
@@ -13,6 +19,82 @@ pub const Log = struct {
     fd: std.posix.fd_t = std.posix.STDERR_FILENO,
     mu: std.Thread.Mutex = .{},
     min: Level = .info,
+    file: ?File = null,
+
+    const File = struct { path: []const u8, max_size: u64, keep: u32, size: u64 };
+
+    /// Writes from now on to `path`, which must outlive the log.
+    pub fn openFile(self: *Log, path: []const u8, max_size: u64, keep: u32) !void {
+        const fd = try openAppend(path);
+        const st = std.posix.fstat(fd) catch |e| {
+            std.posix.close(fd);
+            return e;
+        };
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.file != null) std.posix.close(self.fd);
+        self.fd = fd;
+        self.file = .{ .path = path, .max_size = max_size, .keep = keep, .size = @intCast(st.size) };
+    }
+
+    /// Opens the file's path again; a path that no longer opens keeps the file
+    /// in use, and says so in it.
+    pub fn reopen(self: *Log) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        self.reopenLocked();
+    }
+
+    pub fn close(self: *Log) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.file == null) return;
+        std.posix.close(self.fd);
+        self.fd = std.posix.STDERR_FILENO;
+        self.file = null;
+    }
+
+    fn reopenLocked(self: *Log) void {
+        const f = &(self.file orelse return);
+        const fd = openAppend(f.path) catch {
+            self.write("{\"level\":\"error\",\"msg\":\"the log file cannot be opened again; this one stays\"}\n");
+            return;
+        };
+        const st = std.posix.fstat(fd) catch {
+            std.posix.close(fd);
+            return;
+        };
+        std.posix.close(self.fd);
+        self.fd = fd;
+        f.size = @intCast(st.size);
+    }
+
+    /// Shifts PATH.k to PATH.k+1 for the files kept, PATH to PATH.1, and opens
+    /// PATH anew. A rename that fails leaves the file in use, tried again after
+    /// another `max_size` bytes.
+    fn rotate(self: *Log) void {
+        const f = &self.file.?;
+        f.size = 0;
+        var from_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+        var to_buf: [std.fs.max_path_bytes + 16]u8 = undefined;
+        var k = f.keep;
+        while (k > 1) : (k -= 1) {
+            const from = std.fmt.bufPrint(&from_buf, "{s}.{d}", .{ f.path, k - 1 }) catch return;
+            const to = std.fmt.bufPrint(&to_buf, "{s}.{d}", .{ f.path, k }) catch return;
+            std.posix.rename(from, to) catch |e| if (e != error.FileNotFound) return self.rotateFailed();
+        }
+        if (f.keep == 0) {
+            std.posix.unlink(f.path) catch return self.rotateFailed();
+        } else {
+            const to = std.fmt.bufPrint(&to_buf, "{s}.1", .{f.path}) catch return;
+            std.posix.rename(f.path, to) catch return self.rotateFailed();
+        }
+        self.reopenLocked();
+    }
+
+    fn rotateFailed(self: *Log) void {
+        self.write("{\"level\":\"error\",\"msg\":\"the log file cannot be rotated; writing on to it\"}\n");
+    }
 
     pub fn line(self: *Log, gpa: std.mem.Allocator, level: Level) Line {
         var l = Line{ .log = self, .aw = .init(gpa), .on = @intFromEnum(level) >= @intFromEnum(self.min) };
@@ -27,6 +109,14 @@ pub const Log = struct {
     fn emit(self: *Log, bytes: []const u8) void {
         self.mu.lock();
         defer self.mu.unlock();
+        self.write(bytes);
+        if (self.file) |*f| {
+            f.size += bytes.len;
+            if (f.max_size > 0 and f.size >= f.max_size) self.rotate();
+        }
+    }
+
+    fn write(self: *Log, bytes: []const u8) void {
         var off: usize = 0;
         while (off < bytes.len) {
             const n = std.posix.write(self.fd, bytes[off..]) catch return;
@@ -35,6 +125,10 @@ pub const Log = struct {
         }
     }
 };
+
+fn openAppend(path: []const u8) !std.posix.fd_t {
+    return std.posix.open(path, .{ .ACCMODE = .WRONLY, .APPEND = true, .CREAT = true, .CLOEXEC = true }, 0o640);
+}
 
 /// One log line under construction; `done` writes it.
 pub const Line = struct {
@@ -111,4 +205,74 @@ test "log.Line: one JSON object per line, fields escaped" {
     try std.testing.expect(std.mem.endsWith(u8, text, ",\"level\":\"info\",\"msg\":\"a \\\"q\\\"\\n\",\"status\":200,\"cached\":true}\n"));
     const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, text, .{});
     v.deinit();
+}
+
+fn countLines(dir: std.fs.Dir, name: []const u8, buf: []u8) !usize {
+    const text = dir.readFile(name, buf) catch |e| switch (e) {
+        error.FileNotFound => return 0,
+        else => return e,
+    };
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (line.len == 0) continue;
+        const v = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+        v.deinit();
+        n += 1;
+    }
+    return n;
+}
+
+test "log.openFile: rotates by size, newest first, keeping `keep` old files of whole lines" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realpathAlloc(a, "."), "vent.log" });
+    var log = Log{};
+    try log.openFile(path, 300, 2);
+    defer log.close();
+    for (0..40) |i| {
+        var l = log.line(std.testing.allocator, .info);
+        _ = l.str("msg", "request").int("n", i);
+        l.done();
+    }
+    var buf: [4096]u8 = undefined;
+    const now = try countLines(tmp.dir, "vent.log", &buf);
+    const one = try countLines(tmp.dir, "vent.log.1", &buf);
+    const two = try countLines(tmp.dir, "vent.log.2", &buf);
+    try std.testing.expect(one > 0 and two > 0);
+    try std.testing.expectEqual(@as(usize, 0), try countLines(tmp.dir, "vent.log.3", &buf));
+    try std.testing.expect(now + one + two < 40);
+    const st = try tmp.dir.statFile("vent.log.1");
+    try std.testing.expect(st.size >= 300 and st.size < 300 + 200);
+    const newest = try tmp.dir.readFile("vent.log", &buf);
+    try std.testing.expect(now == 0 or std.mem.indexOf(u8, newest, "\"n\":39") != null);
+}
+
+test "log.reopen: after the file is moved away, lines go to a new file at the path" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realpathAlloc(a, "."), "vent.log" });
+    var log = Log{};
+    try log.openFile(path, 0, 5);
+    defer log.close();
+    var first = log.line(std.testing.allocator, .info);
+    _ = first.str("msg", "before");
+    first.done();
+    try tmp.dir.rename("vent.log", "vent.log.moved");
+    log.reopen();
+    var second = log.line(std.testing.allocator, .info);
+    _ = second.str("msg", "after");
+    second.done();
+    var buf: [4096]u8 = undefined;
+    try std.testing.expect(std.mem.indexOf(u8, try tmp.dir.readFile("vent.log.moved", &buf), "before") != null);
+    const now = try tmp.dir.readFile("vent.log", &buf);
+    try std.testing.expect(std.mem.indexOf(u8, now, "after") != null and std.mem.indexOf(u8, now, "before") == null);
+    const st = try tmp.dir.statFile("vent.log");
+    try std.testing.expectEqual(@as(std.fs.File.Mode, 0), st.mode & 0o007);
 }

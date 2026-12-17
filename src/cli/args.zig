@@ -32,7 +32,14 @@ pub const Serve = struct {
     keys: ?[]const u8 = null,
     public: bool = false,
     log_level: log.Level = .info,
+    log_file: ?[]const u8 = null,
+    log_max_size: ?usize = null,
+    log_keep: ?usize = null,
 };
+
+/// The log file's rotation when the flags leave it out.
+pub const default_log_max_size = 100 << 20;
+pub const default_log_keep = 5;
 
 const Kind = enum { text, count, duration, size, isolation, level, switch_ };
 
@@ -63,6 +70,9 @@ pub const specs = [_]Spec{
     .{ .flag = "--keys", .field = "keys", .kind = .text, .what = "the keys file: who may call which endpoints (see `vent key`)" },
     .{ .flag = "--public", .field = "public", .kind = .switch_, .what = "nothing: it serves every endpoint to anyone, on purpose, without --keys" },
     .{ .flag = "--log-level", .field = "log_level", .kind = .level, .what = "debug, info, warn or error" },
+    .{ .flag = "--log-file", .field = "log_file", .kind = .text, .what = "a file to log to instead of stderr, reopened on SIGHUP" },
+    .{ .flag = "--log-max-size", .field = "log_max_size", .kind = .size, .what = "the size at which the log file is rotated, such as 100MiB (0 leaves it to SIGHUP)" },
+    .{ .flag = "--log-keep", .field = "log_keep", .kind = .count, .what = "how many rotated log files are kept, a number from 1" },
 };
 
 /// Parses `args` (the command's own, after its name) into `out`; null after a
@@ -181,6 +191,10 @@ test "args.parseServe: both spellings, every kind" {
     try std.testing.expect(c.tls_pq_only);
     try std.testing.expectEqualStrings("c.pem", c.tls_cert.?);
     try std.testing.expectEqualStrings("error: --tls-pq-only takes no value\n", try parseRefusal(&.{"--tls-pq-only=yes"}));
+    const l = try parseOk(&.{ "q", "--log-file", "/var/log/vent.log", "--log-max-size=0", "--log-keep", "3" });
+    try std.testing.expectEqualStrings("/var/log/vent.log", l.log_file.?);
+    try std.testing.expectEqual(@as(?usize, 0), l.log_max_size);
+    try std.testing.expectEqual(@as(?usize, 3), l.log_keep);
 }
 
 test "args.parseServe: refusals name the flag and what it takes" {

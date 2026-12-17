@@ -4,6 +4,8 @@
 # identity in tests/tls it checks every group and suite vent offers, the
 # HelloRetryRequest that obtains a hybrid share, --tls-pq-only, the refusals
 # (TLS 1.2, ALPN without http/1.1), a KeyUpdate, and an HTTP request over each.
+# Then mutual TLS and keys, and the binary's log file: rotated by size, reopened
+# on SIGHUP.
 #
 #   tests/interop/run.sh [path/to/vent]      (default zig-out/bin/vent)
 #
@@ -166,6 +168,18 @@ if grep -q 'error(gpa)' "$errs"; then bad "keys reload: the allocator reported $
 grep -q '"status":403.*"who":"carol","auth":"cert"' "$errs" && ok || bad "an unlisted certificate's name is not in the access log"
 errs=/dev/null
 rm -rf "$kdir"
+
+ldir=$(mktemp -d)
+start "$PORT" tests/tls/p256.crt tests/tls/p256.key --log-file "$ldir/vent.log" --log-max-size 4KiB --log-keep 2 --log-level info
+for _ in $(seq 60); do curl -s -o /dev/null --cacert tests/tls/p256.crt "https://localhost:$PORT/v1/q/hello"; done
+[ -s "$ldir/vent.log.1" ] && [ -s "$ldir/vent.log.2" ] && [ ! -e "$ldir/vent.log.3" ] && ok || bad "log file: rotated by size, two kept"
+mv "$ldir/vent.log" "$ldir/moved.log"
+kill -HUP "${pids[-1]}"
+sleep 0.5
+curl -s -o /dev/null --cacert tests/tls/p256.crt "https://localhost:$PORT/v1/q/hello"
+grep -q '"path":"/v1/q/hello"' "$ldir/vent.log" && ok || bad "log file: a new file at the path after SIGHUP"
+stop
+rm -rf "$ldir"
 "$VENT" serve tests/e2e/queries --listen 0.0.0.0:$PORT --tls-cert tests/tls/p256.crt --tls-key tests/tls/p256.key "${BASALT_ARG[@]}" >/dev/null 2>&1
 want "$?" 2 "a public address without auth refuses to start"
 

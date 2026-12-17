@@ -198,7 +198,22 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
             return 2;
         }
     }
+    if (opts.log_file == null and (opts.log_max_size != null or opts.log_keep != null)) {
+        try err.writeAll("error: --log-max-size and --log-keep rotate the --log-file; give it too\n");
+        return 2;
+    }
+    if ((opts.log_keep orelse 0) > 1000) {
+        try err.writeAll("error: --log-keep takes at most 1000 rotated files\n");
+        return 2;
+    }
     var lg = log.Log{ .min = opts.log_level };
+    if (opts.log_file) |path| {
+        lg.openFile(path, opts.log_max_size orelse args_mod.default_log_max_size, @intCast(opts.log_keep orelse args_mod.default_log_keep)) catch |e| {
+            try err.print("error: cannot open the log file `{s}`: {s}\n", .{ path, @errorName(e) });
+            return 1;
+        };
+    }
+    defer lg.close();
     var cat = catalog.load(gpa, dir, basalt) catch |e| {
         try err.print("error: cannot read the folder `{s}`: {s}\n", .{ dir, @errorName(e) });
         return 1;
@@ -287,6 +302,7 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         std.Thread.sleep(100 * std.time.ns_per_ms);
         const now = clock.ms();
         if (reload_requested.swap(false, .acq_rel)) {
+            lg.reopen();
             if (https) reload(gpa, &opts, &tls_cfg, &idents, &lg);
             if (opts.keys != null) {
                 if (reloadKeys(gpa, opts.keys.?, &app, &lg)) |k| keys = k;

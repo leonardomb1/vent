@@ -112,7 +112,10 @@ name files, hosts and tables the caller has no business seeing.
   on TPC-H sf1 `lineitem`, a date-range revenue query goes from 25 ms to 5 ms after
   its first run. Each kernel holds its own cache, so size it per kernel.
 - **Logs.** One JSON line per request on stderr: trace id, endpoint, status, rows,
-  bytes, milliseconds. Param values are never logged.
+  bytes, milliseconds. Param values are never logged. `--log-file vent.log`
+  writes to a file instead, rotated past `--log-max-size` (100MiB) to
+  `vent.log.1`, `.2`, ... keeping `--log-keep` (5) of them; SIGHUP reopens it, for
+  logrotate (`--log-max-size 0` leaves rotation to it).
 
 ## Callers
 
