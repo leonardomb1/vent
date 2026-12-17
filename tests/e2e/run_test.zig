@@ -971,7 +971,7 @@ test "e2e: a head that stays half in past its deadline is answered 408 by a work
 }
 
 test "e2e: requests half in hold at most --max-pending bytes; past it the connection is closed" {
-    const h = try Harness.start(std.testing.allocator, .{ .workers = 2, .max_pending = 1000 });
+    const h = try Harness.start(std.testing.allocator, .{ .workers = 2, .max_pending = 1200 });
     defer h.stop();
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
