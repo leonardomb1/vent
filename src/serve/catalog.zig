@@ -82,11 +82,15 @@ pub const Catalog = struct {
         return false;
     }
 
-    /// Every endpoint and its params as JSON: what `GET /v1/q` answers.
-    pub fn writeList(self: *const Catalog, w: *std.Io.Writer) !void {
+    /// The endpoints `allowed` lets through, with their params, as JSON: what
+    /// `GET /v1/q` answers. A null `allowed` lets every one through.
+    pub fn writeList(self: *const Catalog, w: *std.Io.Writer, allowed: ?*const fn (ctx: *const anyopaque, name: []const u8) bool, ctx: *const anyopaque) !void {
         try w.writeAll("{\"endpoints\":[");
-        for (self.endpoints, 0..) |ep, i| {
-            if (i > 0) try w.writeByte(',');
+        var first = true;
+        for (self.endpoints) |ep| {
+            if (allowed) |f| if (!f(ctx, ep.name)) continue;
+            if (!first) try w.writeByte(',');
+            first = false;
             try w.writeAll("{\"name\":");
             try json.string(w, ep.name);
             try w.writeAll(",\"params\":[");

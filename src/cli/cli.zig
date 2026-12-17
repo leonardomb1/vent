@@ -5,9 +5,12 @@
 //! With `--tls-cert` and `--tls-key` it serves HTTPS (TLS 1.3, hybrid
 //! post-quantum key exchange first) on any address; without them, plain HTTP on
 //! loopback only (127.0.0.1, ::1), so no request or answer crosses a network in
-//! the clear. SIGHUP reloads the certificate and key from the same files: a
-//! renewed certificate is served without a restart, and a file that no longer
-//! loads keeps the one in use (the log says why).
+//! the clear. A non-loopback address also needs callers to prove who they are
+//! (`--keys`, with `--tls-client-ca` for certificates) unless `--public` says
+//! every endpoint is meant for anyone. SIGHUP reloads the certificate, the key
+//! and the keys file from the same paths: a renewed certificate or a new key is
+//! served without a restart, and a file that no longer loads keeps the one in use
+//! (the log says why).
 
 const std = @import("std");
 const clock = @import("../base/clock.zig");
@@ -22,6 +25,8 @@ const server = @import("../http/server.zig");
 const kernel = @import("../kernel/kernel.zig");
 const tls = @import("../tls/server.zig");
 const identity = @import("../tls/identity.zig");
+const auth = @import("../serve/auth.zig");
+const key_cmd = @import("key.zig");
 
 const usage =
     \\vent: an HTTP JSON API over a folder of basalt SQL files
@@ -29,6 +34,10 @@ const usage =
     \\  vent serve <folder> [options]   serve every .sql file under <folder>
     \\  vent check <folder> [--basalt PATH]
     \\                                  check the folder and list its endpoints
+    \\  vent key new <name> --keys FILE --grant GLOB [--grant GLOB ...] [--cert]
+    \\                                  add a caller: prints a new API key once, or
+    \\                                  with --cert lists a client certificate name
+    \\  vent key revoke <name> --keys FILE
     \\  vent version
     \\  vent help
     \\
@@ -60,6 +69,7 @@ pub fn run(gpa: std.mem.Allocator) !u8 {
     const rest: []const []const u8 = @ptrCast(argv[2..]);
     if (std.mem.eql(u8, cmd, "serve")) return serve(gpa, rest, err);
     if (std.mem.eql(u8, cmd, "check")) return check(gpa, rest, out, err);
+    if (std.mem.eql(u8, cmd, "key")) return key_cmd.run(gpa, rest, out, err);
     if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version")) {
         try out.print("vent {s}\n", .{build_options.version});
         return 0;
@@ -111,6 +121,22 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         try err.print("error: --listen {s}: plain HTTP is served on loopback only (127.0.0.1, ::1); give --tls-cert and --tls-key to serve HTTPS on other addresses\n", .{opts.listen});
         return 2;
     }
+    if (opts.tls_client_ca != null and opts.tls_cert == null) {
+        try err.writeAll("error: --tls-client-ca needs HTTPS: give --tls-cert and --tls-key\n");
+        return 2;
+    }
+    if (opts.tls_client_ca != null and opts.keys == null) {
+        try err.writeAll("error: --tls-client-ca needs --keys, which lists the certificate names that may call and what each may call\n");
+        return 2;
+    }
+    if (opts.public and opts.keys != null) {
+        try err.writeAll("error: --public serves every endpoint to anyone, and --keys limits who calls: give one or the other\n");
+        return 2;
+    }
+    if (!loopback(addr) and opts.keys == null and !opts.public) {
+        try err.print("error: --listen {s}: every endpoint would be open to anyone who reaches it; give --keys (see `vent key`), or --public to mean it\n", .{opts.listen});
+        return 2;
+    }
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const basalt = try findBasalt(arena.allocator(), opts.basalt, err) orelse return 2;
@@ -134,6 +160,32 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         tls_cfg = .init(id, opts.tls_pq_only);
     }
     const https = idents.items.len > 0;
+
+    var client_ca: std.crypto.Certificate.Bundle = .{};
+    defer client_ca.deinit(gpa);
+    if (opts.tls_client_ca) |path| {
+        client_ca.addCertsFromFilePath(gpa, std.fs.cwd(), path) catch |e| {
+            try err.print("error: cannot read the client CA file `{s}`: {s}\n", .{ path, @errorName(e) });
+            return 2;
+        };
+        if (client_ca.map.count() == 0) {
+            try err.print("error: the client CA file `{s}` holds no certificate\n", .{path});
+            return 2;
+        }
+        tls_cfg.client_ca = &client_ca;
+    }
+    var keys: ?*auth.Keys = null;
+    if (opts.keys) |path| {
+        var why = auth.Refusal{};
+        keys = loadKeys(gpa, path, &why) catch |e| {
+            if (e == error.Refused) try err.print("error: {s}\n", .{why.msg}) else try err.print("error: cannot load the keys file: {s}\n", .{@errorName(e)});
+            return 2;
+        };
+    }
+    defer if (keys) |k| {
+        k.deinit();
+        gpa.destroy(k);
+    };
 
     if (opts.scan_cache) |b| {
         if (!try takesScanCache(gpa, basalt, b)) {
@@ -188,6 +240,8 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         .cache = if (opts.cache_ttl_ms > 0) &resp_cache else null,
         .cfg = .{ .max_rows = opts.max_rows, .timeout_ms = opts.timeout_ms, .queue_timeout_ms = opts.queue_timeout_ms, .max_response = opts.max_response },
         .log = &lg,
+        .auth = keys != null,
+        .keys = keys,
     };
     const listener = server.Listener.open(addr) catch |e| {
         try err.print("error: cannot listen on {s}: {s}\n", .{ opts.listen, @errorName(e) });
@@ -213,7 +267,9 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     _ = started.str("msg", "listening").str("address", std.fmt.bufPrint(&abuf, "{f}", .{listener.address}) catch opts.listen)
         .str("folder", cat.root).int("endpoints", cat.endpoints.len).str("basalt", basalt)
         .int("max_kernels", max_total).str("isolation", @tagName(opts.isolation)).int("cache_ttl_ms", opts.cache_ttl_ms)
-        .str("scheme", if (https) "https" else "http");
+        .str("scheme", if (https) "https" else "http")
+        .str("auth", if (keys != null) "keys" else if (opts.public) "public" else "none on loopback");
+    if (keys) |k| _ = started.int("callers", k.callers.len).flag("client_certificates", opts.tls_client_ca != null);
     if (https) _ = started.flag("tls_pq_only", opts.tls_pq_only).str("tls_signature", @tagName(idents.items[0].id.scheme)).int("tls_cert_not_after", idents.items[0].id.not_after);
     started.done();
 
@@ -221,7 +277,10 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     while (!stop_requested.load(.acquire)) {
         std.Thread.sleep(100 * std.time.ns_per_ms);
         const now = clock.ms();
-        if (reload_requested.swap(false, .acq_rel) and https) reload(gpa, &opts, &tls_cfg, &idents, &lg);
+        if (reload_requested.swap(false, .acq_rel)) {
+            if (https) reload(gpa, &opts, &tls_cfg, &idents, &lg);
+            if (opts.keys != null) reloadKeys(gpa, opts.keys.?, &app, &lg);
+        }
         if (https) retire(gpa, &idents, &tls_cfg);
         if (now - last_reap >= 1000) {
             pools.reap(now);
@@ -252,6 +311,31 @@ fn retire(gpa: std.mem.Allocator, idents: *std.ArrayList(Held), cfg: *tls.Config
         }
         i += 1;
     }
+}
+
+fn loadKeys(gpa: std.mem.Allocator, path: []const u8, why: *auth.Refusal) !*auth.Keys {
+    const k = try gpa.create(auth.Keys);
+    errdefer gpa.destroy(k);
+    k.* = try auth.load(gpa, path, why);
+    return k;
+}
+
+/// Loads the keys file again and serves it from the next request; a file that
+/// no longer loads keeps the one in use.
+fn reloadKeys(gpa: std.mem.Allocator, path: []const u8, app: *handler.App, lg: *log.Log) void {
+    var why = auth.Refusal{};
+    const k = loadKeys(gpa, path, &why) catch |e| {
+        var l = lg.line(gpa, .@"error");
+        _ = l.str("msg", "keys file not reloaded; the one in use stays").str("error", if (e == error.Refused) why.msg else @errorName(e));
+        l.done();
+        return;
+    };
+    const old = app.swapKeys(k);
+    old.deinit();
+    gpa.destroy(old);
+    var l = lg.line(gpa, .info);
+    _ = l.str("msg", "keys file reloaded").int("callers", k.callers.len);
+    l.done();
 }
 
 fn loadIdentity(gpa: std.mem.Allocator, cert: []const u8, key: []const u8, why: *identity.Refusal) !*identity.Identity {

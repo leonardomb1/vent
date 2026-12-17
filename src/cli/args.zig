@@ -28,6 +28,9 @@ pub const Serve = struct {
     tls_cert: ?[]const u8 = null,
     tls_key: ?[]const u8 = null,
     tls_pq_only: bool = false,
+    tls_client_ca: ?[]const u8 = null,
+    keys: ?[]const u8 = null,
+    public: bool = false,
     log_level: log.Level = .info,
 };
 
@@ -56,6 +59,9 @@ pub const specs = [_]Spec{
     .{ .flag = "--tls-cert", .field = "tls_cert", .kind = .text, .what = "the PEM certificate chain to serve HTTPS with, leaf first" },
     .{ .flag = "--tls-key", .field = "tls_key", .kind = .text, .what = "the PEM private key of the leaf: ECDSA P-256 or P-384, or Ed25519" },
     .{ .flag = "--tls-pq-only", .field = "tls_pq_only", .kind = .switch_, .what = "nothing: it refuses clients without a hybrid post-quantum key exchange" },
+    .{ .flag = "--tls-client-ca", .field = "tls_client_ca", .kind = .text, .what = "the PEM CAs a client certificate must reach (mutual TLS); needs --keys" },
+    .{ .flag = "--keys", .field = "keys", .kind = .text, .what = "the keys file: who may call which endpoints (see `vent key`)" },
+    .{ .flag = "--public", .field = "public", .kind = .switch_, .what = "nothing: it serves every endpoint to anyone, on purpose, without --keys" },
     .{ .flag = "--log-level", .field = "log_level", .kind = .level, .what = "debug, info, warn or error" },
 };
 

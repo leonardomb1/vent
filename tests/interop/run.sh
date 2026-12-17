@@ -113,5 +113,46 @@ out=$(sclient "$PORT" tests/tls/p256.crt -groups X25519:SecP384r1MLKEM1024)
 expect "pq-only takes a hybrid group" "$out" "Negotiated TLS1.3 group: SecP384r1MLKEM1024" '"name":"vent"'
 stop
 
+# Mutual TLS and keys: callers from `vent key new`, client certificates of every
+# key type and chain shape, the refusals, a key revoked by SIGHUP, and the rule
+# that a public address needs auth.
+kdir=$(mktemp -d)
+keys=$kdir/keys.txt
+cdir=tests/tls/clients
+ops=$("$VENT" key new ops --keys "$keys" --grant '*' 2>/dev/null)
+for c in "alice finance/*" "bob finance/*,hello" "dave *" "frank hello"; do
+    "$VENT" key new ${c%% *} --keys "$keys" --grant "${c#* }" --cert 2>/dev/null
+done
+start "$PORT" tests/tls/p256.crt tests/tls/p256.key --keys "$keys" --tls-client-ca $cdir/client-ca.crt
+code() { curl -s -o /dev/null -w '%{http_code}' --cacert tests/tls/p256.crt "$@"; }
+want() { [ "$1" = "$2" ] && ok || bad "$3: got $1, want $2"; }
+rev="https://localhost:$PORT/v1/q/finance/revenue?desde=1995-01-01"
+hello="https://localhost:$PORT/v1/q/hello"
+want "$(code --cert $cdir/alice.crt --key $cdir/alice.key "$rev")" 200 "mtls alice (P-256) finance"
+want "$(code --cert $cdir/alice.crt --key $cdir/alice.key "$hello")" 403 "mtls alice outside her grants"
+want "$(code --cert $cdir/bob.crt --key $cdir/bob.key "$hello")" 200 "mtls bob (P-384)"
+want "$(code --cert $cdir/dave.crt --key $cdir/dave.key "$hello")" 200 "mtls dave (RSA-PSS)"
+want "$(code --cert $cdir/frank-chain.crt --key $cdir/frank.key "$hello")" 200 "mtls frank through an intermediate"
+want "$(code --cert $cdir/frank-chain.crt --key $cdir/frank.key "$rev")" 403 "mtls frank outside his grants"
+want "$(code --cert $cdir/carol.crt --key $cdir/carol.key "$hello")" 403 "mtls carol (Ed25519) not listed"
+want "$(code -H "Authorization: Bearer $ops" "$hello")" 200 "key without a certificate"
+want "$(code "$hello")" 401 "no key, no certificate"
+want "$(code -H "Authorization: Bearer vent_wrong" "$hello")" 401 "unknown key"
+out=$(sclient "$PORT" tests/tls/p256.crt -cert $cdir/mallory.crt -key $cdir/mallory.key)
+refused "mtls mallory (another CA) refused" "$out" "unknown ca"
+out=$(sclient "$PORT" tests/tls/p256.crt -cert $cdir/erin.crt -key $cdir/erin.key)
+refused "mtls erin (expired) refused" "$out" "certificate expired"
+# s_client sends only -cert's first certificate; an intermediate goes in -cert_chain.
+out=$(sclient "$PORT" tests/tls/p256.crt -cert $cdir/grace.crt -key $cdir/grace.key -cert_chain $cdir/notca.crt)
+refused "mtls grace (through a non-CA) refused" "$out" "bad certificate"
+"$VENT" key revoke ops --keys "$keys" 2>/dev/null
+kill -HUP "${pids[-1]}"
+sleep 0.5
+want "$(code -H "Authorization: Bearer $ops" "$hello")" 401 "a key revoked and reloaded"
+stop
+rm -rf "$kdir"
+"$VENT" serve tests/e2e/queries --listen 0.0.0.0:$PORT --tls-cert tests/tls/p256.crt --tls-key tests/tls/p256.key "${BASALT_ARG[@]}" >/dev/null 2>&1
+want "$?" 2 "a public address without auth refuses to start"
+
 echo "interop: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

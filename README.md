@@ -35,11 +35,13 @@ $ curl -X POST -H 'Content-Type: application/json' \
        -d '{"params":{"desde":"1995-01-01"}}' http://127.0.0.1:8080/v1/q/finance/revenue
 ```
 
-Over HTTPS, on any address:
+Over HTTPS, on any address, for the callers a keys file lists:
 
 ```console
-$ vent serve queries/ --listen 0.0.0.0:8443 --tls-cert fullchain.pem --tls-key key.pem
-$ curl 'https://api.example.com:8443/v1/q/finance/revenue?desde=1995-01-01'
+$ vent key new reports --keys keys.txt --grant 'finance/*'
+vent_6M3y...            # shown once; keys.txt keeps only its SHA-256
+$ vent serve queries/ --listen 0.0.0.0:8443 --tls-cert fullchain.pem --tls-key key.pem --keys keys.txt
+$ curl -H "Authorization: Bearer vent_6M3y..." 'https://api.example.com:8443/v1/q/finance/revenue?desde=1995-01-01'
 ```
 
 `vent check queries/` loads the folder as `serve` would and lists what it would
@@ -112,6 +114,39 @@ name files, hosts and tables the caller has no business seeing.
 - **Logs.** One JSON line per request on stderr: trace id, endpoint, status, rows,
   bytes, milliseconds. Param values are never logged.
 
+## Callers
+
+`--keys keys.txt` names who may call and what. Each line is one caller:
+
+```text
+# name    key's SHA-256, or `cert`   endpoints it may call
+reports   3f1c...e9                  finance/*
+ops       a27b...04                  *
+alice     cert                       finance/*,hr/headcount
+```
+
+- **API keys** go in `Authorization: Bearer <key>`. `vent key new <name> --keys
+  keys.txt --grant GLOB` makes one, prints it once and writes its line; the file
+  holds no secret. `vent key revoke <name>` removes it.
+- **Client certificates** (mutual TLS): with `--tls-client-ca ca.pem` vent asks
+  every client for a certificate. One that reaches the CA file is the caller its
+  common name lists (`vent key new alice --cert --grant ...`); a certificate whose
+  name is not listed is refused. A client may send none and use a key instead.
+- **Grants** are endpoint globs: `*` matches any run of characters, `/` included,
+  so `finance/*` is everything under `finance/` and `*` is everything.
+- **Answers:** a caller who is not known gets 401, even for a path that does not
+  exist; a known one gets 403 for an endpoint outside its grants; `GET /v1/q`
+  lists only the endpoints the caller may call. `/healthz` stays open.
+- **Reload:** `kill -HUP` reloads the keys file with the certificate; a key
+  revoked is refused from the next request.
+- **Start:** a non-loopback address needs `--keys`, or `--public` to serve every
+  endpoint to anyone on purpose.
+- **Audit:** each request's log line names the caller (`who`, `auth`: key or
+  cert, never the key itself) and carries `params_sha256`, a hash of the bound
+  params, so equal requests can be matched without the log keeping what they
+  asked. Params of low entropy (a date, a small id) can be guessed back from their
+  hash; the log never has them in the clear.
+
 ## HTTPS
 
 vent's TLS is its own, written on Zig's standard crypto, with no dependency:
@@ -133,6 +168,10 @@ vent's TLS is its own, written on Zig's standard crypto, with no dependency:
   loads keeps the one in use, and the log says why.
 - **Logs:** each request line carries `tls_group` and `tls_suite`, so how much
   traffic is post-quantum shows in the logs.
+- **Client certificates:** ECDSA P-256 and P-384, Ed25519 and RSA (RSA-PSS in
+  CertificateVerify), with intermediates; every issuer on the way must be a CA.
+  Certificates from the network are parsed by vent's own bounds-checked reader:
+  std's trusts its input.
 
 Post-quantum signatures (ML-DSA certificates) are not served yet: browsers and
 public CAs do not take them yet.
@@ -145,13 +184,13 @@ public CAs do not take them yet.
   proxy in front reads a request differently. Heads, bodies and slow clients are
   bounded.
 - Plain HTTP is served on loopback only (`127.0.0.1`, `::1`); every other address
-  takes HTTPS.
+  takes HTTPS, and callers who prove who they are (or `--public`).
 - The TLS record layer refuses what RFC 8446 forbids at each step (a plaintext
   record after the keys, a handshake message across a key change, an oversized
   record, a run of empty records) with the matching alert.
 
-Planned: API keys and mutual TLS, and OpenTelemetry traces and Prometheus
-metrics.
+Planned: OpenTelemetry traces, Prometheus metrics and log rotation; epoll for
+idle and handshaking connections with per-IP limits.
 
 ## Development
 
@@ -168,8 +207,9 @@ tests/interop/run.sh          # TLS against OpenSSL 3.5+ s_client and curl
 ```
 
 The interop script runs every certificate type, group and suite against OpenSSL,
-with the HelloRetryRequest, `--tls-pq-only`, the TLS 1.2 and ALPN refusals and a
-KeyUpdate. The TLS key schedule and record layer are checked against RFC 8448's
+with the HelloRetryRequest, `--tls-pq-only`, the TLS 1.2 and ALPN refusals, a
+KeyUpdate, and mutual TLS with every client fixture (`tests/tls/make-clients.sh`
+makes them), keys made by `vent key`, and a key revoked over SIGHUP. The TLS key schedule and record layer are checked against RFC 8448's
 traces in the unit tests.
 
 How changes are named and releases numbered: [CONTRIBUTING.md](CONTRIBUTING.md).

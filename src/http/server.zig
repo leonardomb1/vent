@@ -138,12 +138,12 @@ pub const Exchange = struct {
         self.sent = w.buffered().len + body.len;
     }
 
-    pub const TlsInfo = struct { group: []const u8, suite: []const u8 };
+    pub const TlsInfo = struct { group: []const u8, suite: []const u8, peer: ?[]const u8 };
 
     /// The group and suite the connection negotiated; null over plain HTTP.
     pub fn tlsInfo(self: *const Exchange) ?TlsInfo {
         const t = self.conn.tls orelse return null;
-        return .{ .group = if (t.group) |g| g.name() else "", .suite = if (t.suite) |s| s.name() else "" };
+        return .{ .group = if (t.group) |g| g.name() else "", .suite = if (t.suite) |s| s.name() else "", .peer = t.peerName() };
     }
 
     /// Whether the client closed or reset its side: a run it waits on can stop.

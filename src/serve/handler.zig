@@ -12,6 +12,14 @@
 //! can name files, hosts and tables a caller has no business seeing, so the
 //! client gets the trace id to ask about it with.
 //!
+//! With a keys file a caller proves who it is, with `Authorization: Bearer <key>`
+//! or a client certificate whose name the file lists, before anything else is
+//! said: an unknown caller gets 401 even for a path that does not exist, a known
+//! one 403 for an endpoint its grants do not cover, and `GET /v1/q` lists only
+//! the endpoints it may call. `/healthz` stays open. The access line then names
+//! the caller (never its key) and a hash of the params, which tells equal
+//! requests apart without keeping what they asked.
+//!
 //! A run is watched to its end: the kernel's frames, the request's deadline and
 //! the client's socket together. A client that hangs up or a deadline that
 //! passes cancels the run in the kernel; a kernel that does not stop within the
@@ -33,6 +41,7 @@ const params = @import("params.zig");
 const pool = @import("pool.zig");
 const cache = @import("cache.zig");
 const log = @import("log.zig");
+const auth = @import("auth.zig");
 
 pub const Config = struct {
     max_rows: u64 = 100_000,
@@ -51,6 +60,9 @@ const Access = struct {
     cached: bool = false,
     pid: i64 = 0,
     scan: ?protocol.ScanCache = null,
+    who: []const u8 = "",
+    how: []const u8 = "",
+    params_hash: ?[32]u8 = null,
 };
 
 pub const App = struct {
@@ -60,6 +72,12 @@ pub const App = struct {
     cache: ?*cache.Cache,
     cfg: Config,
     log: *log.Log,
+    /// Whether callers must prove who they are; fixed at start.
+    auth: bool = false,
+    /// The callers and their grants; a reload swaps it under `keys_lock`, which
+    /// each check holds shared from start to end.
+    keys: ?*auth.Keys = null,
+    keys_lock: std.Thread.RwLock = .{},
 
     pub fn serve(self: *App, ex: *server.Exchange) void {
         const t0 = clock.ms();
@@ -82,6 +100,8 @@ pub const App = struct {
         if (acc.pid != 0) _ = l.int("kernel_pid", @intCast(acc.pid));
         if (acc.scan) |s| _ = l.int("scan_hits", s.hits).int("scan_misses", s.misses).int("scan_bytes", s.bytes);
         if (ex.tlsInfo()) |t| _ = l.str("tls_group", t.group).str("tls_suite", t.suite);
+        if (acc.who.len > 0) _ = l.str("who", acc.who).str("auth", acc.how);
+        if (acc.params_hash) |h| _ = l.str("params_sha256", &h);
         l.done();
     }
 
@@ -114,18 +134,73 @@ pub const App = struct {
         if (std.mem.eql(u8, path, "/v1/q") or std.mem.eql(u8, path, "/v1/q/")) {
             if (!onlyGet(self, a, ex, head, id)) return;
             var aw = std.Io.Writer.Allocating.init(a);
-            try self.cat.writeList(&aw.writer);
+            if (!try self.admit(a, ex, head, id, acc, null, &aw.writer)) return;
             return ex.respond(200, json_type, &.{}, aw.written());
         }
         const prefix = "/v1/q/";
         if (std.mem.startsWith(u8, path, prefix)) {
             const name = path[prefix.len..];
+            if (!try self.admit(a, ex, head, id, acc, name, null)) return;
             if (catalog.validName(name)) {
                 if (self.cat.find(name)) |i| return self.run(a, ex, head, i, id, acc);
             }
             return self.fail(a, ex, id, 404, "not_found", try std.fmt.allocPrint(a, "no endpoint `{s}`; GET /v1/q lists them", .{name[0..@min(name.len, 128)]}));
         }
         return self.fail(a, ex, id, 404, "not_found", "no such path; endpoints are under /v1/q/");
+    }
+
+    /// Admits the caller to `endpoint`, or with `list` writes the listing it may
+    /// see; otherwise answers 401 or 403 and returns false.
+    fn admit(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, acc: *Access, endpoint: ?[]const u8, list: ?*std.Io.Writer) !bool {
+        if (!self.auth) {
+            if (list) |w| try self.cat.writeList(w, null, self);
+            return true;
+        }
+        const challenge = [_]@import("../http/response.zig").Extra{.{ .name = "WWW-Authenticate", .value = "Bearer realm=\"vent\"" }};
+        self.keys_lock.lockShared();
+        defer self.keys_lock.unlockShared();
+        const keys = self.keys.?;
+        const caller: *const auth.Caller = blk: {
+            if (head.header("authorization")) |h| {
+                const token = bearer(h) orelse {
+                    self.failWith(a, ex, id, 401, "unauthorized", "the Authorization header takes `Bearer <key>`", &challenge);
+                    return false;
+                };
+                if (keys.byKey(token)) |c| break :blk c;
+                self.failWith(a, ex, id, 401, "unauthorized", "the key is not known", &challenge);
+                return false;
+            }
+            if (ex.tlsInfo()) |t| if (t.peer) |cn| {
+                if (keys.byCert(cn)) |c| break :blk c;
+                self.fail(a, ex, id, 403, "forbidden", try std.fmt.allocPrint(a, "the certificate `{s}` is not listed in the keys file", .{cn}));
+                return false;
+            };
+            self.failWith(a, ex, id, 401, "unauthorized", "this server takes an API key (Authorization: Bearer <key>) or a client certificate", &challenge);
+            return false;
+        };
+        acc.who = try a.dupe(u8, caller.name);
+        acc.how = @tagName(caller.kind);
+        if (endpoint) |e| if (!caller.allows(e)) {
+            self.fail(a, ex, id, 403, "forbidden", try std.fmt.allocPrint(a, "`{s}` may not call `{s}`", .{ caller.name, e[0..@min(e.len, 128)] }));
+            return false;
+        };
+        if (list) |w| try self.cat.writeList(w, allowedBy, caller);
+        return true;
+    }
+
+    fn allowedBy(ctx: *const anyopaque, name: []const u8) bool {
+        const caller: *const auth.Caller = @ptrCast(@alignCast(ctx));
+        return caller.allows(name);
+    }
+
+    /// Serves `keys` from the next request on; returns the keys it replaces,
+    /// which no request holds any more.
+    pub fn swapKeys(self: *App, keys: *auth.Keys) *auth.Keys {
+        self.keys_lock.lock();
+        defer self.keys_lock.unlock();
+        const old = self.keys.?;
+        self.keys = keys;
+        return old;
     }
 
     fn onlyGet(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id) bool {
@@ -153,6 +228,9 @@ pub const App = struct {
             .ok => |s| s,
             .bad => |m| return self.fail(a, ex, id, 400, "bad_param", m),
         };
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bound, &digest, .{});
+        acc.params_hash = std.fmt.bytesToHex(digest[0..16].*, .lower);
         const key = try std.mem.concat(a, u8, &.{ ep.name, "\x00", bound });
         if (self.cache) |c| {
             if (try c.get(a, key, t0)) |hit| {
@@ -330,6 +408,14 @@ pub const App = struct {
         l.done();
     }
 };
+
+/// The key in an `Authorization: Bearer <key>` value.
+fn bearer(value: []const u8) ?[]const u8 {
+    const scheme = "bearer ";
+    if (value.len <= scheme.len or !std.ascii.eqlIgnoreCase(value[0..scheme.len], scheme)) return null;
+    const token = std.mem.trim(u8, value[scheme.len..], " \t");
+    return if (token.len == 0) null else token;
+}
 
 fn codeFor(status: u16) []const u8 {
     return switch (status) {

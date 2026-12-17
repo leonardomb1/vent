@@ -21,6 +21,8 @@ const Opts = struct {
     scan_cache: ?u64 = null,
     /// Where the log goes; /dev/null when null.
     log_fd: ?posix.fd_t = null,
+    /// Callers and grants; null serves without auth.
+    keys: ?*vent.auth.Keys = null,
 };
 
 const Harness = struct {
@@ -66,6 +68,8 @@ const Harness = struct {
             .cache = if (opts.cache_ttl_ms > 0) &h.cache else null,
             .cfg = .{ .timeout_ms = opts.timeout_ms, .cancel_grace_ms = 3000, .max_rows = opts.max_rows },
             .log = &h.log,
+            .auth = opts.keys != null,
+            .keys = opts.keys,
         };
         h.ident = null;
         if (opts.tls) {
@@ -492,4 +496,61 @@ test "e2e: the basalt scan cache serves repeats from memory, any params, same ro
     const text = try tmp.dir.readFileAlloc(a, "log", 1 << 20);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "\"scan_misses\":1"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "\"scan_hits\":1"));
+}
+
+fn withAuth(h: *Harness, a: std.mem.Allocator, target: []const u8, key: []const u8) !Reply {
+    return h.raw(a, try std.fmt.allocPrint(a, "GET {s} HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {s}\r\nConnection: close\r\n\r\n", .{ target, key }));
+}
+
+test "e2e: API keys: who calls, what each may call, and what the log keeps" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const ops = vent.auth.newKey();
+    const fin = vent.auth.newKey();
+    const text = try std.fmt.allocPrint(a, "ops {s} *\nfin {s} finance/*\n", .{ vent.auth.hashHex(&ops), vent.auth.hashHex(&fin) });
+    var why = vent.auth.Refusal{};
+    var keys = vent.auth.Keys{ .arena = .init(std.testing.allocator), .callers = &.{} };
+    defer keys.deinit();
+    keys.callers = try vent.auth.parse(keys.arena.allocator(), text, "keys.txt", &why);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const logf = try tmp.dir.createFile("log", .{ .read = true });
+    defer logf.close();
+    const h = try Harness.start(std.testing.allocator, .{ .keys = &keys, .log_fd = logf.handle });
+    var stopped = false;
+    defer if (!stopped) h.stop();
+
+    const none = try h.get(a, "/v1/q/finance/revenue?desde=1995-01-01");
+    try std.testing.expectEqual(@as(u16, 401), none.status);
+    try std.testing.expect(std.mem.indexOf(u8, none.head, "WWW-Authenticate: Bearer") != null);
+    const ghost = try h.get(a, "/v1/q/no/such/endpoint");
+    try std.testing.expectEqual(@as(u16, 401), ghost.status);
+    const wrong = try withAuth(h, a, "/v1/q/hello", "vent_not-a-key");
+    try std.testing.expectEqual(@as(u16, 401), wrong.status);
+    const health = try h.get(a, "/healthz");
+    try std.testing.expectEqual(@as(u16, 200), health.status);
+
+    const ok = try withAuth(h, a, "/v1/q/finance/revenue?desde=1995-01-01", &fin);
+    try std.testing.expectEqual(@as(u16, 200), ok.status);
+    try std.testing.expectEqualStrings(revenue_1995, try ok.rows());
+    const forbidden = try withAuth(h, a, "/v1/q/hello", &fin);
+    try std.testing.expectEqual(@as(u16, 403), forbidden.status);
+    try std.testing.expectEqualStrings("forbidden", try forbidden.code(a));
+    const list = try withAuth(h, a, "/v1/q", &fin);
+    try std.testing.expect(std.mem.indexOf(u8, list.body, "finance/revenue") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list.body, "\"hello\"") == null);
+    const all = try withAuth(h, a, "/v1/q/hello", &ops);
+    try std.testing.expectEqual(@as(u16, 200), all.status);
+    const full = try withAuth(h, a, "/v1/q", &ops);
+    try std.testing.expect(std.mem.indexOf(u8, full.body, "\"hello\"") != null);
+
+    h.stop();
+    stopped = true;
+    const logged = try tmp.dir.readFileAlloc(a, "log", 1 << 20);
+    try std.testing.expect(std.mem.indexOf(u8, logged, "\"who\":\"fin\",\"auth\":\"key\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, logged, "\"params_sha256\":\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, logged, &fin) == null);
+    try std.testing.expect(std.mem.indexOf(u8, logged, &ops) == null);
+    try std.testing.expect(std.mem.indexOf(u8, logged, "1995-01-01") == null);
 }
