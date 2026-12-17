@@ -25,6 +25,8 @@ pub const Spawn = struct {
     threads: ?u32 = null,
     /// `--scan-cache`: the bytes the kernel keeps of the sources it read; null leaves it off.
     scan_cache: ?u64 = null,
+    /// The kernel's environment; null passes vent's own.
+    env: ?*const std.process.EnvMap = null,
 };
 
 pub const Event = union(enum) {
@@ -61,6 +63,7 @@ pub const Kernel = struct {
         k.child.stdout_behavior = .Pipe;
         k.child.stderr_behavior = .Inherit;
         k.child.cwd = opts.cwd;
+        k.child.env_map = opts.env;
         try k.child.spawn();
         k.idle_since_ms = clock.ms();
         return k;

@@ -130,11 +130,48 @@ pub fn load(gpa: std.mem.Allocator, root_path: []const u8, basalt: []const u8) !
     errdefer cat.deinit();
     const a = cat.arena.allocator();
     cat.root = try std.fs.cwd().realpathAlloc(a, root_path);
-    var root = try std.fs.openDirAbsolute(cat.root, .{ .iterate = true });
-    defer root.close();
-
     var problems: std.ArrayList(Problem) = .empty;
-    var files: std.ArrayList([]const u8) = .empty;
+    const files = try scan(a, gpa, cat.root, "endpoint", &problems);
+    var eps: std.ArrayList(Endpoint) = .empty;
+    var probes = Probes.init(gpa, basalt);
+    defer probes.deinit();
+    for (files) |f| {
+        const probe = try probes.get(a, f, &problems) orelse continue;
+        const ep = probeFile(a, probe, f, &problems) catch |e| {
+            try problems.append(a, .{ .file = f.rel, .msg = try std.fmt.allocPrint(a, "the kernel's answer could not be read: {s}", .{@errorName(e)}), .fatal = true });
+            continue;
+        } orelse continue;
+        try eps.append(a, ep);
+    }
+    std.mem.sort(Endpoint, eps.items, {}, lessEndpoint);
+    cat.endpoints = eps.items;
+    cat.problems = problems.items;
+    return cat;
+}
+
+/// A `.sql` file of the folder that is no module: its path from the folder
+/// (`/`-separated), its full path and folder, its text, and the hash of its text
+/// and every module's.
+pub const File = struct {
+    rel: []const u8,
+    path: []const u8,
+    dir: []const u8,
+    text: []const u8,
+    hash: u64,
+
+    /// The path without `.sql`: the endpoint's or feed's name.
+    pub fn name(self: File) []const u8 {
+        return self.rel[0 .. self.rel.len - ".sql".len];
+    }
+};
+
+/// The files under `root_abs` that are no module, sorted by path, read into `a`;
+/// the problems of the rest go to `problems`. `noun` names a file in them
+/// ("endpoint", "feed").
+pub fn scan(a: std.mem.Allocator, gpa: std.mem.Allocator, root_abs: []const u8, noun: []const u8, problems: *std.ArrayList(Problem)) ![]File {
+    var root = try std.fs.openDirAbsolute(root_abs, .{ .iterate = true });
+    defer root.close();
+    var rels: std.ArrayList([]const u8) = .empty;
     var modules: std.ArrayList([]const u8) = .empty;
     var walker = try root.walk(gpa);
     defer walker.deinit();
@@ -147,17 +184,16 @@ pub fn load(gpa: std.mem.Allocator, root_path: []const u8, basalt: []const u8) !
         const rel = try a.dupe(u8, entry.path);
         std.mem.replaceScalar(u8, rel, std.fs.path.sep, '/');
         if (entry.kind != .file) {
-            try problems.append(a, .{ .file = rel, .msg = "skipped: only regular files are served, not symlinks", .fatal = false });
+            try problems.append(a, .{ .file = rel, .msg = "skipped: only regular files are read, not symlinks", .fatal = false });
             continue;
         }
-        const name = rel[0 .. rel.len - ".sql".len];
-        if (!validName(name)) {
-            try problems.append(a, .{ .file = rel, .msg = "an endpoint name takes letters, digits, `-` and `_` in each folder and file name; rename the file", .fatal = true });
+        if (!validName(rel[0 .. rel.len - ".sql".len])) {
+            try problems.append(a, .{ .file = rel, .msg = try std.fmt.allocPrint(a, "a {s} name takes letters, digits, `-` and `_` in each folder and file name; rename the file", .{noun}), .fatal = true });
             continue;
         }
-        try files.append(a, rel);
+        try rels.append(a, rel);
     }
-    std.mem.sort([]const u8, files.items, {}, lessStr);
+    std.mem.sort([]const u8, rels.items, {}, lessStr);
     std.mem.sort([]const u8, modules.items, {}, lessStr);
     var mh = std.hash.Wyhash.init(0);
     for (modules.items) |rel| {
@@ -167,57 +203,71 @@ pub fn load(gpa: std.mem.Allocator, root_path: []const u8, basalt: []const u8) !
         mh.update("\x00");
     }
     const modules_hash = mh.final();
-
-    var eps: std.ArrayList(Endpoint) = .empty;
-    var probes = std.StringHashMap(*kernel.Kernel).init(gpa);
-    defer {
-        var it = probes.valueIterator();
-        while (it.next()) |k| k.*.close(2000);
-        probes.deinit();
-    }
-    for (files.items) |rel| {
-        const path = try std.fs.path.join(a, &.{ cat.root, rel });
-        const dir = std.fs.path.dirname(path) orelse cat.root;
+    var files: std.ArrayList(File) = .empty;
+    for (rels.items) |rel| {
         const text = root.readFileAlloc(a, rel, max_file) catch |e| {
             try problems.append(a, .{ .file = rel, .msg = if (e == error.FileTooBig) "larger than 1 MiB" else @errorName(e), .fatal = true });
             continue;
         };
-        const gop = try probes.getOrPut(dir);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = kernel.Kernel.spawn(gpa, .{ .basalt = basalt, .cwd = dir }) catch |e| {
-                _ = probes.remove(dir);
-                try problems.append(a, .{ .file = rel, .msg = try std.fmt.allocPrint(a, "cannot start `{s} kernel`: {s}", .{ basalt, @errorName(e) }), .fatal = true });
-                continue;
-            };
-        }
-        const probe = gop.value_ptr.*;
-        const ep = probeFile(a, probe, rel, path, dir, text, std.hash.Wyhash.hash(modules_hash, text), &problems) catch |e| {
-            try problems.append(a, .{ .file = rel, .msg = try std.fmt.allocPrint(a, "the kernel's answer could not be read: {s}", .{@errorName(e)}), .fatal = true });
-            continue;
-        } orelse continue;
-        try eps.append(a, ep);
+        const path = try std.fs.path.join(a, &.{ root_abs, rel });
+        try files.append(a, .{ .rel = rel, .path = path, .dir = std.fs.path.dirname(path) orelse root_abs, .text = text, .hash = std.hash.Wyhash.hash(modules_hash, text) });
     }
-    std.mem.sort(Endpoint, eps.items, {}, lessEndpoint);
-    cat.endpoints = eps.items;
-    cat.problems = problems.items;
-    return cat;
+    return files.items;
 }
 
-fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, rel: []const u8, path: []const u8, dir: []const u8, text: []const u8, hash: u64, problems: *std.ArrayList(Problem)) !?Endpoint {
-    const chk = try probe.ask(a, "check", text, null, probe_timeout_ms) orelse {
-        try problems.append(a, .{ .file = rel, .msg = "the probe kernel did not answer `check`", .fatal = true });
-        return null;
+/// One probe kernel per folder, started in it, for the questions loading asks.
+pub const Probes = struct {
+    gpa: std.mem.Allocator,
+    basalt: []const u8,
+    map: std.StringHashMap(*kernel.Kernel),
+
+    pub fn init(gpa: std.mem.Allocator, basalt: []const u8) Probes {
+        return .{ .gpa = gpa, .basalt = basalt, .map = .init(gpa) };
+    }
+
+    pub fn deinit(self: *Probes) void {
+        var it = self.map.valueIterator();
+        while (it.next()) |k| k.*.close(2000);
+        self.map.deinit();
+    }
+
+    /// The probe of `f`'s folder; null once `problems` says why none started.
+    pub fn get(self: *Probes, a: std.mem.Allocator, f: File, problems: *std.ArrayList(Problem)) !?*kernel.Kernel {
+        const gop = try self.map.getOrPut(f.dir);
+        if (gop.found_existing) return gop.value_ptr.*;
+        gop.value_ptr.* = kernel.Kernel.spawn(self.gpa, .{ .basalt = self.basalt, .cwd = f.dir }) catch |e| {
+            _ = self.map.remove(f.dir);
+            try problems.append(a, .{ .file = f.rel, .msg = try std.fmt.allocPrint(a, "cannot start `{s} kernel`: {s}", .{ self.basalt, @errorName(e) }), .fatal = true });
+            return null;
+        };
+        return gop.value_ptr.*;
+    }
+};
+
+/// Has `probe` check `f`; false when basalt found an error in it, which
+/// `problems` then holds. A transient one (a database that is down) is reported
+/// and passes.
+pub fn check(a: std.mem.Allocator, probe: *kernel.Kernel, f: File, problems: *std.ArrayList(Problem)) !bool {
+    const chk = try probe.ask(a, "check", f.text, null, probe_timeout_ms) orelse {
+        try problems.append(a, .{ .file = f.rel, .msg = "the probe kernel did not answer `check`", .fatal = true });
+        return false;
     };
     const st = try protocol.parse(protocol.Status, a, chk);
-    var bad = false;
+    var ok = true;
     for (st.diagnostics orelse &.{}) |d| {
         if (!std.mem.eql(u8, d.level, "error")) continue;
         const transient = d.class != null and std.mem.eql(u8, d.class.?, "transient");
-        const where = if (d.file != null and !std.mem.eql(u8, d.file.?, "script")) try std.fmt.allocPrint(a, "{s} (included from {s})", .{ d.file.?, rel }) else rel;
+        const where = if (d.file != null and !std.mem.eql(u8, d.file.?, "script")) try std.fmt.allocPrint(a, "{s} (included from {s})", .{ d.file.?, f.rel }) else f.rel;
         try problems.append(a, .{ .file = where, .line = d.line, .col = d.col, .msg = d.msg, .fatal = !transient });
-        if (!transient) bad = true;
+        if (!transient) ok = false;
     }
-    if (bad) return null;
+    return ok;
+}
+
+fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, f: File, problems: *std.ArrayList(Problem)) !?Endpoint {
+    if (!try check(a, probe, f, problems)) return null;
+    const text = f.text;
+    const rel = f.rel;
 
     const probe_text = try std.mem.concat(a, u8, &.{ text, "\n;\nSELECT $" });
     const cl = try probe.ask(a, "complete", probe_text, probe_text.len, probe_timeout_ms) orelse {
@@ -242,12 +292,12 @@ fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, rel: []const u8, path:
     }
     std.mem.sort(Param, params.items, {}, lessParam);
     return .{
-        .name = rel[0 .. rel.len - ".sql".len],
-        .path = path,
-        .dir = dir,
+        .name = f.name(),
+        .path = f.path,
+        .dir = f.dir,
         .script_json = try json.allocString(a, text),
         .params = params.items,
-        .hash = hash,
+        .hash = f.hash,
     };
 }
 

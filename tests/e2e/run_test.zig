@@ -1286,3 +1286,7 @@ test "e2e: TLS records half in hold no worker, and the request is served whole a
         try std.testing.expectEqualStrings("HTTP/1.1 200", got[0..n]);
     }
 }
+
+test {
+    _ = @import("cdc_test.zig");
+}

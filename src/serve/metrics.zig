@@ -169,18 +169,7 @@ pub const Metrics = struct {
     pub fn write(self: *Metrics, w: *std.Io.Writer) !void {
         self.eps_mu.lock();
         defer self.eps_mu.unlock();
-        try head(w, "vent_build_info", "gauge", "vent's version, as a label");
-        try w.print("vent_build_info{{version=\"{s}\"}} 1\n", .{build_options.version});
-        try head(w, "process_start_time_seconds", "gauge", "When vent started, in seconds since the epoch");
-        try w.print("process_start_time_seconds {d}\n", .{self.started_s});
-        try head(w, "process_resident_memory_bytes", "gauge", "vent's resident memory, its kernels apart");
-        try w.print("process_resident_memory_bytes {d}\n", .{rss(std.os.linux.getpid())});
-        const ru = std.posix.getrusage(std.posix.rusage.SELF);
-        const cpu_us: u64 = @intCast(@max(0, (ru.utime.sec + ru.stime.sec) * std.time.us_per_s + ru.utime.usec + ru.stime.usec));
-        try head(w, "process_cpu_seconds_total", "counter", "CPU time vent spent, user and system, its kernels apart");
-        try w.print("process_cpu_seconds_total {d}.{d:0>6}\n", .{ cpu_us / std.time.us_per_s, cpu_us % std.time.us_per_s });
-        try head(w, "process_open_fds", "gauge", "File descriptors vent holds open");
-        try w.print("process_open_fds {d}\n", .{openFds()});
+        try writeProcess(w, self.started_s);
 
         try head(w, "vent_requests_total", "counter", "Requests answered, by endpoint and status code");
         for (0..self.eps.items.len + 1) |i| for (&self.at(i).requests, 0..) |*c, j| {
@@ -320,6 +309,23 @@ pub const Metrics = struct {
         }
     }
 };
+
+/// vent's version and its process: start time, memory, CPU and open files, its
+/// kernels apart.
+pub fn writeProcess(w: *std.Io.Writer, started_s: i64) !void {
+    try head(w, "vent_build_info", "gauge", "vent's version, as a label");
+    try w.print("vent_build_info{{version=\"{s}\"}} 1\n", .{build_options.version});
+    try head(w, "process_start_time_seconds", "gauge", "When vent started, in seconds since the epoch");
+    try w.print("process_start_time_seconds {d}\n", .{started_s});
+    try head(w, "process_resident_memory_bytes", "gauge", "vent's resident memory, its kernels apart");
+    try w.print("process_resident_memory_bytes {d}\n", .{rss(std.os.linux.getpid())});
+    const ru = std.posix.getrusage(std.posix.rusage.SELF);
+    const cpu_us: u64 = @intCast(@max(0, (ru.utime.sec + ru.stime.sec) * std.time.us_per_s + ru.utime.usec + ru.stime.usec));
+    try head(w, "process_cpu_seconds_total", "counter", "CPU time vent spent, user and system, its kernels apart");
+    try w.print("process_cpu_seconds_total {d}.{d:0>6}\n", .{ cpu_us / std.time.us_per_s, cpu_us % std.time.us_per_s });
+    try head(w, "process_open_fds", "gauge", "File descriptors vent holds open");
+    try w.print("process_open_fds {d}\n", .{openFds()});
+}
 
 fn head(w: *std.Io.Writer, name: []const u8, kind: []const u8, text: []const u8) !void {
     try w.print("# HELP {s} {s}.\n# TYPE {s} {s}\n", .{ name, text, name, kind });

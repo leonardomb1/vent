@@ -1,9 +1,11 @@
 # vent
 
-vent serves a folder of [basalt](https://github.com/leonardomb1/basalt) SQL files
-as a JSON HTTP API. basalt is the data plane; vent is the control plane in front
-of it: it runs a pool of `basalt kernel` processes, checks every request before a
-kernel sees it, and answers in JSON. One static binary, no dependencies, written
+vent is a front end to [basalt](https://github.com/leonardomb1/basalt) for a
+folder of its SQL files. `vent http` serves the folder as a JSON HTTP API; `vent
+cdc` runs each file as a feed on its own schedule, keeping tables in sync (see
+[Feeds](#feeds)). basalt is the data plane; vent is the control plane in front of
+it: it runs `basalt kernel` processes, checks every file and every request before
+a kernel sees it, and reports on them. One static binary, no dependencies, written
 in Zig.
 
 Clients never send SQL. The operator writes the SQL files; clients call them by
@@ -292,6 +294,59 @@ public CAs do not take them yet.
   per-address limits still count connections, which a proxy shares among its
   clients, so behind one they apply to the proxy (or to nothing, from loopback):
   limits per client belong in the proxy.
+
+## Feeds
+
+`vent cdc feeds/` runs every `.sql` file under `feeds/` as a feed: basalt reads,
+merges and writes, and vent schedules each feed, gives it its own kernel and
+reports on it. It keeps no state: a feed's position lives in its target table.
+The rules of `vent http`'s folder hold (names, `_` modules, everything checked by
+basalt before anything runs), and the first line of a feed may hold its schedule:
+
+```sql
+-- @cdc every=1s idle=5s timeout=280s paused=false
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `every` | `5s` | Wait after a run that loaded rows |
+| `idle` | `30s` | Longest wait while nothing changes; a run that loads nothing backs off from `every` to it |
+| `timeout` | `280s` | A run past this is cancelled, and the feed halts until its SQL changes or vent restarts |
+| `paused` | `false` | Does not run the feed |
+
+A failed run backs off from `every` (at least 1s) for an error basalt calls
+transient, from 30s for any other, doubling up to 5 minutes. A feed's first load
+(until it first loads) runs in `--heavy-slots` (1), the rest in `--poll-slots`
+(4), so a long backfill never holds up the feeds caught up.
+
+```console
+$ vent check cdc feeds/                  # each feed and its schedule
+$ vent cdc feeds/ --listen 0.0.0.0:9100 --secrets-dir /run/secrets
+```
+
+- **Secrets.** Each file in `--secrets-dir` is an environment variable of the
+  kernels, named by the file, read before each run, so a rotated secret reaches
+  the next one (a feed reads it with `LET k = env('NAME')`). `GITHUB_TOKEN` never
+  reaches a kernel.
+- **Kernels.** A feed keeps its kernel while its file, its modules and its
+  secrets stay the same; a run that fails, times out or is stopped closes it.
+  `--kernel-threads` (1) sizes each.
+- **Reloads.** SIGHUP, and `--watch 10s` when a file changes, load the folder
+  again and run it once basalt accepts every file; a changed feed starts afresh,
+  an unchanged one keeps its schedule, a removed one stops. A folder basalt
+  refuses leaves the last good one running.
+- **Probes and metrics.** `--listen` (127.0.0.1:9100) serves `/healthz`,
+  `/readyz` (503 until feeds run, then their version) and `/metrics`:
+  `cdc_runs_total{feed,result}` (`loaded`, `quiet`, `failed`, `timeout`,
+  `stopped`), `cdc_rows_total`, `cdc_loads_failed_total` (loads a
+  `FOR EACH ... ON ERROR CONTINUE` went on past), `cdc_last_success_timestamp_seconds`,
+  `cdc_halted`, `cdc_paused`, `cdc_version_info{commit}`, `cdc_commit_rejected`
+  and `cdc_last_sync_timestamp_seconds`, the names basalt-cdc uses. With
+  `--otlp-endpoint` each run is a span.
+- **One writer.** Two `vent cdc` on the same feeds would run each twice into its
+  target, so keep one replica and replace it stopped first (Kubernetes'
+  `strategy: Recreate`). SIGTERM cancels the runs in flight (basalt commits a load
+  whole, so none is left half written) and exits once they stopped.
 
 ## Development
 

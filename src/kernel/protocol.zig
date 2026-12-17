@@ -69,6 +69,11 @@ pub const Status = struct {
     truncated: bool = false,
     elapsed_ms: ?u64 = null,
     rows_read: ?u64 = null,
+    /// A run's loads that committed and that failed (a FOR EACH ... ON ERROR
+    /// CONTINUE goes on past one), and the rows they wrote.
+    loads_ok: ?u64 = null,
+    loads_failed: ?u64 = null,
+    rows_loaded: ?u64 = null,
     @"error": ?ErrorInfo = null,
     diagnostics: ?[]const Diagnostic = null,
     complete: ?Complete = null,
@@ -95,6 +100,12 @@ pub fn writeRun(w: *std.Io.Writer, id: u64, script_json: []const u8, params_json
     try w.print("{{\"op\":\"run\",\"id\":\"{d}\",\"format\":\"json\",\"max_rows\":{d},\"params\":{s},\"script\":{s}}}\n", .{ id, max_rows, params_json, script_json });
 }
 
+/// A `run` of a whole script with no params, in the kernel's own format and row
+/// limit: what a feed sends, its rows (if it answers any) unread.
+pub fn writeRunScript(w: *std.Io.Writer, id: u64, script_json: []const u8) !void {
+    try w.print("{{\"op\":\"run\",\"id\":\"{d}\",\"script\":{s}}}\n", .{ id, script_json });
+}
+
 pub fn writeCancel(w: *std.Io.Writer, id: u64) !void {
     try w.print("{{\"op\":\"cancel\",\"id\":\"{d}\"}}\n", .{id});
 }
@@ -114,6 +125,7 @@ test "protocol: requests are one JSON line each" {
     try writeRun(&w, 7, "\"SELECT 1;\"", "{\"a\":1}", 100);
     try writeCancel(&w, 7);
     try writeAsk(&w, "hover", 8, "SELECT \"x\";", 3);
+    try writeRunScript(&w, 9, "\"LOAD INTO 't.csv' AS SELECT 1;\"");
     var lines = std.mem.splitScalar(u8, w.buffered(), '\n');
     var n: usize = 0;
     while (lines.next()) |l| {
@@ -122,7 +134,17 @@ test "protocol: requests are one JSON line each" {
         v.deinit();
         n += 1;
     }
-    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqual(@as(usize, 4), n);
+}
+
+test "protocol: a run's status gives its loads and the rows they wrote" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const line = "{\"type\":\"status\",\"id\":\"9\",\"ok\":true,\"loads_ok\":2,\"loads_failed\":1,\"rows_read\":10,\"rows_loaded\":7,\"lanes\":1}";
+    const s = try parse(Status, ar.allocator(), line);
+    try std.testing.expectEqual(@as(?u64, 2), s.loads_ok);
+    try std.testing.expectEqual(@as(?u64, 1), s.loads_failed);
+    try std.testing.expectEqual(@as(?u64, 7), s.rows_loaded);
 }
 
 test "protocol: a status frame decodes with its error, unknown fields ignored" {

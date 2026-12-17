@@ -1,5 +1,7 @@
-//! The commands: `http` answers HTTP for a folder of SQL files, `check http` loads
-//! the folder as `http` would and lists what it would serve, `version` and `help`.
+//! The commands: `http` answers HTTP for a folder of SQL files, `cdc` runs a
+//! folder of feeds on their schedules (cdc.zig), `check http` and `check cdc` load
+//! a folder as each would and list what it would serve or run, `key`, `version`
+//! and `help`.
 //!
 //! `http` refuses to start rather than serve a folder with a broken file in it.
 //! With `--tls-cert` and `--tls-key` it serves HTTPS (TLS 1.3, hybrid
@@ -39,15 +41,21 @@ const identity = @import("../tls/identity.zig");
 const peer = @import("../tls/peer.zig");
 const auth = @import("../serve/auth.zig");
 const key_cmd = @import("key.zig");
+const cdc_cmd = @import("cdc.zig");
 const metrics = @import("../serve/metrics.zig");
 const exporter = @import("../otel/exporter.zig");
 
 const usage =
-    \\vent: an HTTP JSON API over a folder of basalt SQL files
+    \\vent: a front end to basalt, for a folder of its SQL files
     \\
-    \\  vent http <folder> [options]    serve every .sql file under <folder>
+    \\  vent http <folder> [options]    serve every .sql file under <folder> as a
+    \\                                  JSON HTTP API
+    \\  vent cdc <folder> [options]     run every .sql file under <folder> as a feed,
+    \\                                  on the schedule its `-- @cdc` line gives
     \\  vent check http <folder> [--basalt PATH]
     \\                                  check the folder and list its endpoints
+    \\  vent check cdc <folder> [--basalt PATH]
+    \\                                  check the folder and list its feeds
     \\  vent key new <name> --keys FILE --grant GLOB [--grant GLOB ...] [--cert]
     \\                                  add a caller: prints a new API key once, or
     \\                                  with --cert lists a client certificate name
@@ -82,6 +90,7 @@ pub fn run(gpa: std.mem.Allocator) !u8 {
     const cmd = argv[1];
     const rest: []const []const u8 = @ptrCast(argv[2..]);
     if (std.mem.eql(u8, cmd, "http")) return httpCmd(gpa, rest, err);
+    if (std.mem.eql(u8, cmd, "cdc")) return cdc_cmd.run(gpa, rest, err);
     if (std.mem.eql(u8, cmd, "check")) return check(gpa, rest, out, err);
     if (std.mem.eql(u8, cmd, "key")) return key_cmd.run(gpa, rest, out, err);
     if (std.mem.eql(u8, cmd, "version") or std.mem.eql(u8, cmd, "--version")) {
@@ -99,6 +108,8 @@ pub fn run(gpa: std.mem.Allocator) !u8 {
 fn help(w: *std.Io.Writer) !void {
     try w.writeAll(usage);
     for (args_mod.specs) |s| try w.print("  {s:<18} {s}\n", .{ s.flag, s.what });
+    try w.writeAll("\ncdc options:\n\n");
+    for (args_mod.cdc_specs) |s| try w.print("  {s:<18} {s}\n", .{ s.flag, s.what });
 }
 
 var stop_requested = std.atomic.Value(bool).init(false);
@@ -219,28 +230,8 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
             return 2;
         }
     }
-    if (opts.log_file == null and (opts.log_max_size != null or opts.log_keep != null)) {
-        try err.writeAll("error: --log-max-size and --log-keep rotate the --log-file; give it too\n");
-        return 2;
-    }
-    if ((opts.log_keep orelse 0) > 1000) {
-        try err.writeAll("error: --log-keep takes at most 1000 rotated files\n");
-        return 2;
-    }
     var lg = log.Log{ .min = opts.log_level };
-    if (opts.log_file) |given| {
-        const path = std.fs.cwd().realpathAlloc(arena.allocator(), given) catch |e| switch (e) {
-            error.FileNotFound => given,
-            else => {
-                try err.print("error: cannot resolve the log file `{s}`: {s}\n", .{ given, @errorName(e) });
-                return 1;
-            },
-        };
-        lg.openFile(path, opts.log_max_size orelse args_mod.default_log_max_size, @intCast(opts.log_keep orelse args_mod.default_log_keep)) catch |e| {
-            try err.print("error: cannot open the log file `{s}`: {s}\n", .{ given, @errorName(e) });
-            return 1;
-        };
-    }
+    if (try openLog(arena.allocator(), &lg, opts.log_file, opts.log_max_size, opts.log_keep, err)) |code| return code;
     defer lg.close();
     if (opts.watch_ms) |w| if (w < std.time.ms_per_s) {
         try err.writeAll("error: --watch takes 1s or more\n");
@@ -252,7 +243,7 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
     };
     var cat_ours = true;
     defer if (cat_ours) cat.deinit();
-    logProblems(gpa, &lg, &cat);
+    logProblems(gpa, &lg, cat.problems);
     if (cat.fatal()) {
         try err.writeAll("error: the folder has files basalt refuses (above); fix them, or move them under a `_` folder\n");
         return 1;
@@ -262,14 +253,7 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
         return 1;
     }
 
-    const otlp_ep: ?exporter.Endpoint = if (opts.otlp_endpoint) |u| exporter.parseEndpoint(arena.allocator(), u) catch |e| {
-        switch (e) {
-            error.NotHttp => try err.print("error: --otlp-endpoint takes an http:// URL, not `{s}`: vent sends traces in plain HTTP, to a collector agent beside it that forwards them over its own TLS\n", .{u}),
-            error.BadUrl => try err.print("error: --otlp-endpoint takes http://host[:port][/path], such as http://127.0.0.1:4318, not `{s}`\n", .{u}),
-            error.OutOfMemory => return e,
-        }
-        return 2;
-    } else null;
+    const otlp_ep: ?exporter.Endpoint = if (opts.otlp_endpoint) |u| try otlpEndpoint(arena.allocator(), u, err) orelse return 2 else null;
     const cpus = std.Thread.getCpuCount() catch 4;
     const max_total = opts.kernels orelse cpus;
     const fds = raiseFdLimit();
@@ -456,11 +440,49 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
     return 0;
 }
 
-/// Logs what basalt said of the folder's files.
-fn logProblems(gpa: std.mem.Allocator, lg: *log.Log, cat: *const catalog.Catalog) void {
-    for (cat.problems) |p| {
+/// Opens `--log-file` into `lg` after checking the rotation flags go with it;
+/// the exit code when it cannot.
+pub fn openLog(a: std.mem.Allocator, lg: *log.Log, file: ?[]const u8, max_size: ?usize, keep: ?usize, err: *std.Io.Writer) !?u8 {
+    if (file == null and (max_size != null or keep != null)) {
+        try err.writeAll("error: --log-max-size and --log-keep rotate the --log-file; give it too\n");
+        return 2;
+    }
+    if ((keep orelse 0) > 1000) {
+        try err.writeAll("error: --log-keep takes at most 1000 rotated files\n");
+        return 2;
+    }
+    const given = file orelse return null;
+    const path = std.fs.cwd().realpathAlloc(a, given) catch |e| switch (e) {
+        error.FileNotFound => given,
+        else => {
+            try err.print("error: cannot resolve the log file `{s}`: {s}\n", .{ given, @errorName(e) });
+            return 1;
+        },
+    };
+    lg.openFile(path, max_size orelse args_mod.default_log_max_size, @intCast(keep orelse args_mod.default_log_keep)) catch |e| {
+        try err.print("error: cannot open the log file `{s}`: {s}\n", .{ given, @errorName(e) });
+        return 1;
+    };
+    return null;
+}
+
+/// `--otlp-endpoint`'s collector; null once `err` says why it is refused.
+pub fn otlpEndpoint(a: std.mem.Allocator, u: []const u8, err: *std.Io.Writer) !?exporter.Endpoint {
+    return exporter.parseEndpoint(a, u) catch |e| {
+        switch (e) {
+            error.NotHttp => try err.print("error: --otlp-endpoint takes an http:// URL, not `{s}`: vent sends traces in plain HTTP, to a collector agent beside it that forwards them over its own TLS\n", .{u}),
+            error.BadUrl => try err.print("error: --otlp-endpoint takes http://host[:port][/path], such as http://127.0.0.1:4318, not `{s}`\n", .{u}),
+            error.OutOfMemory => return e,
+        }
+        return null;
+    };
+}
+
+/// Logs what basalt said of a folder's files.
+pub fn logProblems(gpa: std.mem.Allocator, lg: *log.Log, problems: []const catalog.Problem) void {
+    for (problems) |p| {
         var l = lg.line(gpa, if (p.fatal) .@"error" else .warn);
-        _ = l.str("msg", if (p.fatal) "endpoint refused" else "endpoint warning").str("file", p.file);
+        _ = l.str("msg", if (p.fatal) "file refused" else "file warning").str("file", p.file);
         if (p.line) |n| _ = l.int("line", n);
         if (p.col) |n| _ = l.int("col", n);
         _ = l.str("problem", p.msg);
@@ -478,7 +500,7 @@ pub fn reloadFolder(gpa: std.mem.Allocator, dir: []const u8, basalt: []const u8,
         l.done();
         return false;
     };
-    logProblems(gpa, lg, &cat);
+    logProblems(gpa, lg, cat.problems);
     const refusal: ?[]const u8 = if (cat.fatal()) "basalt refuses files in it (above)" else if (cat.endpoints.len == 0) "it holds no .sql file to serve" else null;
     if (refusal) |r| {
         cat.deinit();
@@ -522,11 +544,11 @@ fn raiseFdLimit() usize {
 }
 
 /// Logs when sending traces starts failing and when it works again.
-const OtlpReport = struct {
+pub const OtlpReport = struct {
     gpa: std.mem.Allocator,
     lg: *log.Log,
 
-    fn say(ctx: *anyopaque, ok: bool, why: []const u8) void {
+    pub fn say(ctx: *anyopaque, ok: bool, why: []const u8) void {
         const self: *OtlpReport = @ptrCast(@alignCast(ctx));
         var l = self.lg.line(self.gpa, if (ok) .info else .warn);
         _ = l.str("msg", if (ok) "otlp export works again" else "otlp export failing; spans are dropped until it works");
@@ -614,8 +636,9 @@ fn reload(gpa: std.mem.Allocator, opts: *const args_mod.Http, cfg: *tls.Config, 
 }
 
 fn check(gpa: std.mem.Allocator, rest: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
+    if (rest.len > 0 and std.mem.eql(u8, rest[0], "cdc")) return cdc_cmd.check(gpa, rest[1..], out, err);
     if (rest.len == 0 or !std.mem.eql(u8, rest[0], "http")) {
-        try err.writeAll("error: `vent check` takes what to check: `vent check http <folder>`; see `vent help`\n");
+        try err.writeAll("error: `vent check` takes what to check: `vent check http <folder>` or `vent check cdc <folder>`; see `vent help`\n");
         return 2;
     }
     var opts = args_mod.Http{};
@@ -669,7 +692,7 @@ fn loopback(addr: std.net.Address) bool {
 }
 
 /// The basalt binary: `--basalt`'s path when given, else `basalt` on the PATH.
-fn findBasalt(a: std.mem.Allocator, given: ?[]const u8, err: *std.Io.Writer) !?[]const u8 {
+pub fn findBasalt(a: std.mem.Allocator, given: ?[]const u8, err: *std.Io.Writer) !?[]const u8 {
     if (given) |p| {
         const abs = std.fs.cwd().realpathAlloc(a, p) catch {
             try err.print("error: --basalt `{s}`: no such file\n", .{p});

@@ -1,4 +1,4 @@
-//! The flags of `vent http` and `vent check http`. Each takes `--flag value` or
+//! The flags of `vent http`, `vent cdc` and `vent check`. Each takes `--flag value` or
 //! `--flag=value`, but a switch (`--tls-pq-only`) takes no value; a bad value is
 //! refused with what the flag takes, and the command exits 2. A flag given twice
 //! takes the last value, but `--trusted-proxy`, a list, takes every one.
@@ -49,6 +49,23 @@ pub const Http = struct {
     trusted_proxy: Trusted = .{},
 };
 
+pub const Cdc = struct {
+    dir: ?[]const u8 = null,
+    listen: []const u8 = "127.0.0.1:9100",
+    basalt: ?[]const u8 = null,
+    kernel_threads: ?u32 = null,
+    poll_slots: usize = 4,
+    heavy_slots: usize = 1,
+    secrets_dir: ?[]const u8 = null,
+    watch_ms: ?u64 = null,
+    log_level: log.Level = .info,
+    log_file: ?[]const u8 = null,
+    log_max_size: ?usize = null,
+    log_keep: ?usize = null,
+    otlp_endpoint: ?[]const u8 = null,
+    otlp_sample: ?f64 = null,
+};
+
 /// The proxies whose X-Forwarded-For names the client (`--trusted-proxy`).
 pub const Trusted = struct {
     ranges: [max_trusted]ip.Cidr = undefined,
@@ -70,15 +87,26 @@ const Kind = enum { text, count, duration, size, isolation, level, switch_, rati
 const Spec = struct { flag: []const u8, field: []const u8, kind: Kind, what: []const u8 };
 
 /// Every flag, the field it sets, and what it takes.
+/// The flags `vent http` and `vent cdc` share.
+const common = [_]Spec{
+    .{ .flag = "--basalt", .field = "basalt", .kind = .text, .what = "the path of the basalt binary" },
+    .{ .flag = "--watch", .field = "watch_ms", .kind = .duration, .what = "how often to look for changed .sql files in the folder and reload it, such as 10s (SIGHUP reloads it too)" },
+    .{ .flag = "--log-level", .field = "log_level", .kind = .level, .what = "debug, info, warn or error" },
+    .{ .flag = "--log-file", .field = "log_file", .kind = .text, .what = "a file to log to instead of stderr, reopened on SIGHUP" },
+    .{ .flag = "--log-max-size", .field = "log_max_size", .kind = .size, .what = "the size at which the log file is rotated, such as 100MiB (0 leaves it to SIGHUP)" },
+    .{ .flag = "--log-keep", .field = "log_keep", .kind = .count, .what = "how many rotated log files are kept, a number from 1" },
+    .{ .flag = "--otlp-endpoint", .field = "otlp_endpoint", .kind = .text, .what = "the http:// base URL of an OpenTelemetry collector to send traces to, such as http://127.0.0.1:4318" },
+    .{ .flag = "--otlp-sample", .field = "otlp_sample", .kind = .ratio, .what = "the share of requests or feed runs traced, from 0 to 1, such as 0.1 (a caller's traceparent decides for its own request)" },
+};
+
+/// `vent http`'s own flags, then the common ones.
 pub const specs = [_]Spec{
     .{ .flag = "--listen", .field = "listen", .kind = .text, .what = "an address and port, such as 127.0.0.1:8080 or [::1]:8080" },
-    .{ .flag = "--basalt", .field = "basalt", .kind = .text, .what = "the path of the basalt binary" },
     .{ .flag = "--kernels", .field = "kernels", .kind = .count, .what = "the most kernels alive at once, a number from 1" },
     .{ .flag = "--per-query", .field = "per_query", .kind = .count, .what = "the most kernels one endpoint holds, a number from 1" },
     .{ .flag = "--isolation", .field = "isolation", .kind = .isolation, .what = "query (warm kernels per SQL file) or request (a fresh kernel per request)" },
     .{ .flag = "--kernel-threads", .field = "kernel_threads", .kind = .count, .what = "the threads each kernel runs a query on, a number from 1" },
     .{ .flag = "--kernel-idle", .field = "kernel_idle_ms", .kind = .duration, .what = "how long an idle kernel is kept, such as 5m" },
-    .{ .flag = "--watch", .field = "watch_ms", .kind = .duration, .what = "how often to look for changed .sql files in the folder and reload it, such as 10s (SIGHUP reloads it too)" },
     .{ .flag = "--timeout", .field = "timeout_ms", .kind = .duration, .what = "how long a query may run, such as 30s" },
     .{ .flag = "--queue-timeout", .field = "queue_timeout_ms", .kind = .duration, .what = "how long a request waits for a kernel, such as 5s" },
     .{ .flag = "--max-rows", .field = "max_rows", .kind = .count, .what = "the most rows an answer holds, a number from 1" },
@@ -99,25 +127,36 @@ pub const specs = [_]Spec{
     .{ .flag = "--tls-client-ca", .field = "tls_client_ca", .kind = .text, .what = "the PEM CAs a client certificate must reach (mutual TLS); needs --keys" },
     .{ .flag = "--keys", .field = "keys", .kind = .text, .what = "the keys file: who may call which endpoints (see `vent key`)" },
     .{ .flag = "--public", .field = "public", .kind = .switch_, .what = "nothing: it serves every endpoint to anyone, on purpose, without --keys" },
-    .{ .flag = "--log-level", .field = "log_level", .kind = .level, .what = "debug, info, warn or error" },
-    .{ .flag = "--log-file", .field = "log_file", .kind = .text, .what = "a file to log to instead of stderr, reopened on SIGHUP" },
-    .{ .flag = "--log-max-size", .field = "log_max_size", .kind = .size, .what = "the size at which the log file is rotated, such as 100MiB (0 leaves it to SIGHUP)" },
-    .{ .flag = "--log-keep", .field = "log_keep", .kind = .count, .what = "how many rotated log files are kept, a number from 1" },
     .{ .flag = "--metrics-listen", .field = "metrics_listen", .kind = .text, .what = "an address and port to serve Prometheus /metrics on, in plain HTTP, such as 127.0.0.1:9464" },
-    .{ .flag = "--otlp-endpoint", .field = "otlp_endpoint", .kind = .text, .what = "the http:// base URL of an OpenTelemetry collector to send traces to, such as http://127.0.0.1:4318" },
-    .{ .flag = "--otlp-sample", .field = "otlp_sample", .kind = .ratio, .what = "the share of requests traced, from 0 to 1, such as 0.1 (a caller's traceparent decides for its own)" },
     .{ .flag = "--trusted-proxy", .field = "trusted_proxy", .kind = .cidrs, .what = "the addresses or CIDR ranges of proxies whose X-Forwarded-For names the client, such as 127.0.0.1 or 10.0.0.0/8, comma-separated or repeated (64 at most)" },
-};
+} ++ common;
+
+/// `vent cdc`'s own flags, then the common ones.
+pub const cdc_specs = [_]Spec{
+    .{ .flag = "--listen", .field = "listen", .kind = .text, .what = "the address and port of /healthz, /readyz and /metrics, in plain HTTP, such as 0.0.0.0:9100" },
+    .{ .flag = "--kernel-threads", .field = "kernel_threads", .kind = .count, .what = "the threads each feed's kernel runs on, a number from 1 (1 when not given)" },
+    .{ .flag = "--poll-slots", .field = "poll_slots", .kind = .count, .what = "the feeds run at once past their first load, a number from 1" },
+    .{ .flag = "--heavy-slots", .field = "heavy_slots", .kind = .count, .what = "the feeds run at once on their first load, a number from 1" },
+    .{ .flag = "--secrets-dir", .field = "secrets_dir", .kind = .text, .what = "a folder whose files the kernels get as environment variables, one a file, named by it" },
+} ++ common;
 
 /// Parses `args` (the command's own, after its name) into `out`; null after a
 /// refusal was written to `err`.
 pub fn parseHttp(args: []const []const u8, out: *Http, err: *std.Io.Writer) !?void {
+    return parse(Http, &specs, "one folder of SQL files is served", args, out, err);
+}
+
+pub fn parseCdc(args: []const []const u8, out: *Cdc, err: *std.Io.Writer) !?void {
+    return parse(Cdc, &cdc_specs, "one folder of feeds is run", args, out, err);
+}
+
+fn parse(comptime T: type, comptime table: []const Spec, comptime one: []const u8, args: []const []const u8, out: *T, err: *std.Io.Writer) !?void {
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const a = args[i];
         if (!std.mem.startsWith(u8, a, "--")) {
             if (out.dir != null) {
-                try err.print("error: one folder of SQL files is served, and `{s}` is a second; see `vent help`\n", .{a});
+                try err.print("error: " ++ one ++ ", and `{s}` is a second; see `vent help`\n", .{a});
                 return null;
             }
             out.dir = a;
@@ -125,7 +164,7 @@ pub fn parseHttp(args: []const []const u8, out: *Http, err: *std.Io.Writer) !?vo
         }
         const eq = std.mem.indexOfScalar(u8, a, '=');
         const flag = a[0 .. eq orelse a.len];
-        const spec = for (specs) |s| {
+        const spec = for (table) |s| {
             if (std.mem.eql(u8, s.flag, flag)) break s;
         } else {
             try err.print("error: unknown option `{s}`; see `vent help`\n", .{flag});
@@ -136,7 +175,7 @@ pub fn parseHttp(args: []const []const u8, out: *Http, err: *std.Io.Writer) !?vo
                 try err.print("error: {s} takes no value\n", .{flag});
                 return null;
             }
-            _ = set(out, spec, "");
+            _ = set(T, out, spec, "");
             continue;
         }
         const value = if (eq) |e| a[e + 1 ..] else blk: {
@@ -147,15 +186,15 @@ pub fn parseHttp(args: []const []const u8, out: *Http, err: *std.Io.Writer) !?vo
             }
             break :blk args[i];
         };
-        if (!set(out, spec, value)) {
+        if (!set(T, out, spec, value)) {
             try err.print("error: {s} takes {s}, not `{s}`\n", .{ flag, spec.what, value });
             return null;
         }
     }
 }
 
-fn set(out: *Http, spec: Spec, value: []const u8) bool {
-    inline for (std.meta.fields(Http)) |f| {
+fn set(comptime S: type, out: *S, spec: Spec, value: []const u8) bool {
+    inline for (std.meta.fields(S)) |f| {
         if (std.mem.eql(u8, f.name, spec.field)) {
             const T = f.type;
             const v: ?T = switch (spec.kind) {
@@ -253,7 +292,7 @@ test "args.parseHttp: both spellings, every kind" {
     try std.testing.expectEqual(@as(?usize, 3), l.log_keep);
     const o = try parseOk(&.{ "q", "--otlp-endpoint", "http://127.0.0.1:4318", "--otlp-sample=0.25" });
     try std.testing.expectEqual(@as(?f64, 0.25), o.otlp_sample);
-    try std.testing.expectEqualStrings("error: --otlp-sample takes the share of requests traced, from 0 to 1, such as 0.1 (a caller's traceparent decides for its own), not `1.5`\n", try parseRefusal(&.{ "--otlp-sample", "1.5" }));
+    try std.testing.expectEqualStrings("error: --otlp-sample takes the share of requests or feed runs traced, from 0 to 1, such as 0.1 (a caller's traceparent decides for its own request), not `1.5`\n", try parseRefusal(&.{ "--otlp-sample", "1.5" }));
     _ = try parseRefusal(&.{ "--otlp-sample", "nan" });
 }
 
@@ -278,4 +317,26 @@ test "args.parseHttp: --trusted-proxy adds every range, listed or repeated, and 
     var w = std.Io.Writer.fixed(&many);
     for (0..65) |k| try w.print("{s}10.0.0.{d}", .{ if (k == 0) "" else ",", k });
     _ = try parseRefusal(&.{ "q", "--trusted-proxy", w.buffered() });
+}
+
+test "args.parseCdc: its own flags and the common ones" {
+    var c = Cdc{};
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    (try parseCdc(&.{ "feeds", "--listen", "0.0.0.0:9100", "--poll-slots=8", "--heavy-slots", "2", "--secrets-dir", "/run/secrets", "--watch", "30s", "--log-level", "warn" }, &c, &w)) orelse return error.TestUnexpectedRefusal;
+    try std.testing.expectEqualStrings("feeds", c.dir.?);
+    try std.testing.expectEqualStrings("0.0.0.0:9100", c.listen);
+    try std.testing.expectEqual(@as(usize, 8), c.poll_slots);
+    try std.testing.expectEqual(@as(usize, 2), c.heavy_slots);
+    try std.testing.expectEqualStrings("/run/secrets", c.secrets_dir.?);
+    try std.testing.expectEqual(@as(?u64, 30_000), c.watch_ms);
+    try std.testing.expectEqual(log.Level.warn, c.log_level);
+    var c2 = Cdc{};
+    var w2 = std.Io.Writer.fixed(&buf);
+    try std.testing.expect((try parseCdc(&.{ "--keys", "k.txt" }, &c2, &w2)) == null);
+    try std.testing.expectEqualStrings("error: unknown option `--keys`; see `vent help`\n", w2.buffered());
+    var c3 = Cdc{};
+    var w3 = std.Io.Writer.fixed(&buf);
+    try std.testing.expect((try parseCdc(&.{ "a", "b" }, &c3, &w3)) == null);
+    try std.testing.expectEqualStrings("error: one folder of feeds is run, and `b` is a second; see `vent help`\n", w3.buffered());
 }
