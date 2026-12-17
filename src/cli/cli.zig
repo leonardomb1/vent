@@ -271,14 +271,14 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     const cpus = std.Thread.getCpuCount() catch 4;
     const max_total = opts.kernels orelse cpus;
     const fds = raiseFdLimit();
-    const others = fd_reserve + fds_per_kernel * max_total;
+    const others = fd_reserve + fds_per_kernel * max_total + @as(usize, if (opts.metrics_listen != null) metrics_connections else 0);
     const room = if (fds > others) fds - others else 0;
     if (opts.max_connections) |m| if (m > room) {
         try err.print("error: --max-connections {d} needs about {d} open files and this process may hold {d}; lower it, or raise the limit (ulimit -n)\n", .{ m, m + others, fds });
         return 2;
     };
     const max_conns = opts.max_connections orelse @min(default_max_connections, room);
-    if (max_conns < 16) {
+    if (opts.max_connections == null and max_conns < 16) {
         try err.print("error: this process may hold {d} open files, too few to serve with {d} kernels; raise the limit (ulimit -n)\n", .{ fds, max_total });
         return 2;
     }
@@ -352,7 +352,7 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
             .tls = if (https) &tls_cfg else null,
             .max_connections = max_conns,
             .per_ip = @intCast(@min(opts.per_ip, std.math.maxInt(u32))),
-            .accept_rate = @intCast(@min(opts.per_ip_rate, std.math.maxInt(u32))),
+            .accept_rate = @intCast(@min(opts.per_ip_rate, max_per_ip_rate)),
         },
         .handler = &app,
     };
@@ -364,7 +364,7 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
             try err.print("error: cannot listen on {s} for metrics: {s}\n", .{ opts.metrics_listen.?, @errorName(e) });
             return 1;
         };
-        mets_srv = .{ .gpa = gpa, .listener = ml, .cfg = .{ .workers = 2 }, .handler = &mets_http };
+        mets_srv = .{ .gpa = gpa, .listener = ml, .cfg = .{ .workers = 2, .max_connections = metrics_connections }, .handler = &mets_http };
     }
     defer if (mets_srv) |*ms| ms.listener.close();
 
@@ -441,6 +441,10 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
 const fd_reserve = 64;
 const fds_per_kernel = 4;
 const default_max_connections = 4096;
+/// The connections the /metrics listener holds: a scraper or two.
+const metrics_connections = 64;
+/// New connections a second past which --per-ip-rate is no limit.
+const max_per_ip_rate = 1_000_000;
 
 /// Raises the open-file limit to its hard limit; the limit now in force.
 fn raiseFdLimit() usize {

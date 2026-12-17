@@ -248,7 +248,8 @@ pub const Conn = struct {
     }
 
     /// Moves what an idle connection needs between requests into `out`, so this
-    /// one, with its buffers, may serve another socket; its keys are zeroed here.
+    /// one, with its buffers, may serve another socket; what is left here, its
+    /// keys and the plaintext it read and wrote, is wiped.
     pub fn save(self: *Conn, out: *Saved) void {
         std.debug.assert(self.idle());
         out.* = .{
@@ -260,12 +261,11 @@ pub const Conn = struct {
             .empty = self.empty,
             .key_updates = self.key_updates,
             .asked_update = self.asked_update,
-            .peer_name_buf = self.peer_name_buf,
+            .peer_name_buf = [_]u8{0} ** 128,
             .peer_name_len = self.peer_name_len,
         };
-        std.crypto.secureZero(u8, std.mem.asBytes(&self.session));
-        self.suite = null;
-        self.closed = true;
+        @memcpy(out.peer_name_buf[0..self.peer_name_len], self.peer_name_buf[0..self.peer_name_len]);
+        self.wipe();
     }
 
     /// Serves `fd` from the state `save` kept, which is zeroed after. The
@@ -1084,8 +1084,10 @@ const Handoff = struct {
         try self.a.write(&.{ "one:", buf[0..n] }, clock.ms() + 5000);
         self.idle_seen = self.a.idle();
         var saved = Saved{};
+        @memset(self.a.peer_name_buf[0..], 'x');
         self.a.save(&saved);
-        self.zeroed = std.mem.allEqual(u8, std.mem.asBytes(&self.a.session), 0);
+        self.zeroed = std.mem.allEqual(u8, std.mem.asBytes(&self.a.session), 0) and std.mem.allEqual(u8, &self.a.plain, 0) and
+            std.mem.allEqual(u8, &self.a.scratch, 0) and std.mem.allEqual(u8, &saved.peer_name_buf, 0);
         self.b.restore(&saved, fd);
         const m = try self.b.read(&buf, clock.ms() + 5000);
         try self.b.write(&.{ "two:", buf[0..m] }, clock.ms() + 5000);

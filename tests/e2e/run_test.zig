@@ -894,3 +894,18 @@ test "e2e: stalled handshakes take at most half the workers; a client already in
     try std.testing.expectEqualStrings("HTTP/1.1 200", buf[0..n]);
     try std.testing.expect(std.time.milliTimestamp() - t0 < 1000);
 }
+
+test "e2e: a stop closes the connections that wait, and counts none open or idle after" {
+    const h = try Harness.start(std.testing.allocator, .{ .workers = 2 });
+    var silent: [5]std.net.Stream = undefined;
+    for (&silent) |*c| c.* = try connectTo(h);
+    defer for (silent) |c| c.close();
+    std.Thread.sleep(100 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 5), h.srv.stats.idle.load(.monotonic));
+    h.srv.stop();
+    h.srv.wait();
+    try std.testing.expectEqual(@as(u64, 0), h.srv.stats.open.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), h.srv.stats.idle.load(.monotonic));
+    for (silent) |c| try std.testing.expect(closedWithin(c, 1000));
+    h.stop();
+}

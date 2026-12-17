@@ -211,7 +211,8 @@ pub fn Server(comptime H: type) type {
         ips: Ips = .{},
         q: Queue = .{},
 
-        /// Starts the poller and the workers on an open listener.
+        /// Starts the workers, then the poller, on an open listener: no connection
+        /// is accepted before every thread runs, so a start that fails leaves none.
         pub fn start(self: *Self) !void {
             const flags = try posix.fcntl(self.listener.fd, posix.F.GETFL, 0);
             _ = try posix.fcntl(self.listener.fd, posix.F.SETFL, flags | @as(usize, 1 << @bitOffsetOf(posix.O, "NONBLOCK")));
@@ -232,15 +233,13 @@ pub fn Server(comptime H: type) type {
             errdefer {
                 self.stop();
                 for (self.threads[0..started]) |t| t.join();
-                if (self.poller) |p| p.join();
-                self.poller = null;
                 self.gpa.free(self.threads);
                 self.threads = &.{};
             }
-            self.poller = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, pollLoop, .{self});
             while (started < self.threads.len) : (started += 1) {
                 self.threads[started] = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, worker, .{self});
             }
+            self.poller = try std.Thread.spawn(.{ .stack_size = 1 << 20 }, pollLoop, .{self});
         }
 
         /// Stops accepting; connections finish the request they are serving.
@@ -255,6 +254,7 @@ pub fn Server(comptime H: type) type {
         /// Waits for the poller and every worker to end, after `stop`, then closes
         /// the connections still open.
         pub fn wait(self: *Self) void {
+            if (self.epfd < 0) return;
             if (self.poller) |p| p.join();
             self.poller = null;
             for (self.threads) |t| t.join();
@@ -305,7 +305,7 @@ pub fn Server(comptime H: type) type {
                         var b: [8]u8 = undefined;
                         _ = posix.read(self.wake_fd, &b) catch {};
                     },
-                    else => |v| self.ready(@intCast(v - tag_base)),
+                    else => |v| self.ready(@truncate(v - tag_base), @intCast((v - tag_base) >> 32)),
                 };
                 self.takeBack(now);
                 if (now - last_sweep >= sweep_ms) {
@@ -313,17 +313,21 @@ pub fn Server(comptime H: type) type {
                     self.sweep(now);
                     self.ips.prune(now, self.cfg.accept_rate);
                     if (paused_until) |p| if (now >= p) {
-                        self.watch(.ADD, self.listener.fd, tag_listener, linux.EPOLL.IN) catch {};
-                        paused_until = null;
+                        if (self.watch(.ADD, self.listener.fd, tag_listener, linux.EPOLL.IN)) {
+                            paused_until = null;
+                        } else |_| {
+                            paused_until = now + 50;
+                        }
                     };
                 }
             }
         }
 
-        /// Accepts every waiting connection the limits let in; false when the
-        /// process is out of descriptors, so the poller pauses accepting.
+        /// Accepts up to `accept_batch` waiting connections the limits let in, so
+        /// a flood of connects never keeps the poller from the rest of its work;
+        /// false when the process is out of descriptors, so it pauses accepting.
         fn acceptAll(self: *Self, now: i64) bool {
-            while (true) {
+            for (0..accept_batch) |_| {
                 var addr: posix.sockaddr.storage = undefined;
                 var len: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
                 const fd = posix.accept(self.listener.fd, @ptrCast(&addr), &len, posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK) catch |e| switch (e) {
@@ -331,15 +335,16 @@ pub fn Server(comptime H: type) type {
                     error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => return false,
                     else => return true,
                 };
+                var key = ipKey(&addr, self.cfg.exempt_loopback);
                 _ = self.stats.accepted.fetchAdd(1, .monotonic);
-                const key = ipKey(&addr, self.cfg.exempt_loopback);
                 if (self.stats.open.load(.monotonic) >= self.cfg.max_connections) {
                     _ = self.stats.refused_full.fetchAdd(1, .monotonic);
                     posix.close(fd);
                     continue;
                 }
-                if (key) |k| switch (self.ips.admit(self.gpa, k, now, self.cfg.per_ip, self.cfg.accept_rate, self.cfg.max_connections)) {
+                if (key) |k| switch (self.ips.admit(self.gpa, k, now, self.cfg.per_ip, self.cfg.accept_rate)) {
                     .ok => {},
+                    .untracked => key = null,
                     .per_ip => {
                         _ = self.stats.refused_per_ip.fetchAdd(1, .monotonic);
                         posix.close(fd);
@@ -347,11 +352,6 @@ pub fn Server(comptime H: type) type {
                     },
                     .rate => {
                         _ = self.stats.refused_rate.fetchAdd(1, .monotonic);
-                        posix.close(fd);
-                        continue;
-                    },
-                    .full => {
-                        _ = self.stats.refused_full.fetchAdd(1, .monotonic);
                         posix.close(fd);
                         continue;
                     },
@@ -364,21 +364,20 @@ pub fn Server(comptime H: type) type {
                 };
                 posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
                 const e = &self.entries[i];
-                e.* = .{ .fd = fd, .ip = key orelse 0, .limited = key != null, .fresh = true, .deadline = now + self.cfg.head_timeout_ms, .waiting = true, .next = e.next };
+                e.* = .{ .fd = fd, .ip = key orelse 0, .limited = key != null, .fresh = true, .deadline = now + self.cfg.head_timeout_ms, .waiting = true, .gen = e.gen +% 1, .next = e.next };
                 _ = self.stats.open.fetchAdd(1, .monotonic);
                 _ = self.stats.idle.fetchAdd(1, .monotonic);
-                self.watch(.ADD, fd, tag_base + i, linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.ONESHOT) catch {
-                    _ = self.stats.idle.fetchSub(1, .monotonic);
-                    e.waiting = false;
-                    self.close(i);
-                };
+                self.watch(.ADD, fd, e.tag(i), wait_events) catch self.close(i);
             }
+            return true;
         }
 
-        /// Gives a connection whose bytes arrived to the workers.
-        fn ready(self: *Self, i: u32) void {
+        /// Gives a connection whose bytes arrived to the workers; an event of a
+        /// connection the entry no longer holds (an earlier generation) is dropped.
+        fn ready(self: *Self, i: u32, gen: u32) void {
+            if (i >= self.entries.len) return;
             const e = &self.entries[i];
-            if (!e.waiting) return;
+            if (!e.waiting or e.gen != gen) return;
             e.waiting = false;
             _ = self.stats.idle.fetchSub(1, .monotonic);
             self.q.push(i, e.fresh and self.cfg.tls != null);
@@ -395,28 +394,27 @@ pub fn Server(comptime H: type) type {
                     e.deadline = now + self.cfg.idle_timeout_ms;
                     e.waiting = true;
                     _ = self.stats.idle.fetchAdd(1, .monotonic);
-                    self.watch(.MOD, e.fd, tag_base + i, linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.ONESHOT) catch {
-                        _ = self.stats.idle.fetchSub(1, .monotonic);
-                        e.waiting = false;
-                        self.close(i);
-                    };
+                    self.watch(.MOD, e.fd, e.tag(i), wait_events) catch self.close(i);
                 }
             }
         }
 
         /// Closes the waiting connections past their deadline.
         fn sweep(self: *Self, now: i64) void {
-            for (self.entries, 0..) |*e, i| if (e.waiting and e.deadline <= now) {
-                e.waiting = false;
-                _ = self.stats.idle.fetchSub(1, .monotonic);
-                self.close(@intCast(i));
-            };
+            for (self.entries, 0..) |*e, i| if (e.waiting and e.deadline <= now) self.close(@intCast(i));
         }
 
-        /// Closes entry `i`'s socket and gives its room back: to the slab, and to
-        /// its address's count.
+        /// Closes entry `i`'s socket and gives its room back: to the slab, to its
+        /// address's count, and to the idle count when the poller held it. It
+        /// leaves epoll first: a process forked meanwhile holds the socket until it
+        /// execs, and the registration would outlive the close.
         fn close(self: *Self, i: u32) void {
             const e = &self.entries[i];
+            if (e.waiting) {
+                e.waiting = false;
+                _ = self.stats.idle.fetchSub(1, .monotonic);
+            }
+            posix.epoll_ctl(self.epfd, linux.EPOLL.CTL_DEL, e.fd, null) catch {};
             posix.close(e.fd);
             e.fd = -1;
             e.saved.wipe();
@@ -488,13 +486,17 @@ pub fn Server(comptime H: type) type {
         /// Serves the requests the connection sends; `idle` once one is answered
         /// and nothing more waits, so the poller may hold the connection.
         fn serveConn(self: *Self, conn: *Conn) Outcome {
-            var first = true;
+            var served: usize = 0;
             while (!self.stopped() and !conn.broken) {
                 if (conn.len == 0) {
-                    if (!first and (conn.tls == null or conn.tls.?.idle()) and !waitFd(conn.fd, posix.POLL.IN, @intCast(self.cfg.linger_ms))) return .idle;
+                    if (served > 0 and (conn.tls == null or conn.tls.?.idle())) {
+                        if (self.q.queued.load(.monotonic) > 0 and served >= turn_max) return .idle;
+                        const linger: i32 = if (self.q.queued.load(.monotonic) > 0) 0 else @intCast(self.cfg.linger_ms);
+                        if (!waitFd(conn.fd, posix.POLL.IN, linger)) return .idle;
+                    }
                     if (!self.readMore(conn, self.cfg.head_timeout_ms)) return .done;
                 }
-                first = false;
+                served += 1;
                 const head_deadline = clock.ms() + self.cfg.head_timeout_ms;
                 var head: request.Head = undefined;
                 while (true) {
@@ -626,6 +628,11 @@ const tag_wake = 1;
 const tag_base = 2;
 /// How often the poller closes connections past their deadline.
 const sweep_ms = 250;
+/// Connections one listener wake-up accepts before the poller does its other work.
+const accept_batch = 64;
+/// Requests one turn serves on a connection while others wait for a worker.
+const turn_max = 32;
+const wait_events = linux.EPOLL.IN | linux.EPOLL.RDHUP | linux.EPOLL.ONESHOT;
 
 /// One open connection. While `waiting` the poller holds it; otherwise a worker,
 /// or a queue between them, does. `saved` keeps an idle TLS connection's keys.
@@ -636,8 +643,15 @@ const Entry = struct {
     fresh: bool = false,
     waiting: bool = false,
     deadline: i64 = 0,
+    /// Bumped each time the entry takes a new socket, and carried in its epoll
+    /// tag, so an event of an earlier socket in the same slot is told apart.
+    gen: u32 = 0,
     next: u32 = 0,
     saved: tls.Saved = .{},
+
+    fn tag(self: *const Entry, i: u32) u64 {
+        return tag_base + ((@as(u64, self.gen) << 32) | i);
+    }
 };
 
 /// The entries not in use, as a list through `Entry.next`.
@@ -696,6 +710,9 @@ const Queue = struct {
     back: Ring = .{},
     hs_busy: usize = 0,
     hs_slots: usize = 0,
+    /// Connections in `ready` and `fresh`, which a worker reads without the lock
+    /// to tell whether others wait.
+    queued: std.atomic.Value(usize) = .init(0),
 
     const Job = struct { i: u32, handshake: bool };
 
@@ -719,20 +736,26 @@ const Queue = struct {
         self.mu.lock();
         defer self.mu.unlock();
         if (handshake) self.fresh.push(i) else self.ready.push(i);
+        _ = self.queued.fetchAdd(1, .monotonic);
         self.cond.signal();
     }
 
-    /// The next connection for a worker; null once stopping and none waits.
+    /// The next connection for a worker; null once stopping, the connections
+    /// still queued left for `wait` to close.
     fn take(self: *Queue, stopping: *const std.atomic.Value(bool)) ?Job {
         self.mu.lock();
         defer self.mu.unlock();
         while (true) {
-            if (self.ready.pop()) |i| return .{ .i = i, .handshake = false };
+            if (stopping.load(.acquire)) return null;
+            if (self.ready.pop()) |i| {
+                _ = self.queued.fetchSub(1, .monotonic);
+                return .{ .i = i, .handshake = false };
+            }
             if (self.hs_busy < self.hs_slots) if (self.fresh.pop()) |i| {
+                _ = self.queued.fetchSub(1, .monotonic);
                 self.hs_busy += 1;
                 return .{ .i = i, .handshake = true };
             };
-            if (stopping.load(.acquire)) return null;
             self.cond.wait(&self.mu);
         }
     }
@@ -761,26 +784,24 @@ const Queue = struct {
 
 /// Connections per address and a token bucket of new ones: `rate` a second,
 /// `2 * rate` at once. An address that holds none and whose bucket is full again
-/// is forgotten; past `max_entries` addresses a new one is refused.
+/// is forgotten at the next sweep. With `max_ips` addresses known, a new one is
+/// let in untracked: its connections still count against `max_connections`, and
+/// a flood of addresses cannot lock out the next client.
 const Ips = struct {
     mu: std.Thread.Mutex = .{},
     map: std.AutoHashMapUnmanaged(u128, Ip) = .empty,
 
-    const Ip = struct { open: u32 = 0, tokens: f32, last_ms: i64 };
-    const Admit = enum { ok, per_ip, rate, full };
+    const Ip = struct { open: u32 = 0, tokens: f64, last_ms: i64 };
+    const Admit = enum { ok, per_ip, rate, untracked };
+    const max_ips = 65536;
 
-    fn admit(self: *Ips, gpa: std.mem.Allocator, key: u128, now: i64, per_ip: u32, rate: u32, max_entries: usize) Admit {
+    fn admit(self: *Ips, gpa: std.mem.Allocator, key: u128, now: i64, per_ip: u32, rate: u32) Admit {
         self.mu.lock();
         defer self.mu.unlock();
-        const burst: f32 = @floatFromInt(@as(u64, rate) * 2);
-        const gop = self.map.getOrPut(gpa, key) catch return .full;
-        if (!gop.found_existing) {
-            if (self.map.count() > max_entries) {
-                _ = self.map.remove(key);
-                return .full;
-            }
-            gop.value_ptr.* = .{ .tokens = burst, .last_ms = now };
-        }
+        const burst: f64 = @floatFromInt(@as(u64, rate) * 2);
+        if (!self.map.contains(key) and self.map.count() >= max_ips) return .untracked;
+        const gop = self.map.getOrPut(gpa, key) catch return .untracked;
+        if (!gop.found_existing) gop.value_ptr.* = .{ .tokens = burst, .last_ms = now };
         const ip = gop.value_ptr;
         refill(ip, now, rate, burst);
         if (ip.open >= per_ip) return .per_ip;
@@ -799,19 +820,22 @@ const Ips = struct {
     fn prune(self: *Ips, now: i64, rate: u32) void {
         self.mu.lock();
         defer self.mu.unlock();
-        const burst: f32 = @floatFromInt(@as(u64, rate) * 2);
+        const burst: f64 = @floatFromInt(@as(u64, rate) * 2);
         var gone: [256]u128 = undefined;
-        var n: usize = 0;
-        var it = self.map.iterator();
-        while (it.next()) |kv| {
-            if (n == gone.len) break;
-            refill(kv.value_ptr, now, rate, burst);
-            if (kv.value_ptr.open == 0 and kv.value_ptr.tokens >= burst) {
-                gone[n] = kv.key_ptr.*;
-                n += 1;
+        while (true) {
+            var n: usize = 0;
+            var it = self.map.iterator();
+            while (it.next()) |kv| {
+                if (n == gone.len) break;
+                refill(kv.value_ptr, now, rate, burst);
+                if (kv.value_ptr.open == 0 and kv.value_ptr.tokens >= burst) {
+                    gone[n] = kv.key_ptr.*;
+                    n += 1;
+                }
             }
+            for (gone[0..n]) |k| _ = self.map.remove(k);
+            if (n < gone.len) return;
         }
-        for (gone[0..n]) |k| _ = self.map.remove(k);
     }
 
     fn deinit(self: *Ips, gpa: std.mem.Allocator) void {
@@ -819,9 +843,9 @@ const Ips = struct {
         self.* = .{};
     }
 
-    fn refill(ip: *Ip, now: i64, rate: u32, burst: f32) void {
-        const dt: f32 = @floatFromInt(@max(now - ip.last_ms, 0));
-        ip.tokens = @min(burst, ip.tokens + dt * @as(f32, @floatFromInt(rate)) / 1000);
+    fn refill(ip: *Ip, now: i64, rate: u32, burst: f64) void {
+        const dt: f64 = @floatFromInt(@max(now - ip.last_ms, 0));
+        ip.tokens = @min(burst, ip.tokens + dt * @as(f64, @floatFromInt(rate)) / 1000);
         ip.last_ms = now;
     }
 };
@@ -848,6 +872,15 @@ fn ipKey(addr: *const posix.sockaddr.storage, exempt_loopback: bool) ?u128 {
         },
         else => return null,
     }
+}
+
+test "server: an epoll tag carries the entry and its generation" {
+    var e = Entry{ .gen = 0xdead_beef };
+    const v = e.tag(77) - tag_base;
+    try std.testing.expectEqual(@as(u32, 77), @as(u32, @truncate(v)));
+    try std.testing.expectEqual(@as(u32, 0xdead_beef), @as(u32, @intCast(v >> 32)));
+    e.gen +%= 1;
+    try std.testing.expect(e.tag(77) != v + tag_base);
 }
 
 test "server: a waiting connection costs one small entry, its keys included" {
@@ -879,17 +912,29 @@ test "server.Ips: per-address count and token bucket, refilled with time and for
     const gpa = std.testing.allocator;
     var ips = Ips{};
     defer ips.deinit(gpa);
-    for (0..4) |_| try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 1, 0, 10, 2, 100));
-    try std.testing.expectEqual(Ips.Admit.rate, ips.admit(gpa, 1, 0, 10, 2, 100));
-    try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 1, 500, 10, 2, 100));
-    try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 2, 0, 1, 2, 100));
-    try std.testing.expectEqual(Ips.Admit.per_ip, ips.admit(gpa, 2, 0, 1, 2, 100));
+    for (0..4) |_| try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 1, 0, 10, 2));
+    try std.testing.expectEqual(Ips.Admit.rate, ips.admit(gpa, 1, 0, 10, 2));
+    try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 1, 500, 10, 2));
+    try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 2, 0, 1, 2));
+    try std.testing.expectEqual(Ips.Admit.per_ip, ips.admit(gpa, 2, 0, 1, 2));
     ips.leave(2);
-    try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 2, 0, 1, 2, 100));
+    try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 2, 0, 1, 2));
     ips.leave(2);
     for (0..5) |_| ips.leave(1);
     ips.prune(10_000, 2);
     try std.testing.expectEqual(@as(usize, 0), ips.map.count());
-    try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, 3, 0, 10, 2, 1));
-    try std.testing.expectEqual(Ips.Admit.full, ips.admit(gpa, 4, 0, 10, 2, 1));
+}
+
+test "server.Ips: every quiet address is forgotten at a sweep, and a full table lets new ones in untracked" {
+    const gpa = std.testing.allocator;
+    var ips = Ips{};
+    defer ips.deinit(gpa);
+    for (0..Ips.max_ips) |k| {
+        try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, k, 0, 10, 2));
+        ips.leave(k);
+    }
+    try std.testing.expectEqual(Ips.Admit.untracked, ips.admit(gpa, Ips.max_ips + 1, 0, 10, 2));
+    ips.prune(10_000, 2);
+    try std.testing.expectEqual(@as(usize, 0), ips.map.count());
+    try std.testing.expectEqual(Ips.Admit.ok, ips.admit(gpa, Ips.max_ips + 1, 10_000, 10, 2));
 }
