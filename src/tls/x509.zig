@@ -286,12 +286,17 @@ fn basicConstraints(v: []const u8, u: *Usage) !void {
     if (j != n) return error.Malformed;
 }
 
-/// KeyUsage ::= BIT STRING, bit 0 the high bit of its first byte.
+/// KeyUsage ::= BIT STRING, bit 0 the high bit of its first byte. The bits past
+/// the unused-bits count must be 0, as DER has them, or they would be read as
+/// usages the certificate does not state.
 fn keyUsage(v: []const u8) !u16 {
     const n = try whole(v);
     const e = try element(v, 0, n);
     const len = e.slice.end - e.slice.start;
     if (e.identifier.tag != .bitstring or e.slice.end != n or len < 1 or len > 3 or v[e.slice.start] > 7) return error.Malformed;
+    const unused: u3 = @intCast(v[e.slice.start]);
+    if (len == 1 and unused != 0) return error.Malformed;
+    if (len > 1 and v[e.slice.end - 1] & ((@as(u8, 1) << unused) - 1) != 0) return error.Malformed;
     var bits: u16 = 0;
     for (v[e.slice.start + 1 .. e.slice.end], 0..) |c, k| {
         for (0..8) |j| if ((c >> @intCast(7 - j)) & 1 != 0) {
@@ -475,4 +480,10 @@ test "x509.parse: a key that leaves bytes inside its SubjectPublicKeyInfo is ref
         std.mem.writeInt(u16, m.items[at + 2 ..][0..2], std.mem.readInt(u16, m.items[at + 2 ..][0..2], .big) + 2, .big);
     }
     try std.testing.expect(parse(m.items) == null);
+}
+
+test "x509.keyUsage: bits past the unused-bits count are refused, not read" {
+    try std.testing.expectEqual(digital_signature | key_cert_sign, try keyUsage(&.{ 0x03, 0x02, 0x02, 0x84 }));
+    try std.testing.expectError(error.Malformed, keyUsage(&.{ 0x03, 0x02, 0x07, 0x81 }));
+    try std.testing.expectError(error.Malformed, keyUsage(&.{ 0x03, 0x01, 0x03 }));
 }

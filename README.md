@@ -128,8 +128,9 @@ alice     cert                       finance/*,hr/headcount
 - **API keys** go in `Authorization: Bearer <key>`. `vent key new <name> --keys
   keys.txt --grant GLOB` makes one, prints it once and writes its line; the file
   holds no secret. `vent key revoke <name>` removes it. Each change rewrites the
-  file whole, keeping its mode, under a lock, so concurrent runs and a reload in
-  between never see half of it.
+  file whole, under a lock, so concurrent runs and a reload in between never see
+  half of it. It keeps the file's mode and owner, and refuses a change when the
+  owner cannot be kept (run it as the owner or as root); a symlink is followed.
 - **Client certificates** (mutual TLS): with `--tls-client-ca ca.pem` vent asks
   every client for a certificate. One that reaches the CA file is the caller its
   common name lists (`vent key new alice --cert --grant ...`); a certificate whose

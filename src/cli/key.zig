@@ -7,13 +7,15 @@
 //!       a client certificate whose common name is <name> (with --tls-client-ca)
 //!   vent key revoke <name> --keys FILE
 //!
-//! FILE is created readable by its owner only when missing. Each change holds a
-//! lock on FILE's directory from the read to the rename, so two `vent key` runs
-//! never lose each other's change, and writes the whole file anew: a temporary
-//! file beside it, under a random name and created exclusively, so nothing
-//! planted there is followed, with FILE's mode and, where allowed, its owner,
-//! synced, then renamed over it, so a reader sees the old file or the new one
-//! whole. A running vent takes the change on SIGHUP.
+//! FILE is created readable by its owner only when missing; a FILE that is a
+//! symlink is changed where it points. Each change holds a lock on FILE's
+//! directory from the read to the rename, so two `vent key` runs never lose each
+//! other's change, and writes the whole file anew: a temporary file beside it,
+//! under a random name and created exclusively, so nothing planted there is
+//! followed, with FILE's mode and owner, synced, then renamed over it, so a reader
+//! sees the old file or the new one whole. An owner that cannot be kept refuses
+//! the change: the file would be the caller's, which vent may not read. A running
+//! vent takes the change on SIGHUP.
 
 const std = @import("std");
 const auth = @import("../serve/auth.zig");
@@ -69,7 +71,17 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer
         try err.print("error: `vent key {s}`: the subcommands are new and revoke\n", .{sub});
         return 2;
     }
-    var dir = std.fs.cwd().openDir(std.fs.path.dirname(file) orelse ".", .{ .iterate = true }) catch |e| {
+    const real = std.fs.cwd().realpathAlloc(a, file) catch |e| switch (e) {
+        error.FileNotFound => if (std.posix.fstatat(std.fs.cwd().fd, file, std.posix.AT.SYMLINK_NOFOLLOW)) |_| {
+            try err.print("error: `{s}` is a symlink to a file that does not exist; create it, or point --keys at it\n", .{file});
+            return 1;
+        } else |_| file,
+        else => {
+            try err.print("error: cannot resolve `{s}`: {s}\n", .{ file, @errorName(e) });
+            return 1;
+        },
+    };
+    var dir = std.fs.cwd().openDir(std.fs.path.dirname(real) orelse ".", .{ .iterate = true }) catch |e| {
         try err.print("error: cannot open the directory of `{s}`: {s}\n", .{ file, @errorName(e) });
         return 1;
     };
@@ -78,7 +90,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer
         try err.print("error: cannot lock the directory of `{s}`: {s}\n", .{ file, @errorName(e) });
         return 1;
     };
-    const at = Place{ .dir = dir, .base = std.fs.path.basename(file), .shown = file };
+    const at = Place{ .dir = dir, .base = std.fs.path.basename(real), .shown = file };
     return if (new) add(a, at, name, grants.items, cert, out, err) else revoke(a, at, name, err);
 }
 
@@ -172,10 +184,19 @@ fn revoke(a: std.mem.Allocator, at: Place, name: []const u8, err: *std.Io.Writer
 /// reason it could not is on `err`, the file left as it was.
 fn replace(at: Place, text: []const u8, err: *std.Io.Writer) !bool {
     replaceFile(at, text) catch |e| {
-        try err.print("error: cannot write `{s}`: {s}\n", .{ at.shown, @errorName(e) });
+        if (e == error.OwnerNotKept) {
+            try err.print("error: cannot keep the owner of `{s}`: run `vent key` as its owner or as root; nothing was changed\n", .{at.shown});
+        } else try err.print("error: cannot write `{s}`: {s}\n", .{ at.shown, @errorName(e) });
         return false;
     };
     return true;
+}
+
+/// Gives `f` the owner `o` (uid, gid). fchown changes both or neither, so one
+/// that fails leaves the file as the caller's, which vent may not read: the
+/// change is refused rather than written.
+fn keepOwner(f: std.fs.File, o: [2]u32) !void {
+    std.posix.fchown(f.handle, o[0], o[1]) catch return error.OwnerNotKept;
 }
 
 fn replaceFile(at: Place, text: []const u8) !void {
@@ -193,7 +214,7 @@ fn replaceFile(at: Place, text: []const u8) !void {
     errdefer at.dir.deleteFile(tmp) catch {};
     {
         defer f.close();
-        if (owner) |o| std.posix.fchown(f.handle, o[0], o[1]) catch {};
+        if (owner) |o| try keepOwner(f, o);
         try f.writeAll(text);
         try f.chmod(mode);
         try f.sync();
@@ -283,4 +304,40 @@ test "key: concurrent changes all land, the mode stays, no temporary file is lef
     var entries: usize = 0;
     while (try it.next()) |_| entries += 1;
     try std.testing.expectEqual(@as(usize, 1), entries);
+}
+
+test "key: a keys file reached by a symlink is changed where it lives" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try tmp.dir.makeDir("data");
+    try tmp.dir.symLink("data/keys.txt", "keys.txt", .{});
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    const link = try std.fs.path.join(a, &.{ dir, "keys.txt" });
+    var obuf: [256]u8 = undefined;
+    var ebuf: [1024]u8 = undefined;
+    var o = std.Io.Writer.fixed(&obuf);
+    var e = std.Io.Writer.fixed(&ebuf);
+    try std.testing.expectEqual(@as(u8, 1), try run(std.testing.allocator, &.{ "new", "a", "--keys", link, "--grant", "*" }, &o, &e));
+    try std.testing.expect(std.mem.indexOf(u8, e.buffered(), "symlink to a file that does not exist") != null);
+    (try tmp.dir.createFile("data/keys.txt", .{})).close();
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.allocator, &.{ "new", "a", "--keys", link, "--grant", "*" }, &o, &e));
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.allocator, &.{ "new", "b", "--keys", link, "--grant", "*", "--cert" }, &o, &e));
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.allocator, &.{ "revoke", "a", "--keys", link }, &o, &e));
+    var target: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("data/keys.txt", try tmp.dir.readLink("keys.txt", &target));
+    const text = try tmp.dir.readFileAlloc(a, "data/keys.txt", 1 << 16);
+    try std.testing.expectEqualStrings("b cert *\n", text);
+}
+
+test "key: an owner that cannot be kept is refused, not dropped" {
+    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const f = try tmp.dir.createFile("k", .{});
+    defer f.close();
+    try keepOwner(f, .{ std.os.linux.geteuid(), std.os.linux.getegid() });
+    try std.testing.expectError(error.OwnerNotKept, keepOwner(f, .{ 0, 0 }));
 }
