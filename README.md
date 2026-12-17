@@ -117,6 +117,25 @@ name files, hosts and tables the caller has no business seeing.
   `vent.log.1`, `.2`, ... keeping `--log-keep` (5) of them; SIGHUP reopens it, for
   logrotate (`--log-max-size 0` leaves rotation to it).
 
+## Metrics
+
+`--metrics-listen 127.0.0.1:9464` serves Prometheus `/metrics` on its own
+address, in plain HTTP as exporters do; keep it on loopback or behind a firewall.
+
+- **Requests:** `vent_requests_total{endpoint,code}`,
+  `vent_request_duration_seconds` and `vent_queue_wait_seconds` (histograms, by
+  endpoint), `vent_rows_total`, response-cache and scan-cache hits and misses.
+- **Kernels:** busy and idle by endpoint, requests waiting, kernels started and
+  lost, the limit, and the kernels' resident memory together.
+- **Connections and TLS:** connections open, accepted and the slots for them;
+  handshakes by group and suite, failures by the alert sent.
+- **Process:** start time, memory, CPU, open files, version; SIGHUP reloads by
+  result; OTLP spans exported and dropped.
+
+Labels come only from fixed sets: the folder's endpoints (`endpoint=""` for a
+request that names none), status codes, TLS groups, suites and alerts. A caller,
+a path or a param never becomes a label, so no client can grow the series.
+
 ## Callers
 
 `--keys keys.txt` names who may call and what. Each line is one caller:

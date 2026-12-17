@@ -27,6 +27,7 @@ pub const cache = @import("serve/cache.zig");
 pub const log = @import("serve/log.zig");
 pub const handler = @import("serve/handler.zig");
 pub const auth = @import("serve/auth.zig");
+pub const metrics = @import("serve/metrics.zig");
 pub const args = @import("cli/args.zig");
 pub const cli = @import("cli/cli.zig");
 pub const key_cmd = @import("cli/key.zig");

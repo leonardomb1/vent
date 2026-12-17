@@ -32,6 +32,7 @@ const Harness = struct {
     pools: vent.pool.Pools,
     cache: vent.cache.Cache,
     log: vent.log.Log,
+    metrics: vent.metrics.Metrics,
     app: vent.handler.App,
     srv: vent.server.Server(vent.handler.App),
     dirs: [][]const u8,
@@ -60,6 +61,9 @@ const Harness = struct {
             .scan_cache = opts.scan_cache,
         }, h.dirs);
         h.cache = vent.cache.Cache.init(gpa, opts.cache_ttl_ms, 8 << 20);
+        h.metrics = try vent.metrics.Metrics.init(gpa, &h.cat);
+        h.metrics.pools = &h.pools;
+        h.metrics.max_kernels = opts.max_total;
         h.log = .{ .fd = if (opts.log_fd) |fd| try posix.dup(fd) else try posix.open("/dev/null", .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0) };
         h.app = .{
             .gpa = gpa,
@@ -71,6 +75,7 @@ const Harness = struct {
             .auth = opts.keys != null,
             .keys = opts.keys,
             .params_key = &test_params_key,
+            .metrics = &h.metrics,
         };
         h.ident = null;
         if (opts.tls) {
@@ -86,6 +91,8 @@ const Harness = struct {
             .head_timeout_ms = opts.head_timeout_ms,
             .tls = if (opts.tls) &h.tls_cfg else null,
         }, .handler = &h.app };
+        h.metrics.conns = &h.srv.stats;
+        h.metrics.slots = 8;
         try h.srv.start();
         return h;
     }
@@ -96,6 +103,7 @@ const Harness = struct {
         h.srv.listener.close();
         h.pools.deinit();
         h.cache.deinit();
+        h.metrics.deinit();
         if (h.ident) |*id| id.deinit();
         posix.close(h.log.fd);
         h.gpa.free(h.dirs);
@@ -561,4 +569,57 @@ test "e2e: API keys: who calls, what each may call, and what the log keeps" {
     try std.testing.expect(std.mem.indexOf(u8, logged, &fin) == null);
     try std.testing.expect(std.mem.indexOf(u8, logged, &ops) == null);
     try std.testing.expect(std.mem.indexOf(u8, logged, "1995-01-01") == null);
+}
+
+fn scrape(h: *Harness, a: std.mem.Allocator) ![]const u8 {
+    var aw = std.Io.Writer.Allocating.init(a);
+    try h.metrics.write(&aw.writer);
+    return aw.written();
+}
+
+fn has(text: []const u8, line: []const u8) bool {
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |l| if (std.mem.eql(u8, l, line)) return true;
+    return false;
+}
+
+test "e2e: /metrics counts requests by endpoint and code, latency, caches and kernels" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const ops = vent.auth.newKey();
+    const text = try std.fmt.allocPrint(a, "ops {s} *\n", .{vent.auth.hashHex(&ops)});
+    var why = vent.auth.Refusal{};
+    var keys = vent.auth.Keys{ .arena = .init(std.testing.allocator), .callers = &.{} };
+    defer keys.deinit();
+    keys.callers = try vent.auth.parse(keys.arena.allocator(), text, "keys.txt", &why);
+    const h = try Harness.start(std.testing.allocator, .{ .keys = &keys, .cache_ttl_ms = 60_000 });
+    defer h.stop();
+    for (0..3) |_| try std.testing.expectEqual(@as(u16, 200), (try withAuth(h, a, "/v1/q/hello", &ops)).status);
+    try std.testing.expectEqual(@as(u16, 401), (try h.get(a, "/v1/q/hello")).status);
+    try std.testing.expectEqual(@as(u16, 400), (try withAuth(h, a, "/v1/q/finance/revenue?desde=nope", &ops)).status);
+    try std.testing.expectEqual(@as(u16, 200), (try withAuth(h, a, "/v1/q/finance/revenue?desde=1995-01-01", &ops)).status);
+
+    const m = try scrape(h, a);
+    try std.testing.expect(has(m, "vent_requests_total{endpoint=\"hello\",code=\"200\"} 3"));
+    try std.testing.expect(has(m, "vent_requests_total{endpoint=\"hello\",code=\"401\"} 1"));
+    try std.testing.expect(has(m, "vent_requests_total{endpoint=\"finance/revenue\",code=\"400\"} 1"));
+    try std.testing.expect(has(m, "vent_request_duration_seconds_count{endpoint=\"hello\"} 4"));
+    try std.testing.expect(has(m, "vent_request_duration_seconds_bucket{endpoint=\"hello\",le=\"+Inf\"} 4"));
+    try std.testing.expect(has(m, "vent_cache_hits_total{endpoint=\"hello\"} 2"));
+    try std.testing.expect(has(m, "vent_cache_misses_total{endpoint=\"hello\"} 1"));
+    try std.testing.expect(has(m, "vent_queue_wait_seconds_count{endpoint=\"finance/revenue\"} 1"));
+    try std.testing.expect(has(m, "vent_kernels{endpoint=\"hello\",state=\"idle\"} 1"));
+    try std.testing.expect(has(m, "vent_kernels_started_total{endpoint=\"hello\"} 1"));
+    try std.testing.expect(has(m, "vent_kernels_limit 4"));
+    try std.testing.expect(has(m, "vent_connections_accepted_total 6"));
+    try std.testing.expect(std.mem.indexOf(u8, m, "vent_kernels_resident_memory_bytes 0\n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, m, "1995") == null);
+    try std.testing.expect(std.mem.indexOf(u8, m, "ops") == null);
+    var lines = std.mem.splitScalar(u8, m, '\n');
+    while (lines.next()) |l| {
+        if (l.len == 0 or l[0] == '#') continue;
+        const sp = std.mem.lastIndexOfScalar(u8, l, ' ') orelse return error.TestMalformedLine;
+        _ = std.fmt.parseFloat(f64, l[sp + 1 ..]) catch return error.TestMalformedValue;
+    }
 }

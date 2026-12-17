@@ -45,6 +45,10 @@ const Pool = struct {
     dir: []const u8,
     /// Requests waiting for a kernel, oldest first.
     waiters: std.DoublyLinkedList = .{},
+    /// Kernels started, and kernels lost: found dead, or killed after a run
+    /// that broke them.
+    started: std.atomic.Value(u64) = .init(0),
+    lost: std.atomic.Value(u64) = .init(0),
 
     /// Wakes the oldest waiter, so it may take room that appeared; under `mu`.
     fn nudge(self: *Pool) void {
@@ -156,7 +160,7 @@ pub const Pools = struct {
     fn start(self: *Pools, p: *Pool) AcquireError!*kernel.Kernel {
         p.live += 1;
         p.mu.unlock();
-        return kernel.Kernel.spawn(self.gpa, .{ .basalt = self.limits.basalt, .cwd = p.dir, .threads = self.limits.threads, .scan_cache = self.limits.scan_cache }) catch |e| {
+        const k = kernel.Kernel.spawn(self.gpa, .{ .basalt = self.limits.basalt, .cwd = p.dir, .threads = self.limits.threads, .scan_cache = self.limits.scan_cache }) catch |e| {
             p.mu.lock();
             p.live -= 1;
             p.nudge();
@@ -164,10 +168,13 @@ pub const Pools = struct {
             self.unreserve(1);
             return e;
         };
+        _ = p.started.fetchAdd(1, .monotonic);
+        return k;
     }
 
     /// Reaps a kernel found dead; called under `p.mu`, which it keeps.
     fn dispose(self: *Pools, p: *Pool, k: *kernel.Kernel) void {
+        _ = p.lost.fetchAdd(1, .monotonic);
         p.live -= 1;
         p.mu.unlock();
         k.kill();
@@ -203,8 +210,23 @@ pub const Pools = struct {
         p.live -= 1;
         p.nudge();
         p.mu.unlock();
-        if (healthy and !k.exited) k.close(close_grace_ms) else k.kill();
+        if (healthy and !k.exited) {
+            k.close(close_grace_ms);
+        } else {
+            _ = p.lost.fetchAdd(1, .monotonic);
+            k.kill();
+        }
         self.unreserve(1);
+    }
+
+    /// What endpoint `i`'s pool holds now, for /metrics.
+    pub const Snapshot = struct { live: usize, idle: usize, waiting: usize, started: u64, lost: u64 };
+
+    pub fn snapshot(self: *Pools, i: usize) Snapshot {
+        const p = &self.pools[i];
+        p.mu.lock();
+        defer p.mu.unlock();
+        return .{ .live = p.live, .idle = p.idle.items.len, .waiting = p.waiters.len(), .started = p.started.load(.monotonic), .lost = p.lost.load(.monotonic) };
     }
 
     /// Closes the kernels idle since before `now_ms - idle_ms`.

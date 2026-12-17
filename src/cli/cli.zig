@@ -10,7 +10,12 @@
 //! every endpoint is meant for anyone. SIGHUP reloads the certificate, the key
 //! and the keys file from the same paths: a renewed certificate or a new key is
 //! served without a restart, and a file that no longer loads keeps the one in use
-//! (the log says why).
+//! (the log says why). SIGHUP also reopens `--log-file`.
+//!
+//! `--metrics-listen` serves Prometheus /metrics on its own address, in plain
+//! HTTP as exporters do, on any address the operator gives: it holds counts and
+//! endpoint names, never a param, a caller or a key, and is kept off the network
+//! by the operator's firewall, like any exporter.
 
 const std = @import("std");
 const clock = @import("../base/clock.zig");
@@ -28,6 +33,7 @@ const identity = @import("../tls/identity.zig");
 const peer = @import("../tls/peer.zig");
 const auth = @import("../serve/auth.zig");
 const key_cmd = @import("key.zig");
+const metrics = @import("../serve/metrics.zig");
 
 const usage =
     \\vent: an HTTP JSON API over a folder of basalt SQL files
@@ -110,6 +116,10 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         try err.print("error: --listen takes an address and port, such as 127.0.0.1:8080 or [::1]:8080, not `{s}`\n", .{opts.listen});
         return 2;
     };
+    const metrics_addr: ?std.net.Address = if (opts.metrics_listen) |m| std.net.Address.parseIpAndPort(m) catch {
+        try err.print("error: --metrics-listen takes an address and port, such as 127.0.0.1:9464, not `{s}`\n", .{m});
+        return 2;
+    } else null;
     if ((opts.tls_cert == null) != (opts.tls_key == null)) {
         try err.writeAll("error: HTTPS takes both --tls-cert and --tls-key\n");
         return 2;
@@ -255,6 +265,11 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     var params_key: [32]u8 = undefined;
     std.crypto.random.bytes(&params_key);
     defer std.crypto.secureZero(u8, &params_key);
+    var mets = try metrics.Metrics.init(gpa, &cat);
+    defer mets.deinit();
+    mets.pools = &pools;
+    mets.max_kernels = max_total;
+    mets.slots = opts.connections;
 
     var app = handler.App{
         .gpa = gpa,
@@ -266,6 +281,7 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         .auth = keys != null,
         .keys = keys,
         .params_key = &params_key,
+        .metrics = &mets,
     };
     const listener = server.Listener.open(addr) catch |e| {
         try err.print("error: cannot listen on {s}: {s}\n", .{ opts.listen, @errorName(e) });
@@ -278,6 +294,17 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         .cfg = .{ .workers = opts.connections, .max_body = opts.max_body, .tls = if (https) &tls_cfg else null },
         .handler = &app,
     };
+    mets.conns = &srv.stats;
+    var mets_http = metrics.Http{ .gpa = gpa, .metrics = &mets };
+    var mets_srv: ?server.Server(metrics.Http) = null;
+    if (metrics_addr) |ma| {
+        const ml = server.Listener.open(ma) catch |e| {
+            try err.print("error: cannot listen on {s} for metrics: {s}\n", .{ opts.metrics_listen.?, @errorName(e) });
+            return 1;
+        };
+        mets_srv = .{ .gpa = gpa, .listener = ml, .cfg = .{ .workers = 2 }, .handler = &mets_http };
+    }
+    defer if (mets_srv) |*ms| ms.listener.close();
 
     const act = std.posix.Sigaction{ .handler = .{ .handler = onStop }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
@@ -286,6 +313,7 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     std.posix.sigaction(std.posix.SIG.HUP, &hup, null);
 
     try srv.start();
+    if (mets_srv) |*ms| try ms.start();
     var started = lg.line(gpa, .info);
     var abuf: [64]u8 = undefined;
     _ = started.str("msg", "listening").str("address", std.fmt.bufPrint(&abuf, "{f}", .{listener.address}) catch opts.listen)
@@ -294,6 +322,8 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         .str("scheme", if (https) "https" else "http")
         .str("auth", if (keys != null) "keys" else if (opts.public) "public" else "none on loopback");
     if (keys) |k| _ = started.int("callers", k.callers.len).flag("client_certificates", opts.tls_client_ca != null);
+    if (opts.metrics_listen) |m| _ = started.str("metrics", m);
+    if (opts.log_file) |f| _ = started.str("log_file", f);
     if (https) _ = started.flag("tls_pq_only", opts.tls_pq_only).str("tls_signature", @tagName(idents.items[0].id.scheme)).int("tls_cert_not_after", idents.items[0].id.not_after);
     started.done();
 
@@ -303,9 +333,12 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
         const now = clock.ms();
         if (reload_requested.swap(false, .acq_rel)) {
             lg.reopen();
-            if (https) reload(gpa, &opts, &tls_cfg, &idents, &lg);
+            if (https) mets.reload(.tls, reload(gpa, &opts, &tls_cfg, &idents, &lg));
             if (opts.keys != null) {
-                if (reloadKeys(gpa, opts.keys.?, &app, &lg)) |k| keys = k;
+                if (reloadKeys(gpa, opts.keys.?, &app, &lg)) |k| {
+                    keys = k;
+                    mets.reload(.keys, true);
+                } else mets.reload(.keys, false);
             }
         }
         if (https) retire(gpa, &idents, &tls_cfg);
@@ -319,6 +352,10 @@ fn serve(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) 
     stopping.done();
     srv.stop();
     srv.wait();
+    if (mets_srv) |*ms| {
+        ms.stop();
+        ms.wait();
+    }
     return 0;
 }
 
@@ -377,18 +414,18 @@ fn loadIdentity(gpa: std.mem.Allocator, cert: []const u8, key: []const u8, why: 
 /// Loads the certificate and key again and serves them from the next handshake;
 /// the identity they replace stays alive for the handshakes still using it, until
 /// `retire` frees it once none does.
-fn reload(gpa: std.mem.Allocator, opts: *const args_mod.Serve, cfg: *tls.Config, idents: *std.ArrayList(Held), lg: *log.Log) void {
+fn reload(gpa: std.mem.Allocator, opts: *const args_mod.Serve, cfg: *tls.Config, idents: *std.ArrayList(Held), lg: *log.Log) bool {
     var why = identity.Refusal{};
     const id = loadIdentity(gpa, opts.tls_cert.?, opts.tls_key.?, &why) catch |e| {
         var l = lg.line(gpa, .@"error");
         _ = l.str("msg", "tls identity not reloaded; the one in use stays").str("error", if (e == error.Refused) why.msg else @errorName(e));
         l.done();
-        return;
+        return false;
     };
     idents.append(gpa, .{ .id = id }) catch {
         id.deinit();
         gpa.destroy(id);
-        return;
+        return false;
     };
     const old = cfg.swap(id);
     for (idents.items) |*held| {
@@ -397,6 +434,7 @@ fn reload(gpa: std.mem.Allocator, opts: *const args_mod.Serve, cfg: *tls.Config,
     var l = lg.line(gpa, .info);
     _ = l.str("msg", "tls identity reloaded").str("tls_signature", @tagName(id.scheme)).int("tls_cert_not_after", id.not_after);
     l.done();
+    return true;
 }
 
 fn check(gpa: std.mem.Allocator, rest: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {

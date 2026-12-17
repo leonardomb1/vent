@@ -35,6 +35,7 @@ pub const Serve = struct {
     log_file: ?[]const u8 = null,
     log_max_size: ?usize = null,
     log_keep: ?usize = null,
+    metrics_listen: ?[]const u8 = null,
 };
 
 /// The log file's rotation when the flags leave it out.
@@ -73,6 +74,7 @@ pub const specs = [_]Spec{
     .{ .flag = "--log-file", .field = "log_file", .kind = .text, .what = "a file to log to instead of stderr, reopened on SIGHUP" },
     .{ .flag = "--log-max-size", .field = "log_max_size", .kind = .size, .what = "the size at which the log file is rotated, such as 100MiB (0 leaves it to SIGHUP)" },
     .{ .flag = "--log-keep", .field = "log_keep", .kind = .count, .what = "how many rotated log files are kept, a number from 1" },
+    .{ .flag = "--metrics-listen", .field = "metrics_listen", .kind = .text, .what = "an address and port to serve Prometheus /metrics on, in plain HTTP, such as 127.0.0.1:9464" },
 };
 
 /// Parses `args` (the command's own, after its name) into `out`; null after a

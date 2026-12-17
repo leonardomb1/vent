@@ -44,6 +44,7 @@ const pool = @import("pool.zig");
 const cache = @import("cache.zig");
 const log = @import("log.zig");
 const auth = @import("auth.zig");
+const metrics = @import("metrics.zig");
 
 pub const Config = struct {
     max_rows: u64 = 100_000,
@@ -57,6 +58,8 @@ const json_type = "application/json";
 
 /// What the access line reports of a request.
 const Access = struct {
+    /// The catalog endpoint the path names, known or not to the caller.
+    index: ?usize = null,
     endpoint: []const u8 = "",
     rows: u64 = 0,
     cached: bool = false,
@@ -82,9 +85,11 @@ pub const App = struct {
     keys_lock: std.Thread.RwLock = .{},
     /// The key of the access line's params HMAC, random per start.
     params_key: *const [32]u8,
+    metrics: ?*metrics.Metrics = null,
 
     pub fn serve(self: *App, ex: *server.Exchange) void {
         const t0 = clock.ms();
+        const t0_us = clock.us();
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -107,10 +112,16 @@ pub const App = struct {
         if (acc.who.len > 0) _ = l.str("who", acc.who).str("auth", acc.how);
         if (acc.params_mac) |m| _ = l.str("params_hmac", &m);
         l.done();
+        if (self.metrics) |m| m.request(acc.index, ex.status, @intCast(@max(clock.us() - t0_us, 0)));
+    }
+
+    pub fn tlsDone(self: *App, t: *tls.Conn) void {
+        if (self.metrics) |m| m.tlsDone(t);
     }
 
     /// Logs a failed TLS handshake: what vent or the client said, and how far it got.
     pub fn tlsFailed(self: *App, t: *tls.Conn, e: anyerror) void {
+        if (self.metrics) |m| m.tlsFailed(t);
         var l = self.log.line(self.gpa, .info);
         _ = l.str("msg", "tls handshake failed").str("error", @errorName(e));
         if (t.sent_alert) |a| _ = l.str("sent_alert", @tagName(a));
@@ -127,6 +138,7 @@ pub const App = struct {
         var l = self.log.line(self.gpa, .info);
         _ = l.str("msg", "request refused").str("trace_id", &id).int("status", p.status).str("reason", p.msg);
         l.done();
+        if (self.metrics) |m| m.request(null, p.status, null);
     }
 
     fn route(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, acc: *Access) !void {
@@ -138,6 +150,7 @@ pub const App = struct {
         const prefix = "/v1/q/";
         const listing = std.mem.eql(u8, path, "/v1/q") or std.mem.eql(u8, path, "/v1/q/");
         const endpoint: ?[]const u8 = if (!listing and std.mem.startsWith(u8, path, prefix)) path[prefix.len..] else null;
+        if (endpoint) |name| acc.index = if (catalog.validName(name)) self.cat.find(name) else null;
         var aw = std.Io.Writer.Allocating.init(a);
         if (!try self.admit(a, ex, head, id, acc, endpoint, if (listing) &aw.writer else null)) return;
         if (listing) {
@@ -145,9 +158,7 @@ pub const App = struct {
             return ex.respond(200, json_type, &.{}, aw.written());
         }
         if (endpoint) |name| {
-            if (catalog.validName(name)) {
-                if (self.cat.find(name)) |i| return self.run(a, ex, head, i, id, acc);
-            }
+            if (acc.index) |i| return self.run(a, ex, head, i, id, acc);
             return self.fail(a, ex, id, 404, "not_found", try std.fmt.allocPrint(a, "no endpoint `{s}`; GET /v1/q lists them", .{name[0..@min(name.len, 128)]}));
         }
         return self.fail(a, ex, id, 404, "not_found", "no such path; endpoints are under /v1/q/");
@@ -239,21 +250,30 @@ pub const App = struct {
         };
         acc.params_mac = paramsMac(self.params_key, bound);
         const key = try std.mem.concat(a, u8, &.{ ep.name, "\x00", bound });
+        const m = if (self.metrics) |ms| ms.of(i) else null;
         if (self.cache) |c| {
             if (try c.get(a, key, t0)) |hit| {
                 acc.rows = hit.rows;
                 acc.cached = true;
+                if (m) |e| {
+                    e.cache_hits.add(1);
+                    e.rows.add(hit.rows);
+                }
                 return self.answer(a, ex, id, hit.rows_json, hit.rows, hit.truncated, t0, null, hit.age_ms);
             }
+            if (m) |e| e.cache_misses.add(1);
         }
 
+        const q0 = clock.us();
         const k = self.pools.acquire(i, t0 + @as(i64, @intCast(self.cfg.queue_timeout_ms))) catch |e| {
+            if (m) |me| me.queue.observe(@intCast(@max(clock.us() - q0, 0)));
             if (e == error.Busy) return self.failWith(a, ex, id, 503, "busy", "every kernel for this endpoint is busy; retry shortly", &.{.{ .name = "Retry-After", .value = "1" }});
             var l = self.log.line(self.gpa, .@"error");
             _ = l.str("msg", "cannot start a kernel").str("trace_id", id).str("endpoint", ep.name).str("error", @errorName(e));
             l.done();
             return self.fail(a, ex, id, 503, "unavailable", "the server cannot start a kernel for this endpoint");
         };
+        if (m) |e| e.queue.observe(@intCast(@max(clock.us() - q0, 0)));
         acc.pid = k.pid();
         var out = Outcome{};
         const healthy = self.drive(a, ex, k, ep, bound, &out);
@@ -278,6 +298,10 @@ pub const App = struct {
         }
         const st = out.status orelse return self.fail(a, ex, id, 502, "kernel_failed", "the query's kernel gave no status");
         acc.scan = st.scan_cache;
+        if (m) |e| if (st.scan_cache) |sc| {
+            e.scan_hits.add(sc.hits);
+            e.scan_misses.add(sc.misses);
+        };
         if (!st.ok) {
             const err = st.@"error" orelse protocol.ErrorInfo{ .msg = "no message" };
             self.logKernel(id, ep.name, err.msg, err.transient);
@@ -287,6 +311,7 @@ pub const App = struct {
         const rows_json = spliceRows(out.rows.items);
         const truncated = st.truncated or out.truncated;
         acc.rows = out.n_rows;
+        if (m) |e| e.rows.add(out.n_rows);
         if (self.cache) |c| c.put(key, rows_json, out.n_rows, truncated, clock.ms());
         return self.answer(a, ex, id, rows_json, out.n_rows, truncated, t0, st.elapsed_ms, null);
     }

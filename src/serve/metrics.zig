@@ -1,0 +1,372 @@
+//! What vent counts, in Prometheus's text format (0.0.4), served by `Http` on
+//! `--metrics-listen`, apart from the API. Every label comes from a set fixed at
+//! start: the folder's endpoints (a request that names none counts under
+//! `endpoint=""`), the status codes vent answers (any other as `code="other"`),
+//! and the TLS groups, suites and alerts. A caller, a path or a param value is
+//! never a label, so no client can grow the series and nothing here says who
+//! asked what. Counters are atomics bumped where the thing happens; gauges
+//! (kernels, queues, connections, memory) are read when scraped. A series that
+//! has counted nothing yet is left out.
+
+const std = @import("std");
+const build_options = @import("build_options");
+const server = @import("../http/server.zig");
+const request = @import("../http/request.zig");
+const kex = @import("../tls/kex.zig");
+const schedule = @import("../tls/schedule.zig");
+const tls = @import("../tls/server.zig");
+const catalog = @import("catalog.zig");
+const pool = @import("pool.zig");
+
+pub const Counter = struct {
+    v: std.atomic.Value(u64) = .init(0),
+
+    pub fn add(self: *Counter, n: u64) void {
+        _ = self.v.fetchAdd(n, .monotonic);
+    }
+
+    pub fn get(self: *const Counter) u64 {
+        return self.v.load(.monotonic);
+    }
+};
+
+/// Bucket bounds of the latency histograms, in microseconds and as `le` labels.
+const bounds_us = [_]u64{ 1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000, 5_000_000, 10_000_000, 30_000_000, 60_000_000 };
+const bounds_le = [_][]const u8{ "0.001", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5", "10", "30", "60" };
+
+pub const Histogram = struct {
+    buckets: [bounds_us.len + 1]Counter = [_]Counter{.{}} ** (bounds_us.len + 1),
+    sum_us: Counter = .{},
+
+    pub fn observe(self: *Histogram, us: u64) void {
+        const i = for (bounds_us, 0..) |b, j| {
+            if (us <= b) break j;
+        } else bounds_us.len;
+        self.buckets[i].add(1);
+        self.sum_us.add(us);
+    }
+
+    fn count(self: *const Histogram) u64 {
+        var n: u64 = 0;
+        for (&self.buckets) |*b| n += b.get();
+        return n;
+    }
+};
+
+/// The status codes vent answers; any other is counted as `other`.
+const codes = [_]u16{ 200, 400, 401, 403, 404, 405, 408, 413, 414, 415, 417, 431, 499, 500, 501, 502, 503, 504, 505 };
+
+fn codeIndex(status: u16) usize {
+    return std.mem.indexOfScalar(u16, &codes, status) orelse codes.len;
+}
+
+const PerEndpoint = struct {
+    requests: [codes.len + 1]Counter = [_]Counter{.{}} ** (codes.len + 1),
+    duration: Histogram = .{},
+    queue: Histogram = .{},
+    rows: Counter = .{},
+    cache_hits: Counter = .{},
+    cache_misses: Counter = .{},
+    scan_hits: Counter = .{},
+    scan_misses: Counter = .{},
+};
+
+pub const Reload = enum { keys, tls };
+
+const alerts = std.meta.fields(tls.Alert);
+
+pub const Metrics = struct {
+    gpa: std.mem.Allocator,
+    names: []const []const u8,
+    /// One per endpoint, in catalog order, then one for requests that name none.
+    per: []PerEndpoint,
+    tls_ok: std.EnumArray(kex.Group, std.EnumArray(schedule.Suite, Counter)) = .initFill(.initFill(.{})),
+    /// By the alert vent sent, the last for a handshake that ended without one.
+    tls_failed: [alerts.len + 1]Counter = [_]Counter{.{}} ** (alerts.len + 1),
+    reloads: std.EnumArray(Reload, [2]Counter) = .initFill(.{ .{}, .{} }),
+    spans_exported: Counter = .{},
+    spans_dropped: Counter = .{},
+    started_s: i64,
+    pools: ?*pool.Pools = null,
+    max_kernels: usize = 0,
+    conns: ?*const server.Stats = null,
+    slots: usize = 0,
+
+    pub fn init(gpa: std.mem.Allocator, cat: *const catalog.Catalog) !Metrics {
+        const names = try gpa.alloc([]const u8, cat.endpoints.len);
+        errdefer gpa.free(names);
+        for (cat.endpoints, names) |ep, *n| n.* = ep.name;
+        const per = try gpa.alloc(PerEndpoint, names.len + 1);
+        for (per) |*p| p.* = .{};
+        return .{ .gpa = gpa, .names = names, .per = per, .started_s = std.time.timestamp() };
+    }
+
+    pub fn deinit(self: *Metrics) void {
+        self.gpa.free(self.per);
+        self.gpa.free(self.names);
+    }
+
+    /// The counters of endpoint `i`, or of requests that name none.
+    pub fn of(self: *Metrics, i: ?usize) *PerEndpoint {
+        return &self.per[i orelse self.names.len];
+    }
+
+    /// One answered request, and how long it took when it was served.
+    pub fn request(self: *Metrics, i: ?usize, status: u16, us: ?u64) void {
+        const e = self.of(i);
+        e.requests[codeIndex(status)].add(1);
+        if (us) |t| e.duration.observe(t);
+    }
+
+    pub fn tlsDone(self: *Metrics, t: *const tls.Conn) void {
+        const g = t.group orelse return;
+        const s = t.suite orelse return;
+        self.tls_ok.getPtr(g).getPtr(s).add(1);
+    }
+
+    pub fn tlsFailed(self: *Metrics, t: *const tls.Conn) void {
+        const a = t.sent_alert orelse return self.tls_failed[alerts.len].add(1);
+        inline for (alerts, 0..) |f, j| if (@intFromEnum(a) == f.value) return self.tls_failed[j].add(1);
+        self.tls_failed[alerts.len].add(1);
+    }
+
+    pub fn reload(self: *Metrics, what: Reload, ok: bool) void {
+        self.reloads.getPtr(what)[@intFromBool(ok)].add(1);
+    }
+
+    /// The exposition, as /metrics answers it.
+    pub fn write(self: *Metrics, w: *std.Io.Writer) !void {
+        try head(w, "vent_build_info", "gauge", "vent's version, as a label");
+        try w.print("vent_build_info{{version=\"{s}\"}} 1\n", .{build_options.version});
+        try head(w, "process_start_time_seconds", "gauge", "When vent started, in seconds since the epoch");
+        try w.print("process_start_time_seconds {d}\n", .{self.started_s});
+        try head(w, "process_resident_memory_bytes", "gauge", "vent's resident memory, its kernels apart");
+        try w.print("process_resident_memory_bytes {d}\n", .{rss(std.os.linux.getpid())});
+        const ru = std.posix.getrusage(std.posix.rusage.SELF);
+        const cpu_us: u64 = @intCast(@max(0, (ru.utime.sec + ru.stime.sec) * std.time.us_per_s + ru.utime.usec + ru.stime.usec));
+        try head(w, "process_cpu_seconds_total", "counter", "CPU time vent spent, user and system, its kernels apart");
+        try w.print("process_cpu_seconds_total {d}.{d:0>6}\n", .{ cpu_us / std.time.us_per_s, cpu_us % std.time.us_per_s });
+        try head(w, "process_open_fds", "gauge", "File descriptors vent holds open");
+        try w.print("process_open_fds {d}\n", .{openFds()});
+
+        try head(w, "vent_requests_total", "counter", "Requests answered, by endpoint and status code");
+        for (self.per, 0..) |*e, i| for (&e.requests, 0..) |*c, j| {
+            const n = c.get();
+            if (n == 0) continue;
+            try w.writeAll("vent_requests_total{endpoint=");
+            try label(w, self.nameOf(i));
+            if (j < codes.len) try w.print(",code=\"{d}\"}} {d}\n", .{ codes[j], n }) else try w.print(",code=\"other\"}} {d}\n", .{n});
+        };
+        try self.histograms(w, "vent_request_duration_seconds", "Time from a request's head to its answer, by endpoint", .duration);
+        try self.histograms(w, "vent_queue_wait_seconds", "Time a request waited for a kernel, by endpoint", .queue);
+        try self.counters(w, "vent_rows_total", "Rows answered, by endpoint", .rows);
+        try self.counters(w, "vent_cache_hits_total", "Requests answered from the response cache, by endpoint", .cache_hits);
+        try self.counters(w, "vent_cache_misses_total", "Requests the response cache did not hold, by endpoint", .cache_misses);
+        try self.counters(w, "vent_scan_cache_hits_total", "File reads the kernels' scan cache served, by endpoint", .scan_hits);
+        try self.counters(w, "vent_scan_cache_misses_total", "File reads the kernels' scan cache did not hold, by endpoint", .scan_misses);
+
+        if (self.pools) |pools| {
+            try head(w, "vent_kernels", "gauge", "Kernels alive, by endpoint and whether a request holds them");
+            for (self.names, 0..) |name, i| {
+                const s = pools.snapshot(i);
+                try w.writeAll("vent_kernels{endpoint=");
+                try label(w, name);
+                try w.print(",state=\"busy\"}} {d}\n", .{s.live - s.idle});
+                try w.writeAll("vent_kernels{endpoint=");
+                try label(w, name);
+                try w.print(",state=\"idle\"}} {d}\n", .{s.idle});
+            }
+            try self.snapshots(w, pools, "vent_queue_waiting", "gauge", "Requests waiting for a kernel, by endpoint", .waiting);
+            try self.snapshots(w, pools, "vent_kernels_started_total", "counter", "Kernels started, by endpoint", .started);
+            try self.snapshots(w, pools, "vent_kernels_lost_total", "counter", "Kernels found dead or killed after a run that broke them, by endpoint", .lost);
+            try head(w, "vent_kernels_limit", "gauge", "The most kernels alive at once (--kernels)");
+            try w.print("vent_kernels_limit {d}\n", .{self.max_kernels});
+            try head(w, "vent_kernels_resident_memory_bytes", "gauge", "Resident memory of the kernel processes together, scan caches included");
+            try w.print("vent_kernels_resident_memory_bytes {d}\n", .{childrenRss()});
+        }
+        if (self.conns) |c| {
+            try head(w, "vent_connections_open", "gauge", "Client connections being served");
+            try w.print("vent_connections_open {d}\n", .{c.open.load(.monotonic)});
+            try head(w, "vent_connection_slots", "gauge", "Connections served at once (--connections); more wait in the listen backlog");
+            try w.print("vent_connection_slots {d}\n", .{self.slots});
+            try head(w, "vent_connections_accepted_total", "counter", "Client connections accepted");
+            try w.print("vent_connections_accepted_total {d}\n", .{c.accepted.load(.monotonic)});
+        }
+
+        try head(w, "vent_tls_handshakes_total", "counter", "TLS handshakes finished, by key exchange group and cipher suite");
+        for (std.enums.values(kex.Group)) |g| for (std.enums.values(schedule.Suite)) |s| {
+            const n = self.tls_ok.getPtrConst(g).getPtrConst(s).get();
+            if (n > 0) try w.print("vent_tls_handshakes_total{{group=\"{s}\",suite=\"{s}\"}} {d}\n", .{ g.name(), s.name(), n });
+        };
+        try head(w, "vent_tls_handshake_failures_total", "counter", "TLS handshakes that failed, by the alert vent sent (none when it sent none)");
+        inline for (alerts, 0..) |f, j| {
+            const n = self.tls_failed[j].get();
+            if (n > 0) try w.print("vent_tls_handshake_failures_total{{alert=\"{s}\"}} {d}\n", .{ f.name, n });
+        }
+        if (self.tls_failed[alerts.len].get() > 0) try w.print("vent_tls_handshake_failures_total{{alert=\"none\"}} {d}\n", .{self.tls_failed[alerts.len].get()});
+
+        try head(w, "vent_reloads_total", "counter", "SIGHUP reloads of the keys file and the TLS certificate, by result");
+        for (std.enums.values(Reload)) |what| for ([_]bool{ true, false }) |ok| {
+            const n = self.reloads.getPtrConst(what)[@intFromBool(ok)].get();
+            if (n > 0) try w.print("vent_reloads_total{{what=\"{s}\",result=\"{s}\"}} {d}\n", .{ @tagName(what), if (ok) "ok" else "failed", n });
+        };
+        try head(w, "vent_otlp_spans_total", "counter", "Trace spans sent to the OTLP collector, or dropped when it could not take them");
+        try w.print("vent_otlp_spans_total{{result=\"exported\"}} {d}\nvent_otlp_spans_total{{result=\"dropped\"}} {d}\n", .{ self.spans_exported.get(), self.spans_dropped.get() });
+    }
+
+    fn nameOf(self: *const Metrics, i: usize) []const u8 {
+        return if (i < self.names.len) self.names[i] else "";
+    }
+
+    fn counters(self: *Metrics, w: *std.Io.Writer, name: []const u8, text: []const u8, comptime field: std.meta.FieldEnum(PerEndpoint)) !void {
+        try head(w, name, "counter", text);
+        for (self.per, 0..) |*e, i| {
+            const n = @field(e, @tagName(field)).get();
+            if (n == 0) continue;
+            try w.print("{s}{{endpoint=", .{name});
+            try label(w, self.nameOf(i));
+            try w.print("}} {d}\n", .{n});
+        }
+    }
+
+    fn histograms(self: *Metrics, w: *std.Io.Writer, name: []const u8, text: []const u8, comptime field: std.meta.FieldEnum(PerEndpoint)) !void {
+        try head(w, name, "histogram", text);
+        for (self.per, 0..) |*e, i| {
+            const h = &@field(e, @tagName(field));
+            const total = h.count();
+            if (total == 0) continue;
+            var run: u64 = 0;
+            for (bounds_le, 0..) |le, j| {
+                run += h.buckets[j].get();
+                try w.print("{s}_bucket{{endpoint=", .{name});
+                try label(w, self.nameOf(i));
+                try w.print(",le=\"{s}\"}} {d}\n", .{ le, run });
+            }
+            try w.print("{s}_bucket{{endpoint=", .{name});
+            try label(w, self.nameOf(i));
+            try w.print(",le=\"+Inf\"}} {d}\n", .{total});
+            const sum = h.sum_us.get();
+            try w.print("{s}_sum{{endpoint=", .{name});
+            try label(w, self.nameOf(i));
+            try w.print("}} {d}.{d:0>6}\n", .{ sum / std.time.us_per_s, sum % std.time.us_per_s });
+            try w.print("{s}_count{{endpoint=", .{name});
+            try label(w, self.nameOf(i));
+            try w.print("}} {d}\n", .{total});
+        }
+    }
+
+    fn snapshots(self: *Metrics, w: *std.Io.Writer, pools: *pool.Pools, name: []const u8, kind: []const u8, text: []const u8, comptime field: std.meta.FieldEnum(pool.Pools.Snapshot)) !void {
+        try head(w, name, kind, text);
+        for (self.names, 0..) |n, i| {
+            try w.print("{s}{{endpoint=", .{name});
+            try label(w, n);
+            try w.print("}} {d}\n", .{@field(pools.snapshot(i), @tagName(field))});
+        }
+    }
+};
+
+fn head(w: *std.Io.Writer, name: []const u8, kind: []const u8, text: []const u8) !void {
+    try w.print("# HELP {s} {s}.\n# TYPE {s} {s}\n", .{ name, text, name, kind });
+}
+
+/// A label value in quotes, with `\`, `"` and newlines escaped.
+fn label(w: *std.Io.Writer, v: []const u8) !void {
+    try w.writeByte('"');
+    for (v) |c| switch (c) {
+        '\\' => try w.writeAll("\\\\"),
+        '"' => try w.writeAll("\\\""),
+        '\n' => try w.writeAll("\\n"),
+        else => try w.writeByte(c),
+    };
+    try w.writeByte('"');
+}
+
+/// A process's resident memory, from /proc; 0 when unreadable.
+fn rss(pid: i32) u64 {
+    var path_buf: [64]u8 = undefined;
+    var buf: [256]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/statm", .{pid}) catch return 0;
+    const text = readSmall(path, &buf) orelse return 0;
+    var it = std.mem.tokenizeScalar(u8, text, ' ');
+    _ = it.next();
+    return (std.fmt.parseInt(u64, it.next() orelse "0", 10) catch 0) * std.heap.pageSize();
+}
+
+/// The resident memory of every child process together: vent's kernels.
+fn childrenRss() u64 {
+    const me = std.os.linux.getpid();
+    var proc = std.fs.openDirAbsolute("/proc", .{ .iterate = true }) catch return 0;
+    defer proc.close();
+    var total: u64 = 0;
+    var it = proc.iterate();
+    var buf: [1024]u8 = undefined;
+    var path_buf: [64]u8 = undefined;
+    while (it.next() catch null) |e| {
+        const pid = std.fmt.parseInt(i32, e.name, 10) catch continue;
+        const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch continue;
+        const text = readSmall(path, &buf) orelse continue;
+        const close = std.mem.lastIndexOfScalar(u8, text, ')') orelse continue;
+        var fields = std.mem.tokenizeScalar(u8, text[close + 1 ..], ' ');
+        _ = fields.next();
+        const ppid = std.fmt.parseInt(i32, fields.next() orelse continue, 10) catch continue;
+        if (ppid == me) total += rss(pid);
+    }
+    return total;
+}
+
+fn openFds() u64 {
+    var dir = std.fs.openDirAbsolute("/proc/self/fd", .{ .iterate = true }) catch return 0;
+    defer dir.close();
+    var n: u64 = 0;
+    var it = dir.iterate();
+    while (it.next() catch null) |_| n += 1;
+    return if (n > 0) n - 1 else 0;
+}
+
+fn readSmall(path: []const u8, buf: []u8) ?[]const u8 {
+    const f = std.fs.openFileAbsolute(path, .{}) catch return null;
+    defer f.close();
+    const n = f.read(buf) catch return null;
+    return buf[0..n];
+}
+
+/// The /metrics listener's handler.
+pub const Http = struct {
+    gpa: std.mem.Allocator,
+    metrics: *Metrics,
+
+    const text_type = "text/plain; version=0.0.4; charset=utf-8";
+
+    pub fn serve(self: *Http, ex: *server.Exchange) void {
+        const h = ex.head.?;
+        if (!std.mem.eql(u8, h.path, "/metrics")) return ex.respond(404, text_type, &.{}, "not found: the metrics are at /metrics\n");
+        if (h.method != .GET) return ex.respond(405, text_type, &.{.{ .name = "Allow", .value = "GET" }}, "/metrics takes GET\n");
+        var aw = std.Io.Writer.Allocating.init(self.gpa);
+        defer aw.deinit();
+        self.metrics.write(&aw.writer) catch return ex.respond(500, text_type, &.{}, "the metrics could not be written\n");
+        ex.respond(200, text_type, &.{}, aw.written());
+    }
+
+    pub fn refuse(_: *Http, ex: *server.Exchange, p: request.Problem) void {
+        ex.respond(p.status, text_type, &.{}, p.msg);
+    }
+};
+
+test "metrics.Histogram: a value lands in the first bucket that holds it" {
+    var h = Histogram{};
+    h.observe(500);
+    h.observe(1_000);
+    h.observe(1_001);
+    h.observe(90_000_000);
+    try std.testing.expectEqual(@as(u64, 2), h.buckets[0].get());
+    try std.testing.expectEqual(@as(u64, 1), h.buckets[1].get());
+    try std.testing.expectEqual(@as(u64, 1), h.buckets[bounds_us.len].get());
+    try std.testing.expectEqual(@as(u64, 4), h.count());
+}
+
+test "metrics.label: quotes, backslashes and newlines are escaped" {
+    var buf: [64]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try label(&w, "a\"b\\c\nd");
+    try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\"", w.buffered());
+}

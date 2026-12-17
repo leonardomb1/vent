@@ -15,7 +15,8 @@
 //! The handler type `H` has `serve(*H, *Exchange)` for each parsed request, and
 //! `refuse(*H, *Exchange, request.Problem)` for a head the parser refused: the
 //! handler owns the body's format, the server only HTTP. `tlsFailed(*H,
-//! *tls.Conn, anyerror)`, when `H` declares it, hears of each failed handshake.
+//! *tls.Conn, anyerror)` and `tlsDone(*H, *tls.Conn)`, when `H` declares them,
+//! hear of each failed and each finished handshake. `stats` counts connections.
 
 const std = @import("std");
 const clock = @import("../base/clock.zig");
@@ -33,6 +34,12 @@ pub const Config = struct {
     body_timeout_ms: u32 = 30_000,
     write_timeout_ms: u32 = 30_000,
     tls: ?*tls.Config = null,
+};
+
+/// Connections accepted and served now, which /metrics reads.
+pub const Stats = struct {
+    accepted: std.atomic.Value(u64) = .init(0),
+    open: std.atomic.Value(u64) = .init(0),
 };
 
 /// How long one poll waits before the loop looks at `stopping` again.
@@ -171,6 +178,7 @@ pub fn Server(comptime H: type) type {
         handler: *H,
         stopping: std.atomic.Value(bool) = .init(false),
         threads: []std.Thread = &.{},
+        stats: Stats = .{},
 
         /// Starts the workers on an open listener.
         pub fn start(self: *Self) !void {
@@ -227,6 +235,9 @@ pub fn Server(comptime H: type) type {
                     },
                 };
                 posix.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, &std.mem.toBytes(@as(c_int, 1))) catch {};
+                _ = self.stats.accepted.fetchAdd(1, .monotonic);
+                _ = self.stats.open.fetchAdd(1, .monotonic);
+                defer _ = self.stats.open.fetchSub(1, .monotonic);
                 conn.fd = fd;
                 conn.len = 0;
                 conn.broken = false;
@@ -235,6 +246,7 @@ pub fn Server(comptime H: type) type {
                     t.reset(fd);
                     if (t.handshake(clock.ms() + self.cfg.head_timeout_ms)) {
                         conn.tls = t;
+                        if (@hasDecl(H, "tlsDone")) H.tlsDone(self.handler, t);
                     } else |e| {
                         if (@hasDecl(H, "tlsFailed")) H.tlsFailed(self.handler, t, e);
                         t.wipe();

@@ -4,8 +4,8 @@
 # identity in tests/tls it checks every group and suite vent offers, the
 # HelloRetryRequest that obtains a hybrid share, --tls-pq-only, the refusals
 # (TLS 1.2, ALPN without http/1.1), a KeyUpdate, and an HTTP request over each.
-# Then mutual TLS and keys, and the binary's log file: rotated by size, reopened
-# on SIGHUP.
+# Then mutual TLS and keys, the binary's log file (rotated by size, reopened on
+# SIGHUP) and its /metrics listener.
 #
 #   tests/interop/run.sh [path/to/vent]      (default zig-out/bin/vent)
 #
@@ -170,7 +170,8 @@ errs=/dev/null
 rm -rf "$kdir"
 
 ldir=$(mktemp -d)
-start "$PORT" tests/tls/p256.crt tests/tls/p256.key --log-file "$ldir/vent.log" --log-max-size 4KiB --log-keep 2 --log-level info
+mport=$((PORT + 1))
+start "$PORT" tests/tls/p256.crt tests/tls/p256.key --log-file "$ldir/vent.log" --log-max-size 4KiB --log-keep 2 --log-level info --metrics-listen "127.0.0.1:$mport"
 for _ in $(seq 60); do curl -s -o /dev/null --cacert tests/tls/p256.crt "https://localhost:$PORT/v1/q/hello"; done
 [ -s "$ldir/vent.log.1" ] && [ -s "$ldir/vent.log.2" ] && [ ! -e "$ldir/vent.log.3" ] && ok || bad "log file: rotated by size, two kept"
 mv "$ldir/vent.log" "$ldir/moved.log"
@@ -178,6 +179,9 @@ kill -HUP "${pids[-1]}"
 sleep 0.5
 curl -s -o /dev/null --cacert tests/tls/p256.crt "https://localhost:$PORT/v1/q/hello"
 grep -q '"path":"/v1/q/hello"' "$ldir/vent.log" && ok || bad "log file: a new file at the path after SIGHUP"
+m=$(curl -s "http://127.0.0.1:$mport/metrics")
+expect "metrics: requests and hybrid handshakes counted" "$m" 'vent_requests_total{endpoint="hello",code="200"} 61' 'vent_tls_handshakes_total{group="X25519MLKEM768",suite="TLS_AES_256_GCM_SHA384"}' 'vent_reloads_total{what="tls",result="ok"} 1'
+want "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$mport/other")" 404 "metrics: other paths are 404"
 stop
 rm -rf "$ldir"
 "$VENT" serve tests/e2e/queries --listen 0.0.0.0:$PORT --tls-cert tests/tls/p256.crt --tls-key tests/tls/p256.key "${BASALT_ARG[@]}" >/dev/null 2>&1
