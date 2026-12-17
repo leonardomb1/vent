@@ -287,7 +287,13 @@ tests/interop/run.sh          # TLS against OpenSSL 3.5+ s_client and curl
 tests/tlsfuzzer/run.sh        # TLS 1.3 conformance, tlsfuzzer in Docker
 tests/otel/run.sh             # traces against the OpenTelemetry Collector, in Docker
 zig build test-unit -Dllvm=true -Dtest-filter="fuzz: request.parse" --fuzz
+zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3+aes+pclmul -Dstrip=true
 ```
+
+Release builds target what basalt's release assets do, since vent runs beside
+basalt: `x86_64_v3+aes+pclmul` (AVX2, Haswell, Zen and on), `baseline` for any
+64-bit x86, `x86_64_v4+aes+pclmul`, and `aarch64-linux-musl` at `baseline`. The
+v3 build does TLS records with AES-NI and PCLMUL instead of in software.
 
 The interop script runs every certificate type, group and suite against OpenSSL,
 with the HelloRetryRequest, `--tls-pq-only`, the TLS 1.2 and ALPN refusals, a

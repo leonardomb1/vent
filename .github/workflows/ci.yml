@@ -47,8 +47,14 @@ jobs:
       - name: Test
         run: zig build test
 
-      - name: Release-flag build
-        run: zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dstrip=true
+      # The targets and CPUs of basalt's release assets: vent runs beside
+      # basalt, so it may assume what basalt does. x86_64_v3 is AVX2 (Haswell,
+      # Zen and on), baseline any 64-bit x86, x86_64_v4 AVX-512.
+      - name: Release-flag builds
+        run: |
+          for v in x86_64-linux-musl:x86_64_v3+aes+pclmul x86_64-linux-musl:baseline x86_64-linux-musl:x86_64_v4+aes+pclmul aarch64-linux-musl:baseline; do
+            zig build -Doptimize=ReleaseFast -Dtarget="${v%%:*}" -Dcpu="${v#*:}" -Dstrip=true --prefix "$RUNNER_TEMP/rel/${v%%:*}-${v#*:}"
+          done
 
   # The TLS interop matrix needs OpenSSL 3.5 or newer for the hybrid
   # post-quantum groups; Alpine 3.22 ships it, the hosted runner does not.
