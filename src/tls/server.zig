@@ -386,7 +386,19 @@ pub const Conn = struct {
     /// ending in error.Timeout when that is not a whole record.
     pub fn read(self: *Conn, out: []u8, deadline_ms: i64) Error!usize {
         if (self.closed) return error.Closed;
-        return self.readApp(out, deadline_ms) catch |e| return self.fatal(e);
+        return self.readApp(out, deadline_ms, deadline_ms) catch |e| return self.fatal(e);
+    }
+
+    /// What has arrived, up to `out.len` bytes, without waiting for more: error.Timeout
+    /// when that is not a whole record. What a read must send (the answer to a
+    /// KeyUpdate, vent's own past the read limit) gets until `send_deadline_ms`; a
+    /// send that fails ends the connection, and this returns error.Closed.
+    pub fn readAvailable(self: *Conn, out: []u8, send_deadline_ms: i64) Error!usize {
+        if (self.closed) return error.Closed;
+        return self.readApp(out, clock.ms(), send_deadline_ms) catch |e| {
+            const r = self.fatal(e);
+            return if (self.closed) error.Closed else r;
+        };
     }
 
     /// The common name of the client's verified certificate; null when it sent none.
@@ -689,7 +701,7 @@ pub const Conn = struct {
         self.peer_name_len = name.len;
     }
 
-    fn readApp(self: *Conn, out: []u8, deadline: i64) !usize {
+    fn readApp(self: *Conn, out: []u8, deadline: i64, send_deadline: i64) !usize {
         while (true) {
             if (self.plain_pos < self.plain_len) {
                 const n = @min(out.len, self.plain_len - self.plain_pos);
@@ -730,12 +742,12 @@ pub const Conn = struct {
                         if (self.hs_len != 0) return error.Unexpected;
                         self.key_updates += 1;
                         if (self.key_updates > max_key_updates) return error.Unexpected;
-                        try self.keyUpdate(request, deadline);
+                        try self.keyUpdate(request, send_deadline);
                     }
                 },
                 else => return error.Unexpected,
             }
-            try self.readLimits(deadline);
+            try self.readLimits(send_deadline);
         }
     }
 

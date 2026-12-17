@@ -507,8 +507,7 @@ pub fn Server(comptime H: type) type {
         fn serveEntry(self: *Self, i: u32, handshake: bool, conn: *Conn, tconn: ?*tls.Conn) void {
             const e = &self.entries[i];
             const ip = e.ip;
-            const limited = e.limited;
-            defer self.q.done(ip, limited);
+            defer self.q.done(i, ip);
             conn.begin(e.fd);
             if (tconn) |t| {
                 if (e.fresh) {
@@ -630,6 +629,7 @@ pub fn Server(comptime H: type) type {
                         if (h.expect_continue and !conn.continued) {
                             conn.continued = true;
                             conn.sendAll("HTTP/1.1 100 Continue\r\n\r\n", false, self.cfg.write_timeout_ms);
+                            if (conn.broken) return .done;
                         }
                     }
                 }
@@ -672,10 +672,9 @@ pub fn Server(comptime H: type) type {
 
         /// What has arrived into `buf`, decrypted over TLS, without waiting.
         fn readNow(self: *Self, conn: *Conn, buf: []u8) Read {
-            _ = self;
             if (buf.len == 0) return .none;
             if (conn.tls) |t| {
-                const n = t.read(buf, clock.ms()) catch |e| {
+                const n = t.readAvailable(buf, clock.ms() + self.cfg.write_timeout_ms) catch |e| {
                     if (e == error.Timeout) return .none;
                     conn.broken = true;
                     return .closed;
@@ -708,16 +707,16 @@ pub fn Server(comptime H: type) type {
             const half = conn.started != 0;
             const body_len = if (conn.in_body) conn.body.items.len else 0;
             const carry = if (conn.tls) |t| t.carryLen() else 0;
-            const cost = (if (half) conn.len + body_len else 0) + carry;
-            if (self.stats.pending_bytes.fetchAdd(cost, .monotonic) + cost > self.cfg.max_pending) {
-                _ = self.stats.pending_bytes.fetchSub(cost, .monotonic);
-                return error.PendingFull;
-            }
+            const cost = (if (half) conn.len + body_len + @sizeOf(Pending) else 0) + carry;
+            if (cost > 0) try self.reserve(cost);
             errdefer _ = self.stats.pending_bytes.fetchSub(cost, .monotonic);
             var pr: ?*Pending = null;
             if (half) {
                 const bytes = try self.gpa.alloc(u8, conn.len + body_len);
-                errdefer self.gpa.free(bytes);
+                errdefer {
+                    std.crypto.secureZero(u8, bytes);
+                    self.gpa.free(bytes);
+                }
                 @memcpy(bytes[0..conn.len], conn.buf[0..conn.len]);
                 if (conn.in_body) @memcpy(bytes[conn.len..], conn.body.items);
                 const made = try self.gpa.create(Pending);
@@ -728,6 +727,15 @@ pub fn Server(comptime H: type) type {
             if (conn.tls) |t| try t.save(&e.saved, self.gpa);
             e.pending = pr;
             e.cost = cost;
+        }
+
+        /// Counts `cost` bytes against `max_pending`, or fails without counting.
+        fn reserve(self: *Self, cost: usize) !void {
+            var cur = self.stats.pending_bytes.load(.monotonic);
+            while (true) {
+                if (cur + cost > self.cfg.max_pending) return error.PendingFull;
+                cur = self.stats.pending_bytes.cmpxchgWeak(cur, cur + cost, .monotonic, .monotonic) orelse return;
+            }
         }
 
         /// Puts what `park` kept back into the worker's `conn`.
@@ -884,14 +892,17 @@ const Queue = struct {
     per_ip: u32 = std.math.maxInt(u32),
     gpa: std.mem.Allocator = undefined,
     busy: std.AutoHashMapUnmanaged(u128, Busy) = .empty,
-    /// Per entry: the next parked entry of its address, and whether it waits
-    /// for a handshake slot.
+    /// Per entry: the next parked entry of its address, and whether a worker
+    /// that took it is counted against its address.
     park_next: []u32 = &.{},
-    park_fresh: []bool = &.{},
+    counted: []bool = &.{},
 
     const Job = struct { i: u32, handshake: bool };
     const none = std.math.maxInt(u32);
-    const Busy = struct { n: u32 = 0, head: u32 = none, tail: u32 = none };
+    /// An address's workers, and its parked connections, those with a request
+    /// to serve apart from those to handshake, which come out after them.
+    const Busy = struct { n: u32 = 0, ready: List = .{}, fresh: List = .{} };
+    const List = struct { head: u32 = none, tail: u32 = none };
 
     fn init(self: *Queue, gpa: std.mem.Allocator, cap: usize, slots: usize, per_ip: u32) !void {
         self.gpa = gpa;
@@ -903,7 +914,8 @@ const Queue = struct {
         errdefer gpa.free(self.back.buf);
         self.park_next = try gpa.alloc(u32, cap);
         errdefer gpa.free(self.park_next);
-        self.park_fresh = try gpa.alloc(bool, cap);
+        self.counted = try gpa.alloc(bool, cap);
+        @memset(self.counted, false);
         self.hs_slots = slots;
         self.per_ip = per_ip;
     }
@@ -913,7 +925,7 @@ const Queue = struct {
         gpa.free(self.fresh.buf);
         gpa.free(self.back.buf);
         gpa.free(self.park_next);
-        gpa.free(self.park_fresh);
+        gpa.free(self.counted);
         self.busy.deinit(gpa);
         self.* = .{};
     }
@@ -928,33 +940,43 @@ const Queue = struct {
         const b = gop.value_ptr;
         if (b.n < self.per_ip) {
             b.n += 1;
+            self.counted[i] = true;
             return true;
         }
+        const l = if (fresh) &b.fresh else &b.ready;
         self.park_next[i] = none;
-        self.park_fresh[i] = fresh;
-        if (b.tail == none) b.head = i else self.park_next[b.tail] = i;
-        b.tail = i;
+        if (l.tail == none) l.head = i else self.park_next[l.tail] = i;
+        l.tail = i;
         return false;
     }
 
-    /// A worker is done with a connection of address `ip`: the next of its parked
-    /// connections goes back to its queue.
-    fn done(self: *Queue, ip: u128, limited: bool) void {
-        if (!limited) return;
+    fn unpark(self: *Queue, l: *List) ?u32 {
+        const i = l.head;
+        if (i == none) return null;
+        l.head = self.park_next[i];
+        if (l.head == none) l.tail = none;
+        return i;
+    }
+
+    /// A worker is done with entry `i`, of address `ip`: when it counted, the
+    /// next of that address's parked connections goes back to its queue.
+    fn done(self: *Queue, i: u32, ip: u128) void {
         self.mu.lock();
         defer self.mu.unlock();
+        if (!self.counted[i]) return;
+        self.counted[i] = false;
         const b = self.busy.getPtr(ip) orelse return;
         b.n -|= 1;
-        if (b.head != none) {
-            const i = b.head;
-            b.head = self.park_next[i];
-            if (b.head == none) b.tail = none;
-            if (self.park_fresh[i]) self.fresh.push(i) else self.ready.push(i);
-            _ = self.queued.fetchAdd(1, .monotonic);
-            self.cond.signal();
-        } else if (b.n == 0) {
-            _ = self.busy.remove(ip);
+        if (self.unpark(&b.ready)) |j| {
+            self.ready.push(j);
+        } else if (self.unpark(&b.fresh)) |j| {
+            self.fresh.push(j);
+        } else {
+            if (b.n == 0) _ = self.busy.remove(ip);
+            return;
         }
+        _ = self.queued.fetchAdd(1, .monotonic);
+        self.cond.signal();
     }
 
     fn push(self: *Queue, i: u32, handshake: bool) void {
@@ -1168,11 +1190,36 @@ test "server.Queue: an address at its worker count waits behind the others, in o
     try std.testing.expectEqual(@as(u32, 0), q.take(&stop, &entries).?.i);
     try std.testing.expectEqual(@as(u32, 2), q.take(&stop, &entries).?.i);
     try std.testing.expectEqual(@as(u32, 4), q.take(&stop, &entries).?.i);
-    q.done(1, true);
+    q.done(4, 0);
+    q.done(0, 1);
     try std.testing.expectEqual(@as(u32, 1), q.take(&stop, &entries).?.i);
-    q.done(1, true);
+    q.done(1, 1);
     try std.testing.expectEqual(@as(u32, 3), q.take(&stop, &entries).?.i);
-    q.done(1, true);
-    q.done(2, true);
+    q.done(3, 1);
+    q.done(2, 2);
     try std.testing.expectEqual(@as(usize, 0), q.busy.count());
+}
+
+test "server.Queue: an address's parked request goes before its parked handshake" {
+    const gpa = std.testing.allocator;
+    var q = Queue{};
+    try q.init(gpa, 8, 0, 1);
+    defer q.deinit(gpa);
+    var entries = [_]Entry{ .{ .ip = 1, .limited = true }, .{ .ip = 1, .limited = true }, .{ .ip = 1, .limited = true } };
+    var stop = std.atomic.Value(bool).init(false);
+    q.push(0, false);
+    try std.testing.expectEqual(@as(u32, 0), q.take(&stop, &entries).?.i);
+    q.hs_slots = 1;
+    q.push(1, true);
+    q.push(2, false);
+    q.mu.lock();
+    _ = q.admit(&entries, 1, true);
+    _ = q.admit(&entries, 2, false);
+    _ = q.fresh.pop();
+    _ = q.ready.pop();
+    _ = q.queued.fetchSub(2, .monotonic);
+    q.mu.unlock();
+    q.hs_slots = 0;
+    q.done(0, 1);
+    try std.testing.expectEqual(@as(u32, 2), q.take(&stop, &entries).?.i);
 }
