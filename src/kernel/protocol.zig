@@ -5,9 +5,11 @@
 const std = @import("std");
 const json = @import("../base/json.zig");
 
+/// `thrown`: the error is a fired THROW, `msg` the script's own words.
 pub const ErrorInfo = struct {
     msg: []const u8 = "",
     transient: bool = false,
+    thrown: bool = false,
 };
 
 pub const Diagnostic = struct {
@@ -96,8 +98,8 @@ pub fn parse(comptime T: type, arena: std.mem.Allocator, line: []const u8) !T {
 
 /// A `run` request: `script_json` is the script already as a JSON string, and
 /// `params_json` the params object.
-pub fn writeRun(w: *std.Io.Writer, id: u64, script_json: []const u8, params_json: []const u8, max_rows: u64) !void {
-    try w.print("{{\"op\":\"run\",\"id\":\"{d}\",\"format\":\"json\",\"max_rows\":{d},\"params\":{s},\"script\":{s}}}\n", .{ id, max_rows, params_json, script_json });
+pub fn writeRun(w: *std.Io.Writer, id: u64, script_json: []const u8, params_json: []const u8, max_rows: u64, format: []const u8) !void {
+    try w.print("{{\"op\":\"run\",\"id\":\"{d}\",\"format\":\"{s}\",\"max_rows\":{d},\"params\":{s},\"script\":{s}}}\n", .{ id, format, max_rows, params_json, script_json });
 }
 
 /// A `run` of a whole script with no params, in the kernel's own format and row
@@ -122,7 +124,7 @@ pub fn writeAsk(w: *std.Io.Writer, op: []const u8, id: u64, script: []const u8, 
 test "protocol: requests are one JSON line each" {
     var buf: [512]u8 = undefined;
     var w = std.Io.Writer.fixed(&buf);
-    try writeRun(&w, 7, "\"SELECT 1;\"", "{\"a\":1}", 100);
+    try writeRun(&w, 7, "\"SELECT 1;\"", "{\"a\":1}", 100, "csv");
     try writeCancel(&w, 7);
     try writeAsk(&w, "hover", 8, "SELECT \"x\";", 3);
     try writeRunScript(&w, 9, "\"LOAD INTO 't.csv' AS SELECT 1;\"");

@@ -55,7 +55,8 @@ it would serve. `vent help` lists every option.
 |---|---|
 | `GET /v1/q/<name>?k=v` | runs `<name>.sql` with the query string's params |
 | `POST /v1/q/<name>` with `{"params":{...}}` | the same, params from the body |
-| `GET /v1/q` | every endpoint, its params, their types, defaults and doc comments |
+| `<METHOD> /v1/q/<name>` | runs a file whose first line is `-- @http <METHOD>` ([Methods and answers](#methods-and-answers)) |
+| `GET /v1/q` | every endpoint, its methods, answer types, params, their types, defaults and doc comments |
 | `GET /healthz` | `{"ok":true}` |
 
 A run answers `{"rows":[...],"stats":{...},"trace_id":"..."}`. The rows are
@@ -66,7 +67,10 @@ basalt's own JSON (decimals as strings, so no digit is lost). An error answers
 |---|---|---|
 | 400 | `bad_param`, `bad_request` | an unknown, repeated or missing param, a value not of its type, a malformed body |
 | 404 | `not_found` | no such endpoint |
-| 405 | `method_not_allowed` | not GET or POST |
+| 4xx | the script's own | a `THROW '<status> <code>: <text>'` fired ([below](#statuses-from-the-script)) |
+| 405 | `method_not_allowed` | not GET or POST, or not the method its `-- @http` line names |
+| 406 | `not_acceptable` | Accept names none of the endpoint's answer types |
+| 415 | `unsupported_media_type` | a body that is not `application/json` |
 | 500 | `query_failed` | the query failed; the reason is in the server log under the trace id |
 | 500 | `endpoint_shape` | the file gave more than one result |
 | 502 | `kernel_failed` | the kernel stopped during the run |
@@ -75,6 +79,71 @@ basalt's own JSON (decimals as strings, so no digit is lost). An error answers
 
 What basalt says about a failed query goes to the log, never to the client: it can
 name files, hosts and tables the caller has no business seeing.
+
+## Methods and answers
+
+A file's first line may say how it is called:
+
+```sql
+-- orders/create.sql
+-- @http POST status=201
+PARAM customer STRING;
+PARAM qty INT;
+THROW '422 invalid: qty must be positive' WHEN $qty <= 0;
+INSERT INTO pg.orders SELECT $customer AS customer, $qty AS qty;
+```
+
+```console
+$ curl -X POST -H 'Content-Type: application/json' -d '{"customer":"C1","qty":3}' http://127.0.0.1:8080/v1/q/orders/create
+{"written":{"rows":1},"stats":{"elapsed_ms":9,"query_ms":8},"trace_id":"..."}
+```
+
+| Word | Meaning | Default |
+|---|---|---|
+| method | `GET`, `POST`, `PUT`, `PATCH` or `DELETE`, the only one the endpoint takes | none: GET with the query string or POST with `{"params":{...}}` |
+| `body=` | `none`: params from the query string; `params`: the body is a JSON object of name: value | `params` for POST, PUT and PATCH; `none` for GET and DELETE, and a GET takes no body |
+| `returns=` | the answer types, comma separated, the first when Accept names none: `json`, `ndjson`, `csv`, `tsv`, `arrow` | `json` |
+| `status=` | the success status: `200`, or `201`, `202` or `204` for a method other than GET; `204` answers no body | `200` |
+
+A header that does not read refuses the folder at start, naming the file, as a
+file basalt refuses does.
+
+- **Reads and writes.** A file with no method, or `GET`, is a read: cached under
+  `--cache-ttl`, and cancelled when its caller hangs up. Any other method is a
+  write: never cached, and run to its end once it began, since a caller that
+  hangs up cannot take back half a write. A write does not clear the cached
+  answers of reads, which keep to their `--cache-ttl`.
+- **Answer types.** `json` is the `{"rows":[...]}` answer above. The others are
+  what the kernel writes as it runs, sent as they are: `ndjson`
+  (`application/x-ndjson`, a row a line), `csv` (`text/csv`, a header line
+  first), `tsv` (`text/tab-separated-values`) and `arrow`
+  (`application/vnd.apache.arrow.stream`, an Arrow IPC stream for pandas,
+  polars or DuckDB). Their row count is the `Vent-Rows` header, the trace id
+  `Vent-Trace-Id`, and `Vent-Truncated: true` says the answer stopped at
+  `--max-rows`. The cache keeps each type apart. An error is always JSON.
+- **A write's answer.** A write that ends in a query answers its rows, so
+  `INSERT ...; SELECT ...` reads back what it wrote. One that gives no result
+  answers `{"written":{"rows":n}}`, `n` the rows its `INSERT` and `LOAD INTO`
+  statements wrote.
+
+### Statuses from the script
+
+A `THROW` whose message reads `<status> <code>: <text>`, with a status from 400
+to 499 that HTTP names and a code of lowercase letters, digits and `_`, is
+answered as that error, with the script's text:
+
+```sql
+PARAM id INT;
+LET n = (SELECT count(*) AS c FROM pg.orders WHERE id = $id);
+THROW '404 not_found: no such order' WHEN $n = 0;
+SELECT * FROM pg.orders WHERE id = $id;
+```
+
+`{"error":{"status":404,"code":"not_found","msg":"no such order"},"trace_id":"..."}`.
+The script's author wrote that text, so it may reach the caller. basalt
+(newer than 0.17.4) marks the error of a fired `THROW` as one, so no other
+message, whatever it reads, is ever shown; any other `THROW` is a 500 with its
+words in the log, as before.
 
 ## Writing endpoints
 

@@ -12,6 +12,7 @@
 //! but first are refused, so a typo never runs a feed on defaults.
 
 const std = @import("std");
+const header = @import("../base/header.zig");
 
 pub const Settings = struct {
     every_ms: u64 = 5_000,
@@ -26,27 +27,16 @@ const day_ms = 24 * std.time.ms_per_hour;
 
 /// The settings of `sql`, or why its header is refused, in `a`.
 pub fn parse(a: std.mem.Allocator, sql: []const u8) !Parsed {
-    const text = if (std.mem.startsWith(u8, sql, "\xEF\xBB\xBF")) sql[3..] else sql;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    const first = std.mem.trimRight(u8, lines.first(), "\r");
-    while (lines.next()) |line| if (headerNamed(line, "@cdc")) return .{ .bad = "`-- @cdc` must be the first line, and appear once" };
-    const body = header(first) orelse return .{ .ok = .{} };
-
-    var words = std.mem.tokenizeAny(u8, body, " \t\r");
-    const name = words.next() orelse "";
-    if (!std.mem.eql(u8, name, "@cdc")) return .{ .bad = try std.fmt.allocPrint(a, "unknown header \"{s}\", expected \"@cdc\"", .{name}) };
-    var keys: std.ArrayList([]const u8) = .empty;
-    var values: std.ArrayList([]const u8) = .empty;
-    while (words.next()) |word| {
-        const eq = std.mem.indexOfScalar(u8, word, '=');
-        const key = word[0 .. eq orelse word.len];
-        for (keys.items) |k| if (std.mem.eql(u8, k, key)) return .{ .bad = try std.fmt.allocPrint(a, "\"{s}\" is set twice", .{key}) };
-        try keys.append(a, key);
-        try values.append(a, if (eq) |e| word[e + 1 ..] else "");
-    }
+    const words = switch (try header.read(a, sql, "cdc")) {
+        .none => return .{ .ok = .{} },
+        .bad => |m| return .{ .bad = m },
+        .ok => |ws| ws,
+    };
     var s = Settings{};
     var idle_given = false;
-    for (keys.items, values.items) |key, value| {
+    for (words) |w| {
+        const key = w.key;
+        const value = w.value orelse "";
         if (std.mem.eql(u8, key, "every") or std.mem.eql(u8, key, "idle") or std.mem.eql(u8, key, "timeout")) {
             const ms = duration(value) orelse return .{ .bad = try std.fmt.allocPrint(a, "\"{s}\" is not a duration from 1ms to 24h, such as 5s or 2m", .{value}) };
             if (key[0] == 'e') s.every_ms = ms else if (key[0] == 'i') {
@@ -60,24 +50,6 @@ pub fn parse(a: std.mem.Allocator, sql: []const u8) !Parsed {
     if (!idle_given) s.idle_ms = @max(s.idle_ms, s.every_ms);
     if (s.idle_ms < s.every_ms) return .{ .bad = "idle is shorter than every" };
     return .{ .ok = s };
-}
-
-/// What follows `--` on a line that is `-- @...`; null for any other line.
-fn header(line: []const u8) ?[]const u8 {
-    const t = std.mem.trimLeft(u8, line, " \t");
-    if (!std.mem.startsWith(u8, t, "--")) return null;
-    const rest = std.mem.trimLeft(u8, t[2..], " \t");
-    if (!std.mem.startsWith(u8, rest, "@")) return null;
-    return rest;
-}
-
-/// Whether `line` is `-- <name>` with `name` ending at a non-word character.
-fn headerNamed(line: []const u8, name: []const u8) bool {
-    const h = header(line) orelse return false;
-    if (!std.mem.startsWith(u8, h, name)) return false;
-    if (h.len == name.len) return true;
-    const c = h[name.len];
-    return !(std.ascii.isAlphanumeric(c) or c == '_');
 }
 
 /// A whole number of ms, s, m or h, from 1ms to 24h, in milliseconds.

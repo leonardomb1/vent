@@ -10,21 +10,36 @@ pub fn reason(status: u16) []const u8 {
     return switch (status) {
         100 => "Continue",
         200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
+        402 => "Payment Required",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        406 => "Not Acceptable",
         408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
         411 => "Length Required",
+        412 => "Precondition Failed",
         413 => "Content Too Large",
         414 => "URI Too Long",
         415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
         417 => "Expectation Failed",
+        421 => "Misdirected Request",
         422 => "Unprocessable Content",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         502 => "Bad Gateway",
@@ -40,7 +55,9 @@ pub fn head(w: *std.Io.Writer, status: u16, content_type: []const u8, body_len: 
     try w.print("HTTP/1.1 {d} {s}\r\n", .{ status, reason(status) });
     try w.writeAll("Date: ");
     try imfDate(w, now_s);
-    try w.print("\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n", .{ content_type, body_len });
+    if (status == 204) {
+        try w.writeAll("\r\n");
+    } else try w.print("\r\nContent-Type: {s}\r\nContent-Length: {d}\r\n", .{ content_type, body_len });
     try w.writeAll("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n");
     if (!keep_alive) try w.writeAll("Connection: close\r\n");
     for (extra) |e| try w.print("{s}: {s}\r\n", .{ e.name, e.value });
@@ -84,4 +101,14 @@ test "response.head: status line, length, safety headers, close" {
     try std.testing.expect(std.mem.indexOf(u8, out, "Cache-Control: no-store\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "Connection: close\r\n") != null);
     try std.testing.expect(std.mem.endsWith(u8, out, "X-Trace-Id: abc\r\n\r\n"));
+}
+
+test "response.head: a 204 carries no Content-Type or Content-Length" {
+    var buf: [512]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try head(&w, 204, "application/json", 0, true, &.{}, 0);
+    const out = w.buffered();
+    try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 204 No Content\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nCache-Control: no-store\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, out, "\r\nContent-Length:") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out, "\r\nContent-Type:") == null);
 }

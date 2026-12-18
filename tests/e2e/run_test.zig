@@ -149,6 +149,11 @@ const Harness = struct {
         return h.raw(a, try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ target, body.len, body }));
     }
 
+    /// A request of any method, with extra header lines (each ending in CRLF).
+    fn call(h: *Harness, a: std.mem.Allocator, method: []const u8, target: []const u8, headers: []const u8, body: []const u8) !Reply {
+        return h.raw(a, try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: t\r\n{s}Content-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ method, target, headers, body.len, body }));
+    }
+
     /// Sends `bytes` and reads until the server closes.
     fn raw(h: *Harness, a: std.mem.Allocator, bytes: []const u8) !Reply {
         const all = try h.exchange(a, bytes);
@@ -187,6 +192,13 @@ const Reply = struct {
         const start = std.mem.indexOf(u8, self.body, "\"rows\":[") orelse return error.NoRows;
         const stop = std.mem.indexOf(u8, self.body, "],\"stats\"") orelse return error.NoRows;
         return self.body[start + 8 .. stop];
+    }
+
+    /// Whether the head holds `line` as a whole header line.
+    fn hasLine(self: Reply, line: []const u8) bool {
+        var it = std.mem.splitSequence(u8, self.head, "\r\n");
+        while (it.next()) |l| if (std.mem.eql(u8, l, line)) return true;
+        return false;
     }
 
     fn code(self: Reply, a: std.mem.Allocator) ![]const u8 {
@@ -1293,4 +1305,133 @@ test {
 
 test {
     _ = @import("github_test.zig");
+}
+
+/// A folder of endpoints declared with `-- @http`, writing to its own orders.csv.
+fn methodsFolder(dir: std.fs.Dir) !void {
+    try dir.makePath("orders");
+    try dir.writeFile(.{ .sub_path = "orders/orders.csv", .data = "id,qty\n1,5\n2,7\n" });
+    try dir.writeFile(.{ .sub_path = "orders/list.sql", .data = "-- @http GET returns=json,csv,tsv,ndjson,arrow\nSELECT id, qty FROM 'orders.csv' ORDER BY id;\n" });
+    try dir.writeFile(.{ .sub_path = "orders/create.sql", .data = 
+        \\-- @http POST status=201
+        \\PARAM id INT;
+        \\PARAM qty INT;
+        \\THROW '422 invalid: qty must be positive' WHEN $qty <= 0;
+        \\INSERT INTO 'orders.csv' SELECT $id AS id, $qty AS qty;
+        \\
+    });
+    try dir.writeFile(.{ .sub_path = "orders/get.sql", .data = 
+        \\-- @http GET
+        \\PARAM id INT;
+        \\LET n = (SELECT count(*) AS c FROM 'orders.csv' WHERE id = $id);
+        \\THROW '404 not_found: no such order' WHEN $n = 0;
+        \\SELECT id, qty FROM 'orders.csv' WHERE id = $id;
+        \\
+    });
+    try dir.writeFile(.{ .sub_path = "orders/remove.sql", .data = 
+        \\-- @http DELETE status=204
+        \\PARAM id INT;
+        \\DELETE FROM 'orders.csv' WHERE id = $id;
+        \\
+    });
+    try dir.writeFile(.{ .sub_path = "orders/guarded.sql", .data = 
+        \\-- @http GET
+        \\PARAM boom BOOL DEFAULT false;
+        \\THROW 'plain guard' WHEN $boom;
+        \\SELECT 1 AS x;
+        \\
+    });
+}
+
+test "e2e: -- @http: methods, answer formats by Accept, statuses a THROW chooses, writes never cached" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try methodsFolder(tmp.dir);
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    const h = try Harness.start(std.testing.allocator, .{ .root = root, .cache_ttl_ms = 60_000 });
+    defer h.stop();
+
+    const json_list = try h.get(a, "/v1/q/orders/list");
+    try std.testing.expectEqual(@as(u16, 200), json_list.status);
+    try std.testing.expectEqualStrings("{\"id\":1,\"qty\":5},{\"id\":2,\"qty\":7}", try json_list.rows());
+    const csv = try h.call(a, "GET", "/v1/q/orders/list", "Accept: text/csv\r\n", "");
+    try std.testing.expectEqual(@as(u16, 200), csv.status);
+    try std.testing.expectEqualStrings("id,qty\n1,5\n2,7\n", csv.body);
+    try std.testing.expect(csv.hasLine("Content-Type: text/csv; charset=utf-8"));
+    try std.testing.expect(csv.hasLine("Vent-Rows: 2"));
+    const tsv = try h.call(a, "GET", "/v1/q/orders/list", "Accept: text/tab-separated-values, text/csv;q=0.5\r\n", "");
+    try std.testing.expectEqualStrings("id\tqty\n1\t5\n2\t7\n", tsv.body);
+    const nd = try h.call(a, "GET", "/v1/q/orders/list", "Accept: application/x-ndjson\r\n", "");
+    try std.testing.expectEqualStrings("{\"id\":1,\"qty\":5}\n{\"id\":2,\"qty\":7}\n", nd.body);
+    const arrow = try h.call(a, "GET", "/v1/q/orders/list", "Accept: application/vnd.apache.arrow.stream\r\n", "");
+    try std.testing.expectEqual(@as(u16, 200), arrow.status);
+    try std.testing.expect(arrow.hasLine("Content-Type: application/vnd.apache.arrow.stream"));
+    try std.testing.expect(std.mem.startsWith(u8, arrow.body, "\xff\xff\xff\xff"));
+    const none = try h.call(a, "GET", "/v1/q/orders/list", "Accept: text/html\r\n", "");
+    try std.testing.expectEqual(@as(u16, 406), none.status);
+    try std.testing.expectEqualStrings("not_acceptable", try none.code(a));
+    const wrong = try h.post(a, "/v1/q/orders/list", "{}");
+    try std.testing.expectEqual(@as(u16, 405), wrong.status);
+    try std.testing.expect(wrong.hasLine("Allow: GET"));
+
+    const made = try h.post(a, "/v1/q/orders/create", "{\"id\":3,\"qty\":9}");
+    try std.testing.expectEqual(@as(u16, 201), made.status);
+    try std.testing.expect(std.mem.startsWith(u8, made.body, "{\"written\":{\"rows\":1},"));
+    const again = try h.post(a, "/v1/q/orders/create", "{\"id\":3,\"qty\":9}");
+    try std.testing.expectEqual(@as(u16, 201), again.status);
+    const invalid = try h.post(a, "/v1/q/orders/create", "{\"id\":4,\"qty\":0}");
+    try std.testing.expectEqual(@as(u16, 422), invalid.status);
+    try std.testing.expectEqualStrings("invalid", try invalid.code(a));
+    try std.testing.expect(std.mem.indexOf(u8, invalid.body, "\"msg\":\"qty must be positive\"") != null);
+    const in_query = try h.post(a, "/v1/q/orders/create?id=5", "{\"qty\":1}");
+    try std.testing.expectEqual(@as(u16, 400), in_query.status);
+    const wrapped = try h.post(a, "/v1/q/orders/create", "{\"params\":{\"id\":5,\"qty\":1}}");
+    try std.testing.expectEqual(@as(u16, 400), wrapped.status);
+    try std.testing.expectEqualStrings("bad_param", try wrapped.code(a));
+    const as_get = try h.get(a, "/v1/q/orders/create?id=5&qty=1");
+    try std.testing.expectEqual(@as(u16, 405), as_get.status);
+    try std.testing.expect(as_get.hasLine("Allow: POST"));
+
+    const cached = try h.call(a, "GET", "/v1/q/orders/list", "Accept: text/csv\r\n", "");
+    try std.testing.expectEqualStrings("id,qty\n1,5\n2,7\n", cached.body);
+    const fresh = try h.call(a, "GET", "/v1/q/orders/get?id=3", "", "");
+    try std.testing.expectEqual(@as(u16, 200), fresh.status);
+    try std.testing.expectEqualStrings("{\"id\":3,\"qty\":9},{\"id\":3,\"qty\":9}", try fresh.rows());
+    const missing = try h.get(a, "/v1/q/orders/get?id=99");
+    try std.testing.expectEqual(@as(u16, 404), missing.status);
+    try std.testing.expectEqualStrings("not_found", try missing.code(a));
+    try std.testing.expect(std.mem.indexOf(u8, missing.body, "\"msg\":\"no such order\"") != null);
+
+    const gone = try h.call(a, "DELETE", "/v1/q/orders/remove?id=3", "", "");
+    try std.testing.expectEqual(@as(u16, 204), gone.status);
+    try std.testing.expectEqualStrings("", gone.body);
+    try std.testing.expect(std.mem.indexOf(u8, gone.head, "Content-Length") == null);
+    const with_body = try h.call(a, "DELETE", "/v1/q/orders/remove", "Content-Type: application/json\r\n", "{\"id\":3}");
+    try std.testing.expectEqual(@as(u16, 400), with_body.status);
+    const left = try tmp.dir.readFileAlloc(a, "orders/orders.csv", 1 << 16);
+    try std.testing.expect(std.mem.indexOf(u8, left, "3,9") == null and std.mem.indexOf(u8, left, "2,7") != null);
+
+    const hidden = try h.get(a, "/v1/q/orders/guarded?boom=true");
+    try std.testing.expectEqual(@as(u16, 500), hidden.status);
+    try std.testing.expectEqualStrings("query_failed", try hidden.code(a));
+    try std.testing.expect(std.mem.indexOf(u8, hidden.body, "plain guard") == null);
+}
+
+test "e2e: -- @http: a header that does not read refuses the folder, naming the file" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "bad.sql", .data = "-- @http POST returns=parquet\nSELECT 1 AS x;\n" });
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const basalt = try findBasalt(std.testing.allocator);
+    defer std.testing.allocator.free(basalt);
+    var cat = try vent.catalog.load(std.testing.allocator, try tmp.dir.realpathAlloc(a, "."), basalt);
+    defer cat.deinit();
+    try std.testing.expect(cat.fatal());
+    try std.testing.expectEqualStrings("bad.sql", cat.problems[0].file);
+    try std.testing.expectEqualStrings("\"parquet\" is no answer format; returns takes json, ndjson, csv, tsv or arrow", cat.problems[0].msg);
 }

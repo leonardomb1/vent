@@ -21,6 +21,7 @@ const json = @import("../base/json.zig");
 const kernel = @import("../kernel/kernel.zig");
 const protocol = @import("../kernel/protocol.zig");
 const log = @import("log.zig");
+const route = @import("route.zig");
 
 pub const max_file = 1 << 20;
 const probe_timeout_ms = 60_000;
@@ -45,6 +46,8 @@ pub const Endpoint = struct {
     params: []const Param,
     /// Its text and every module's, hashed: equal across loads while neither changed.
     hash: u64 = 0,
+    /// How it is called: its `-- @http` line.
+    route: route.Route = .{},
 
     pub fn param(self: *const Endpoint, name: []const u8) ?*const Param {
         for (self.params) |*p| if (std.mem.eql(u8, p.name, name)) return p;
@@ -101,7 +104,13 @@ pub const Catalog = struct {
             first = false;
             try w.writeAll("{\"name\":");
             try json.string(w, ep.name);
-            try w.writeAll(",\"params\":[");
+            if (ep.route.method) |m| try w.print(",\"methods\":[\"{s}\"]", .{@tagName(m)}) else try w.writeAll(",\"methods\":[\"GET\",\"POST\"]");
+            try w.writeAll(",\"returns\":[");
+            for (ep.route.returns(), 0..) |f, j| {
+                if (j > 0) try w.writeByte(',');
+                try json.string(w, f.mime());
+            }
+            try w.writeAll("],\"params\":[");
             for (ep.params, 0..) |p, j| {
                 if (j > 0) try w.writeByte(',');
                 try w.writeAll("{\"name\":");
@@ -278,6 +287,13 @@ pub fn logProblems(gpa: std.mem.Allocator, lg: *log.Log, problems: []const Probl
 }
 
 fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, f: File, problems: *std.ArrayList(Problem)) !?Endpoint {
+    const rt = switch (try route.parse(a, f.text)) {
+        .ok => |r| r,
+        .bad => |m| {
+            try problems.append(a, .{ .file = f.rel, .line = 1, .msg = m, .fatal = true });
+            return null;
+        },
+    };
     if (!try check(a, probe, f, problems)) return null;
     const text = f.text;
     const rel = f.rel;
@@ -311,6 +327,7 @@ fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, f: File, problems: *st
         .script_json = try json.allocString(a, text),
         .params = params.items,
         .hash = f.hash,
+        .route = rt,
     };
 }
 

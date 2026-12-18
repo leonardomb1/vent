@@ -5,9 +5,17 @@
 //!   GET  /v1/q/<name>?k=v      runs <name>.sql, params from the query string
 //!   POST /v1/q/<name>          runs it, params from `{"params":{...}}`
 //!
-//! A run answers `{"rows":[...],"stats":{...},"trace_id":"..."}`, rows spliced
-//! from the kernel's NDJSON lines as they are, never decoded and encoded again.
+//! A file whose first line is `-- @http <METHOD> ...` takes that method alone,
+//! its params where the line says, and answers in the formats it lists
+//! (route.zig): Accept picks one, 406 when it names none. A run answers
+//! `{"rows":[...],"stats":{...},"trace_id":"..."}`, rows spliced from the
+//! kernel's NDJSON lines as they are, never decoded and encoded again; in another
+//! format the kernel's bytes as they are, the row count and a cut in headers; a
+//! write that gives no result `{"written":{"rows":n},...}`, n the rows it loaded.
 //! An error answers `{"error":{"status":...,"code":"...","msg":"..."},"trace_id":"..."}`.
+//! A fired THROW whose message reads `<4xx> <code>: <text>` is that error, the
+//! text the script's own: the kernel marks it thrown, so no other message can
+//! pass for one.
 //! What a kernel says when a query fails goes to the log, not to the client: it
 //! can name files, hosts and tables a caller has no business seeing, so the
 //! client gets the trace id to ask about it with. The log gets it with the
@@ -57,6 +65,7 @@ const tls = @import("../tls/server.zig");
 const request = @import("../http/request.zig");
 const url = @import("../http/url.zig");
 const json = @import("../base/json.zig");
+const routing = @import("route.zig");
 const trace = @import("../base/trace.zig");
 const protocol = @import("../kernel/protocol.zig");
 const kernel = @import("../kernel/kernel.zig");
@@ -368,26 +377,23 @@ pub const App = struct {
         const t0 = clock.ms();
         const ep = &acc.gen.cat.endpoints[i];
         acc.endpoint = ep.name;
-        const given = switch (head.method) {
-            .GET => try fromQuery(a, head.query) orelse return self.fail(a, ex, id, 400, "bad_request", "the query string holds a malformed %-escape"),
-            .POST => blk: {
-                if (head.query.len > 0) return self.fail(a, ex, id, 400, "bad_request", "a POST takes its params in the JSON body, not the query string");
-                break :blk switch (try fromBody(a, head, ex.body)) {
-                    .ok => |g| g,
-                    .bad => |b| return self.fail(a, ex, id, b.status, if (b.status == 415) "unsupported_media_type" else "bad_request", b.msg),
-                };
-            },
-            else => return self.failWith(a, ex, id, 405, "method_not_allowed", "an endpoint takes GET or POST", &.{.{ .name = "Allow", .value = "GET, POST" }}),
+        const rt = &ep.route;
+        const given = switch (try takeParams(a, head, ex.body, rt)) {
+            .ok => |g| g,
+            .bad => |b| return self.failWith(a, ex, id, b.status, b.code, b.msg, if (b.allow) |v| &.{.{ .name = "Allow", .value = v }} else &.{}),
         };
+        const fmt = routing.pick(rt.returns(), head.header("accept")) orelse
+            return self.fail(a, ex, id, 406, "not_acceptable", try offeredText(a, rt));
         const bound = switch (try params.bind(a, ep, given)) {
             .ok => |s| s,
             .bad => |m| return self.fail(a, ex, id, 400, "bad_param", m),
         };
         acc.params_mac = paramsMac(self.params_key, bound);
         const version = std.mem.toBytes(ep.hash);
-        const key = try std.mem.concat(a, u8, &.{ ep.name, "\x00", &version, bound });
+        const key = try std.mem.concat(a, u8, &.{ ep.name, "\x00", &version, @tagName(fmt), "\x00", bound });
         const m = acc.gen.stats[i];
-        if (self.cache) |c| {
+        const answers = if (rt.reads()) self.cache else null;
+        if (answers) |c| {
             if (try c.get(a, key, t0)) |hit| {
                 acc.rows = hit.rows;
                 acc.cached = true;
@@ -395,7 +401,7 @@ pub const App = struct {
                     e.cache_hits.add(1);
                     e.rows.add(hit.rows);
                 }
-                return self.answer(a, ex, id, hit.rows_json, hit.rows, hit.truncated, t0, null, hit.age_ms);
+                return self.answer(a, ex, id, .{ .format = fmt, .body = hit.rows_json, .rows = hit.rows, .truncated = hit.truncated, .age_ms = hit.age_ms }, t0);
             }
             if (m) |e| e.cache_misses.add(1);
         }
@@ -416,7 +422,7 @@ pub const App = struct {
         acc.queue_ns = .{ q0n, r0n };
         acc.pid = k.pid();
         var out = Outcome{};
-        const healthy = self.drive(a, ex, k, ep, bound, &out);
+        const healthy = self.drive(a, ex, k, ep, bound, fmt, &out);
         acc.run_ns = .{ r0n, clock.ns() };
         self.pools.release(acc.gen.pools[i], k, healthy);
 
@@ -445,18 +451,27 @@ pub const App = struct {
         };
         if (!st.ok) {
             const err = st.@"error" orelse protocol.ErrorInfo{ .msg = "no message" };
+            if (err.thrown) if (routing.thrown(err.msg)) |t| return self.fail(a, ex, id, t.status, t.code, t.msg);
             const refused = paramRefused(ep, err.msg);
             self.logKernel(id, ep.name, redact(a, err.msg, bound, refused), err.transient);
             if (refused != null) return self.fail(a, ex, id, 400, "bad_param", err.msg);
             if (err.transient) return self.failWith(a, ex, id, 503, "unavailable", "a source of this query is unavailable; retry later", &.{.{ .name = "Retry-After", .value = "5" }});
             return self.fail(a, ex, id, 500, "query_failed", "the query failed; the server log has the reason under this trace id");
         }
-        const rows_json = spliceRows(out.rows.items);
+        const body = if (fmt == .json) spliceRows(out.rows.items) else out.rows.items;
         const truncated = st.truncated or out.truncated;
         acc.rows = out.n_rows;
         if (m) |e| e.rows.add(out.n_rows);
-        if (self.cache) |c| c.put(key, rows_json, out.n_rows, truncated, clock.ms());
-        return self.answer(a, ex, id, rows_json, out.n_rows, truncated, t0, st.elapsed_ms, null);
+        if (answers) |c| c.put(key, body, out.n_rows, truncated, clock.ms());
+        return self.answer(a, ex, id, .{
+            .format = fmt,
+            .status = rt.status,
+            .body = body,
+            .rows = out.n_rows,
+            .truncated = truncated,
+            .query_ms = st.elapsed_ms,
+            .written = if (!rt.reads() and out.results == 0) st.rows_loaded orelse 0 else null,
+        }, t0);
     }
 
     const Outcome = struct {
@@ -473,10 +488,10 @@ pub const App = struct {
     };
 
     /// Runs `ep` in `k` to its status frame; false when the kernel must not be reused.
-    fn drive(self: *App, a: std.mem.Allocator, ex: *server.Exchange, k: *kernel.Kernel, ep: *const catalog.Endpoint, bound: []const u8, out: *Outcome) bool {
+    fn drive(self: *App, a: std.mem.Allocator, ex: *server.Exchange, k: *kernel.Kernel, ep: *const catalog.Endpoint, bound: []const u8, fmt: routing.Format, out: *Outcome) bool {
         const run_id = k.nextId();
         var aw = std.Io.Writer.Allocating.init(a);
-        protocol.writeRun(&aw.writer, run_id, ep.script_json, bound, self.cfg.max_rows) catch return false;
+        protocol.writeRun(&aw.writer, run_id, ep.script_json, bound, self.cfg.max_rows, fmt.kernel()) catch return false;
         if (!k.send(aw.written())) {
             out.exited = true;
             return false;
@@ -485,7 +500,7 @@ pub const App = struct {
         const want = std.fmt.bufPrint(&idbuf, "{d}", .{run_id}) catch unreachable;
         var deadline = clock.ms() + @as(i64, @intCast(self.cfg.timeout_ms));
         var cancelled = false;
-        var watch: ?std.posix.fd_t = ex.fd();
+        var watch: ?std.posix.fd_t = if (ep.route.reads()) ex.fd() else null;
         while (true) {
             switch (k.wait(deadline, watch)) {
                 .data => |d| {
@@ -547,19 +562,51 @@ pub const App = struct {
         return true;
     }
 
-    fn answer(self: *App, a: std.mem.Allocator, ex: *server.Exchange, id: *const trace.Id, rows_json: []const u8, n_rows: u64, truncated: bool, t0: i64, query_ms: ?u64, age_ms: ?u64) !void {
+    const Answer = struct {
+        format: routing.Format,
+        status: u16 = 200,
+        body: []const u8,
+        rows: u64,
+        truncated: bool,
+        query_ms: ?u64 = null,
+        age_ms: ?u64 = null,
+        /// The rows a write loaded, when it answered no result.
+        written: ?u64 = null,
+    };
+
+    /// A run's answer: the JSON envelope, or the kernel's bytes as they are in
+    /// another format, with the count and a cut told in headers instead.
+    fn answer(self: *App, a: std.mem.Allocator, ex: *server.Exchange, id: *const trace.Id, r: Answer, t0: i64) !void {
         _ = self;
+        if (r.status == 204) return ex.respond(204, "", &.{}, "");
+        if (r.format != .json) {
+            var extra: [3]@import("../http/response.zig").Extra = undefined;
+            extra[0] = .{ .name = "Vent-Trace-Id", .value = id };
+            extra[1] = .{ .name = "Vent-Rows", .value = try std.fmt.allocPrint(a, "{d}", .{r.rows}) };
+            var n: usize = 2;
+            if (r.truncated) {
+                extra[n] = .{ .name = "Vent-Truncated", .value = "true" };
+                n += 1;
+            }
+            return ex.respond(r.status, r.format.mime(), extra[0..n], r.body);
+        }
         var aw = std.Io.Writer.Allocating.init(a);
-        try aw.ensureTotalCapacity(rows_json.len + 256);
+        try aw.ensureTotalCapacity(r.body.len + 256);
         const w = &aw.writer;
+        if (r.written) |rows| {
+            try w.print("{{\"written\":{{\"rows\":{d}}},\"stats\":{{\"elapsed_ms\":{d}", .{ rows, @max(clock.ms() - t0, 0) });
+            if (r.query_ms) |q| try w.print(",\"query_ms\":{d}", .{q});
+            try w.print("}},\"trace_id\":\"{s}\"}}", .{id});
+            return ex.respond(r.status, json_type, &.{}, aw.written());
+        }
         try w.writeAll("{\"rows\":[");
-        try w.writeAll(rows_json);
-        try w.print("],\"stats\":{{\"rows\":{d},\"truncated\":{},\"elapsed_ms\":{d}", .{ n_rows, truncated, @max(clock.ms() - t0, 0) });
-        if (query_ms) |q| try w.print(",\"query_ms\":{d}", .{q});
-        try w.print(",\"cached\":{}", .{age_ms != null});
-        if (age_ms) |age| try w.print(",\"cache_age_s\":{d}", .{age / 1000});
+        try w.writeAll(r.body);
+        try w.print("],\"stats\":{{\"rows\":{d},\"truncated\":{},\"elapsed_ms\":{d}", .{ r.rows, r.truncated, @max(clock.ms() - t0, 0) });
+        if (r.query_ms) |q| try w.print(",\"query_ms\":{d}", .{q});
+        try w.print(",\"cached\":{}", .{r.age_ms != null});
+        if (r.age_ms) |age| try w.print(",\"cache_age_s\":{d}", .{age / 1000});
         try w.print("}},\"trace_id\":\"{s}\"}}", .{id});
-        ex.respond(200, json_type, &.{}, aw.written());
+        ex.respond(r.status, json_type, &.{}, aw.written());
     }
 
     fn fail(self: *App, a: std.mem.Allocator, ex: *server.Exchange, id: *const trace.Id, status: u16, code: []const u8, msg: []const u8) void {
@@ -704,6 +751,59 @@ fn spliceRows(bytes: []u8) []u8 {
     return s;
 }
 
+const Taken = union(enum) {
+    ok: []params.Given,
+    bad: struct { status: u16, code: []const u8, msg: []const u8, allow: ?[]const u8 = null },
+};
+
+/// The params a call gives, where its endpoint's route takes them from: the
+/// query string, `{"params":{...}}` (a read's POST) or the body's object
+/// (`body=params`). A method the route does not take is 405.
+fn takeParams(a: std.mem.Allocator, head: *const request.Head, body: []const u8, rt: *const routing.Route) !Taken {
+    const m = rt.method orelse return switch (head.method) {
+        .GET => if (try fromQuery(a, head.query)) |g| .{ .ok = g } else malformedQuery(),
+        .POST => if (head.query.len > 0)
+            .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "a POST takes its params in the JSON body, not the query string" } }
+        else
+            bodyTaken(try fromBody(a, head, body, .wrapped)),
+        else => .{ .bad = .{ .status = 405, .code = "method_not_allowed", .msg = "an endpoint takes GET or POST", .allow = "GET, POST" } },
+    };
+    if (!std.mem.eql(u8, head.method_text, @tagName(m)))
+        return .{ .bad = .{ .status = 405, .code = "method_not_allowed", .msg = try std.fmt.allocPrint(a, "this endpoint takes {s}", .{@tagName(m)}), .allow = @tagName(m) } };
+    return switch (rt.body) {
+        .none => if (body.len > 0)
+            .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "this endpoint takes no body; its params come from the query string" } }
+        else if (try fromQuery(a, head.query)) |g| .{ .ok = g } else malformedQuery(),
+        .params => if (head.query.len > 0)
+            .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "this endpoint takes its params in the JSON body, not the query string" } }
+        else
+            bodyTaken(try fromBody(a, head, body, .flat)),
+    };
+}
+
+fn malformedQuery() Taken {
+    return .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "the query string holds a malformed %-escape" } };
+}
+
+fn bodyTaken(b: BodyOutcome) Taken {
+    return switch (b) {
+        .ok => |g| .{ .ok = g },
+        .bad => |x| .{ .bad = .{ .status = x.status, .code = if (x.status == 415) "unsupported_media_type" else "bad_request", .msg = x.msg } },
+    };
+}
+
+/// What a 406 says: the formats the endpoint answers in.
+fn offeredText(a: std.mem.Allocator, rt: *const routing.Route) ![]const u8 {
+    var aw = std.Io.Writer.Allocating.init(a);
+    try aw.writer.writeAll("this endpoint answers ");
+    for (rt.returns(), 0..) |f, j| {
+        if (j > 0) try aw.writer.writeAll(", ");
+        try aw.writer.writeAll(f.mime());
+    }
+    try aw.writer.writeAll("; Accept names none of them");
+    return aw.written();
+}
+
 fn fromQuery(a: std.mem.Allocator, query: []const u8) !?[]params.Given {
     const ps = try url.pairs(a, query) orelse return null;
     const out = try a.alloc(params.Given, ps.len);
@@ -716,20 +816,28 @@ const BodyOutcome = union(enum) {
     bad: struct { status: u16, msg: []const u8 },
 };
 
-fn fromBody(a: std.mem.Allocator, head: *const request.Head, body: []const u8) !BodyOutcome {
+/// How a JSON body holds the params: `{"params":{...}}` for a read endpoint's
+/// POST, the object itself for an endpoint whose header says `body=params`.
+const BodyShape = enum { wrapped, flat };
+
+fn fromBody(a: std.mem.Allocator, head: *const request.Head, body: []const u8, shape: BodyShape) !BodyOutcome {
+    const want = if (shape == .wrapped) "{\"params\":{...}}" else "{\"name\": value, ...}";
     if (body.len == 0) return .{ .ok = &.{} };
     const ct = head.header("content-type") orelse "";
     const semi = std.mem.indexOfScalar(u8, ct, ';') orelse ct.len;
     if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, ct[0..semi], " "), json_type))
-        return .{ .bad = .{ .status = 415, .msg = "the body must be application/json: {\"params\":{...}}" } };
+        return .{ .bad = .{ .status = 415, .msg = try std.fmt.allocPrint(a, "the body must be application/json: {s}", .{want}) } };
     const v = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false }) catch
         return .{ .bad = .{ .status = 400, .msg = "the body is not JSON, or holds a key twice" } };
-    if (v != .object) return .{ .bad = .{ .status = 400, .msg = "the body must be a JSON object: {\"params\":{...}}" } };
-    var it = v.object.iterator();
-    while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "params"))
-        return .{ .bad = .{ .status = 400, .msg = try std.fmt.allocPrint(a, "the body takes only `params`, not `{s}`", .{e.key_ptr.*[0..@min(e.key_ptr.len, 64)]}) } };
-    const ps = v.object.get("params") orelse return .{ .ok = &.{} };
-    if (ps != .object) return .{ .bad = .{ .status = 400, .msg = "`params` must be a JSON object of name: value" } };
+    if (v != .object) return .{ .bad = .{ .status = 400, .msg = try std.fmt.allocPrint(a, "the body must be a JSON object: {s}", .{want}) } };
+    const ps = if (shape == .flat) v else blk: {
+        var it = v.object.iterator();
+        while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "params"))
+            return .{ .bad = .{ .status = 400, .msg = try std.fmt.allocPrint(a, "the body takes only `params`, not `{s}`", .{e.key_ptr.*[0..@min(e.key_ptr.len, 64)]}) } };
+        const inner = v.object.get("params") orelse return .{ .ok = &.{} };
+        if (inner != .object) return .{ .bad = .{ .status = 400, .msg = "`params` must be a JSON object of name: value" } };
+        break :blk inner;
+    };
     const out = try a.alloc(params.Given, ps.object.count());
     var pit = ps.object.iterator();
     var n: usize = 0;
