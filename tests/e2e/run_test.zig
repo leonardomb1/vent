@@ -1329,9 +1329,16 @@ fn methodsFolder(dir: std.fs.Dir) !void {
         \\
     });
     try dir.writeFile(.{ .sub_path = "orders/remove.sql", .data = 
-        \\-- @http DELETE status=204
+        \\-- @http DELETE status=204 empty=404
         \\PARAM id INT;
         \\DELETE FROM 'orders.csv' WHERE id = $id;
+        \\
+    });
+    try dir.writeFile(.{ .sub_path = "orders/adjust.sql", .data = 
+        \\-- @http PATCH
+        \\PARAM id INT;
+        \\PARAM qty INT;
+        \\UPDATE 'orders.csv' SET qty = $qty WHERE id = $id;
         \\
     });
     try dir.writeFile(.{ .sub_path = "orders/guarded.sql", .data = 
@@ -1343,7 +1350,7 @@ fn methodsFolder(dir: std.fs.Dir) !void {
     });
 }
 
-test "e2e: -- @http: methods, answer formats by Accept, statuses a THROW chooses, writes never cached" {
+test "e2e: -- @http: methods, answer formats by Accept, statuses a THROW chooses, writes never cached, an empty write 404" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try methodsFolder(tmp.dir);
@@ -1405,12 +1412,19 @@ test "e2e: -- @http: methods, answer formats by Accept, statuses a THROW chooses
     try std.testing.expectEqualStrings("not_found", try missing.code(a));
     try std.testing.expect(std.mem.indexOf(u8, missing.body, "\"msg\":\"no such order\"") != null);
 
+    const adjusted = try h.call(a, "PATCH", "/v1/q/orders/adjust", "Content-Type: application/json\r\n", "{\"id\":3,\"qty\":4}");
+    try std.testing.expectEqual(@as(u16, 200), adjusted.status);
+    try std.testing.expect(std.mem.startsWith(u8, adjusted.body, "{\"written\":{\"rows\":2},"));
+
     const gone = try h.call(a, "DELETE", "/v1/q/orders/remove?id=3", "", "");
     try std.testing.expectEqual(@as(u16, 204), gone.status);
     try std.testing.expectEqualStrings("", gone.body);
     try std.testing.expect(std.mem.indexOf(u8, gone.head, "Content-Length") == null);
     const with_body = try h.call(a, "DELETE", "/v1/q/orders/remove", "Content-Type: application/json\r\n", "{\"id\":3}");
     try std.testing.expectEqual(@as(u16, 400), with_body.status);
+    const nothing = try h.call(a, "DELETE", "/v1/q/orders/remove?id=3", "", "");
+    try std.testing.expectEqual(@as(u16, 404), nothing.status);
+    try std.testing.expectEqualStrings("not_found", try nothing.code(a));
     const left = try tmp.dir.readFileAlloc(a, "orders/orders.csv", 1 << 16);
     try std.testing.expect(std.mem.indexOf(u8, left, "3,9") == null and std.mem.indexOf(u8, left, "2,7") != null);
 

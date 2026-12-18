@@ -462,6 +462,9 @@ pub const App = struct {
         const truncated = st.truncated or out.truncated;
         acc.rows = out.n_rows;
         if (m) |e| e.rows.add(out.n_rows);
+        const touched = (st.rows_loaded orelse 0) + (st.rows_changed orelse 0);
+        if (rt.empty) |code| if (touched == 0)
+            return self.fail(a, ex, id, code, "not_found", "nothing matched: the write wrote, deleted and updated no row");
         if (answers) |c| c.put(key, body, out.n_rows, truncated, clock.ms());
         return self.answer(a, ex, id, .{
             .format = fmt,
@@ -470,7 +473,7 @@ pub const App = struct {
             .rows = out.n_rows,
             .truncated = truncated,
             .query_ms = st.elapsed_ms,
-            .written = if (!rt.reads() and out.results == 0) st.rows_loaded orelse 0 else null,
+            .written = if (!rt.reads() and out.results == 0) touched else null,
         }, t0);
     }
 

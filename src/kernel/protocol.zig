@@ -76,6 +76,8 @@ pub const Status = struct {
     loads_ok: ?u64 = null,
     loads_failed: ?u64 = null,
     rows_loaded: ?u64 = null,
+    /// The rows the run's DELETEs and UPDATEs changed (basalt newer than 0.17.4).
+    rows_changed: ?u64 = null,
     @"error": ?ErrorInfo = null,
     diagnostics: ?[]const Diagnostic = null,
     complete: ?Complete = null,
@@ -142,11 +144,12 @@ test "protocol: requests are one JSON line each" {
 test "protocol: a run's status gives its loads and the rows they wrote" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
-    const line = "{\"type\":\"status\",\"id\":\"9\",\"ok\":true,\"loads_ok\":2,\"loads_failed\":1,\"rows_read\":10,\"rows_loaded\":7,\"lanes\":1}";
+    const line = "{\"type\":\"status\",\"id\":\"9\",\"ok\":true,\"loads_ok\":2,\"loads_failed\":1,\"rows_read\":10,\"rows_loaded\":7,\"lanes\":1,\"changes\":[{\"kind\":\"delete\",\"target\":\"t\",\"line\":1,\"col\":1,\"rows\":3,\"elapsed_ms\":0}],\"rows_changed\":3}";
     const s = try parse(Status, ar.allocator(), line);
     try std.testing.expectEqual(@as(?u64, 2), s.loads_ok);
     try std.testing.expectEqual(@as(?u64, 1), s.loads_failed);
     try std.testing.expectEqual(@as(?u64, 7), s.rows_loaded);
+    try std.testing.expectEqual(@as(?u64, 3), s.rows_changed);
 }
 
 test "protocol: a status frame decodes with its error, unknown fields ignored" {

@@ -104,6 +104,7 @@ $ curl -X POST -H 'Content-Type: application/json' -d '{"customer":"C1","qty":3}
 | `body=` | `none`: params from the query string; `params`: the body is a JSON object of name: value | `params` for POST, PUT and PATCH; `none` for GET and DELETE, and a GET takes no body |
 | `returns=` | the answer types, comma separated, the first when Accept names none: `json`, `ndjson`, `csv`, `tsv`, `arrow` | `json` |
 | `status=` | the success status: `200`, or `201`, `202` or `204` for a method other than GET; `204` answers no body | `200` |
+| `empty=` | `404`: a write that wrote, deleted and updated no row answers 404 `not_found` | off |
 
 A header that does not read refuses the folder at start, naming the file, as a
 file basalt refuses does.
@@ -123,8 +124,10 @@ file basalt refuses does.
   `--max-rows`. The cache keeps each type apart. An error is always JSON.
 - **A write's answer.** A write that ends in a query answers its rows, so
   `INSERT ...; SELECT ...` reads back what it wrote. One that gives no result
-  answers `{"written":{"rows":n}}`, `n` the rows its `INSERT` and `LOAD INTO`
-  statements wrote.
+  answers `{"written":{"rows":n}}`, `n` the rows its `INSERT`, `UPSERT` and
+  `LOAD INTO` statements wrote and its `DELETE` and `UPDATE` statements
+  changed, as basalt (newer than 0.17.4) counts them; a database that does not
+  say how many it changed counts none.
 
 ### Statuses from the script
 

@@ -9,6 +9,8 @@
 //! when the caller's Accept names none (json, ndjson, csv, tsv, arrow: what a
 //! basalt kernel writes as it runs). `status` is the success status, 200 unless
 //! given: 201, 202 or 204 for a method other than GET, and 204 answers no body.
+//! `empty=404` answers a write that wrote, deleted and updated no row with 404
+//! `not_found` instead.
 //!
 //! A file with no header, or one with no method, is a read: GET with the query
 //! string, or POST with `{"params":{...}}`, cached, cancelled when the caller
@@ -62,6 +64,8 @@ pub const Route = struct {
     returns_buf: [n_formats]Format = .{.json} ** n_formats,
     returns_len: u8 = 1,
     status: u16 = 200,
+    /// The status of a write that touched no row; null answers it as any other.
+    empty: ?u16 = null,
 
     pub fn returns(self: *const Route) []const Format {
         return self.returns_buf[0..self.returns_len];
@@ -98,14 +102,17 @@ pub fn parse(a: std.mem.Allocator, sql: []const u8) !Parsed {
                 return .{ .bad = try std.fmt.allocPrint(a, "\"{s}\" is no body; body takes none or params", .{value}) };
         } else if (std.mem.eql(u8, w.key, "returns")) {
             if (try formats(a, value, &r)) |m| return .{ .bad = m };
+        } else if (std.mem.eql(u8, w.key, "empty")) {
+            if (!std.mem.eql(u8, value, "404")) return .{ .bad = try std.fmt.allocPrint(a, "\"{s}\" is no empty status; empty takes 404", .{value}) };
+            r.empty = 404;
         } else if (std.mem.eql(u8, w.key, "status")) {
             status = std.fmt.parseInt(u16, value, 10) catch 0;
             if (status.? != 200 and status.? != 201 and status.? != 202 and status.? != 204)
                 return .{ .bad = try std.fmt.allocPrint(a, "\"{s}\" is no success status; status takes 200, 201, 202 or 204", .{value}) };
-        } else return .{ .bad = try std.fmt.allocPrint(a, "unknown setting \"{s}\"; the header takes a method, body, returns and status", .{w.key}) };
+        } else return .{ .bad = try std.fmt.allocPrint(a, "unknown setting \"{s}\"; the header takes a method, body, returns, status and empty", .{w.key}) };
     }
     const m = r.method orelse {
-        if (body != null or status != null) return .{ .bad = "body and status need a method, as in `-- @http POST body=params status=201`" };
+        if (body != null or status != null or r.empty != null) return .{ .bad = "body, status and empty need a method, as in `-- @http POST body=params status=201`" };
         return .{ .ok = r };
     };
     r.body = body orelse switch (m) {
@@ -115,6 +122,7 @@ pub fn parse(a: std.mem.Allocator, sql: []const u8) !Parsed {
     if (m == .GET and r.body != .none) return .{ .bad = "a GET takes no body; its params come from the query string" };
     r.status = status orelse 200;
     if (m == .GET and r.status != 200) return .{ .bad = "a GET answers 200" };
+    if (m == .GET and r.empty != null) return .{ .bad = "empty is for writes; a GET that finds nothing can THROW '404 not_found: ...'" };
     if (r.status == 204 and hasReturns(words)) return .{ .bad = "status 204 answers no body; leave returns out" };
     return .{ .ok = r };
 }
@@ -262,8 +270,9 @@ test "route.parse: methods, their default bodies, and statuses" {
     try std.testing.expect(post.method.? == .POST and post.body == .params and post.status == 201 and !post.reads());
     try std.testing.expect((try expectOk("-- @http PUT")).body == .params);
     try std.testing.expect((try expectOk("-- @http PATCH")).body == .params);
-    const del = try expectOk("-- @http DELETE status=204");
-    try std.testing.expect(del.body == .none and del.status == 204);
+    const del = try expectOk("-- @http DELETE status=204 empty=404");
+    try std.testing.expect(del.body == .none and del.status == 204 and del.empty.? == 404);
+    try std.testing.expect((try expectOk("-- @http POST")).empty == null);
     const get = try expectOk("-- @http GET returns=arrow");
     try std.testing.expect(get.reads() and get.body == .none);
     try std.testing.expect((try expectOk("-- @http POST body=none")).body == .none);
@@ -278,8 +287,11 @@ test "route.parse: refusals say what is wrong" {
     try expectBad("-- @http GET returns=", "\"\" is no answer format; returns takes json, ndjson, csv, tsv or arrow");
     try expectBad("-- @http POST status=404", "\"404\" is no success status; status takes 200, 201, 202 or 204");
     try expectBad("-- @http POST status=x", "\"x\" is no success status; status takes 200, 201, 202 or 204");
-    try expectBad("-- @http POST cache=1", "unknown setting \"cache\"; the header takes a method, body, returns and status");
-    try expectBad("-- @http status=201", "body and status need a method, as in `-- @http POST body=params status=201`");
+    try expectBad("-- @http POST cache=1", "unknown setting \"cache\"; the header takes a method, body, returns, status and empty");
+    try expectBad("-- @http status=201", "body, status and empty need a method, as in `-- @http POST body=params status=201`");
+    try expectBad("-- @http empty=404", "body, status and empty need a method, as in `-- @http POST body=params status=201`");
+    try expectBad("-- @http DELETE empty=410", "\"410\" is no empty status; empty takes 404");
+    try expectBad("-- @http GET empty=404", "empty is for writes; a GET that finds nothing can THROW '404 not_found: ...'");
     try expectBad("-- @http GET body=params", "a GET takes no body; its params come from the query string");
     try expectBad("-- @http GET status=201", "a GET answers 200");
     try expectBad("-- @http DELETE status=204 returns=json", "status 204 answers no body; leave returns out");
