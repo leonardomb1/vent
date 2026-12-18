@@ -1313,7 +1313,7 @@ test {
 fn methodsFolder(dir: std.fs.Dir) !void {
     try dir.makePath("orders");
     try dir.writeFile(.{ .sub_path = "orders/orders.csv", .data = "id,qty\n1,5\n2,7\n" });
-    try dir.writeFile(.{ .sub_path = "orders/list.sql", .data = "-- @http GET returns=json,csv,tsv,ndjson,arrow\nSELECT id, qty FROM 'orders.csv' ORDER BY id;\n" });
+    try dir.writeFile(.{ .sub_path = "orders/list.sql", .data = "-- @http GET returns=json,csv,tsv,ndjson,arrow,parquet,xlsx\nSELECT id, qty FROM 'orders.csv' ORDER BY id;\n" });
     try dir.writeFile(.{ .sub_path = "orders/create.sql", .data = 
         \\-- @http POST status=201
         \\PARAM id INT;
@@ -1379,6 +1379,15 @@ test "e2e: -- @http: methods, answer formats by Accept, statuses a THROW chooses
     try std.testing.expectEqual(@as(u16, 200), arrow.status);
     try std.testing.expect(arrow.hasLine("Content-Type: application/vnd.apache.arrow.stream"));
     try std.testing.expect(std.mem.startsWith(u8, arrow.body, "\xff\xff\xff\xff"));
+    const pq = try h.call(a, "GET", "/v1/q/orders/list", "Accept: application/vnd.apache.parquet\r\n", "");
+    try std.testing.expectEqual(@as(u16, 200), pq.status);
+    try std.testing.expect(std.mem.startsWith(u8, pq.body, "PAR1") and std.mem.endsWith(u8, pq.body, "PAR1"));
+    try std.testing.expect(pq.hasLine("Content-Disposition: attachment; filename=\"list.parquet\""));
+    try std.testing.expect(pq.hasLine("Vent-Rows: 2"));
+    const xl = try h.call(a, "GET", "/v1/q/orders/list", "Accept: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n", "");
+    try std.testing.expectEqual(@as(u16, 200), xl.status);
+    try std.testing.expect(std.mem.startsWith(u8, xl.body, "PK\x03\x04"));
+    try std.testing.expect(xl.hasLine("Content-Disposition: attachment; filename=\"list.xlsx\""));
     const none = try h.call(a, "GET", "/v1/q/orders/list", "Accept: text/html\r\n", "");
     try std.testing.expectEqual(@as(u16, 406), none.status);
     try std.testing.expectEqualStrings("not_acceptable", try none.code(a));
@@ -1439,7 +1448,7 @@ test "e2e: -- @http: methods, answer formats by Accept, statuses a THROW chooses
 test "e2e: -- @http: a header that does not read refuses the folder, naming the file" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(.{ .sub_path = "bad.sql", .data = "-- @http POST returns=parquet\nSELECT 1 AS x;\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "bad.sql", .data = "-- @http POST returns=avro\nSELECT 1 AS x;\n" });
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1449,7 +1458,7 @@ test "e2e: -- @http: a header that does not read refuses the folder, naming the 
     defer cat.deinit();
     try std.testing.expect(cat.fatal());
     try std.testing.expectEqualStrings("bad.sql", cat.problems[0].file);
-    try std.testing.expectEqualStrings("\"parquet\" is no answer format; returns takes json, ndjson, csv, tsv or arrow", cat.problems[0].msg);
+    try std.testing.expectEqualStrings("\"avro\" is no answer format; returns takes json, ndjson, csv, tsv, arrow, parquet or xlsx", cat.problems[0].msg);
 }
 
 /// `data` as a gzip member of stored deflate blocks, which basalt reads as any.

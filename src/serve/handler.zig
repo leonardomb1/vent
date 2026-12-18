@@ -416,7 +416,7 @@ pub const App = struct {
                     e.cache_hits.add(1);
                     e.rows.add(hit.rows);
                 }
-                return self.answer(a, ex, id, .{ .format = fmt, .body = hit.rows_json, .rows = hit.rows, .truncated = hit.truncated, .age_ms = hit.age_ms }, t0);
+                return self.answer(a, ex, id, .{ .format = fmt, .body = hit.rows_json, .rows = hit.rows, .truncated = hit.truncated, .age_ms = hit.age_ms, .name = ep.name }, t0);
             }
             if (m) |e| e.cache_misses.add(1);
         }
@@ -489,6 +489,7 @@ pub const App = struct {
             .truncated = truncated,
             .query_ms = st.elapsed_ms,
             .written = if (!rt.reads() and out.results == 0) touched else null,
+            .name = ep.name,
         }, t0);
     }
 
@@ -590,6 +591,8 @@ pub const App = struct {
         age_ms: ?u64 = null,
         /// The rows a write loaded, when it answered no result.
         written: ?u64 = null,
+        /// The endpoint's name, a downloaded file's name.
+        name: []const u8 = "",
     };
 
     /// A run's answer: the JSON envelope, or the kernel's bytes as they are in
@@ -598,10 +601,15 @@ pub const App = struct {
         _ = self;
         if (r.status == 204) return ex.respond(204, "", &.{}, "");
         if (r.format != .json) {
-            var extra: [3]@import("../http/response.zig").Extra = undefined;
+            var extra: [4]@import("../http/response.zig").Extra = undefined;
             extra[0] = .{ .name = "Vent-Trace-Id", .value = id };
             extra[1] = .{ .name = "Vent-Rows", .value = try std.fmt.allocPrint(a, "{d}", .{r.rows}) };
             var n: usize = 2;
+            if (r.format.download()) {
+                const base = r.name[if (std.mem.lastIndexOfScalar(u8, r.name, '/')) |s| s + 1 else 0..];
+                extra[n] = .{ .name = "Content-Disposition", .value = try std.fmt.allocPrint(a, "attachment; filename=\"{s}.{s}\"", .{ base, @tagName(r.format) }) };
+                n += 1;
+            }
             if (r.truncated) {
                 extra[n] = .{ .name = "Vent-Truncated", .value = "true" };
                 n += 1;

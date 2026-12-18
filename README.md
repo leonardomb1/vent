@@ -103,7 +103,7 @@ $ curl -X POST -H 'Content-Type: application/json' -d '{"customer":"C1","qty":3}
 | method | `GET`, `POST`, `PUT`, `PATCH` or `DELETE`, the only one the endpoint takes | none: GET with the query string or POST with `{"params":{...}}` |
 | `body=` | `none`: params from the query string; `params`: the body is a JSON object of name: value; or rows, in the types listed ([below](#rows-in-the-body)), the params then from the query string | `params` for POST, PUT and PATCH; `none` for GET and DELETE, and a GET takes no body |
 | `body_max=` | the largest body, a size such as `64MiB`, below `--max-body` | `--max-body` |
-| `returns=` | the answer types, comma separated, the first when Accept names none: `json`, `ndjson`, `csv`, `tsv`, `arrow` | `json` |
+| `returns=` | the answer types, comma separated, the first when Accept names none: `json`, `ndjson`, `csv`, `tsv`, `arrow`, `parquet`, `xlsx` | `json` |
 | `status=` | the success status: `200`, or `201`, `202` or `204` for a method other than GET; `204` answers no body | `200` |
 | `empty=` | `404`: a write that wrote, deleted and updated no row answers 404 `not_found` | off |
 
@@ -120,7 +120,10 @@ file basalt refuses does.
   (`application/x-ndjson`, a row a line), `csv` (`text/csv`, a header line
   first), `tsv` (`text/tab-separated-values`) and `arrow`
   (`application/vnd.apache.arrow.stream`, an Arrow IPC stream for pandas,
-  polars or DuckDB). Their row count is the `Vent-Rows` header, the trace id
+  polars or DuckDB), `parquet` (`application/vnd.apache.parquet`) and `xlsx`
+  (an Excel workbook), the last two whole files sent as downloads
+  (`Content-Disposition: attachment; filename="<endpoint>.parquet"`; basalt
+  newer than 0.17.4). Their row count is the `Vent-Rows` header, the trace id
   `Vent-Trace-Id`, and `Vent-Truncated: true` says the answer stopped at
   `--max-rows`. The cache keeps each type apart. An error is always JSON.
 - **A write's answer.** A write that ends in a query answers its rows, so

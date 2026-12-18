@@ -11,8 +11,9 @@
 //! `$body_format` the type it came in, read with
 //! `FROM IDENTIFIER($body) WITH (format = $body_format)`. `body_max` caps the
 //! body below --max-body. `returns` lists the answer formats, the first the default
-//! when the caller's Accept names none (json, ndjson, csv, tsv, arrow: what a
-//! basalt kernel writes as it runs). `status` is the success status, 200 unless
+//! when the caller's Accept names none (json, ndjson, csv, tsv, arrow, parquet,
+//! xlsx: what a basalt kernel shows a result as; parquet and xlsx need basalt
+//! newer than 0.17.4). `status` is the success status, 200 unless
 //! given: 201, 202 or 204 for a method other than GET, and 204 answers no body.
 //! `empty=404` answers a write that wrote, deleted and updated no row with 404
 //! `not_found` instead.
@@ -77,6 +78,8 @@ pub const Format = enum {
     csv,
     tsv,
     arrow,
+    parquet,
+    xlsx,
 
     pub fn mime(self: Format) []const u8 {
         return switch (self) {
@@ -85,6 +88,8 @@ pub const Format = enum {
             .csv => "text/csv; charset=utf-8",
             .tsv => "text/tab-separated-values; charset=utf-8",
             .arrow => "application/vnd.apache.arrow.stream",
+            .parquet => "application/vnd.apache.parquet",
+            .xlsx => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         };
     }
 
@@ -92,15 +97,18 @@ pub const Format = enum {
     pub fn kernel(self: Format) []const u8 {
         return switch (self) {
             .json, .ndjson => "json",
-            .csv => "csv",
-            .tsv => "tsv",
-            .arrow => "arrow",
+            else => @tagName(self),
         };
+    }
+
+    /// Whether the answer is a file to save: sent with a Content-Disposition.
+    pub fn download(self: Format) bool {
+        return self == .parquet or self == .xlsx;
     }
 };
 
 const n_formats = std.meta.fields(Format).len;
-const format_names = "json, ndjson, csv, tsv or arrow";
+const format_names = "json, ndjson, csv, tsv, arrow, parquet or xlsx";
 
 pub const Route = struct {
     method: ?Method = null,
@@ -371,9 +379,10 @@ test "route.parse: refusals say what is wrong" {
     try expectBad("-- @http POST body_max=0", "body_max is 0: a body of no bytes holds no rows");
     try expectBad("-- @http DELETE body_max=1MiB", "body_max is for an endpoint that takes a body");
     try expectBad("-- @http GET body=csv", "a GET takes no body; its params come from the query string");
-    try expectBad("-- @http GET returns=parquet", "\"parquet\" is no answer format; returns takes json, ndjson, csv, tsv or arrow");
+    try expectBad("-- @http GET returns=avro", "\"avro\" is no answer format; returns takes json, ndjson, csv, tsv, arrow, parquet or xlsx");
+    try std.testing.expectEqualSlices(Format, &.{ .json, .parquet, .xlsx }, (try expectOk("-- @http GET returns=json,parquet,xlsx")).returns());
     try expectBad("-- @http GET returns=csv,csv", "\"csv\" is listed twice in returns");
-    try expectBad("-- @http GET returns=", "\"\" is no answer format; returns takes json, ndjson, csv, tsv or arrow");
+    try expectBad("-- @http GET returns=", "\"\" is no answer format; returns takes json, ndjson, csv, tsv, arrow, parquet or xlsx");
     try expectBad("-- @http POST status=404", "\"404\" is no success status; status takes 200, 201, 202 or 204");
     try expectBad("-- @http POST status=x", "\"x\" is no success status; status takes 200, 201, 202 or 204");
     try expectBad("-- @http POST cache=1", "unknown setting \"cache\"; the header takes a method, body, body_max, returns, status and empty");
