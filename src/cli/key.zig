@@ -119,7 +119,7 @@ fn add(a: std.mem.Allocator, at: Place, name: []const u8, grants: []const []cons
         return 2;
     }
     for (grants) |g| if (!auth.validGlob(g)) {
-        try err.print("error: `{s}` is not an endpoint glob (letters, digits, `-`, `_`, `/` and `*`)\n", .{g});
+        try err.print("error: `{s}` is not an endpoint glob (letters, digits, `-`, `_`, `/`, `*`, and `[` `]` of a path param)\n", .{g});
         return 2;
     };
     const text = try existing(a, at, err) orelse return 1;

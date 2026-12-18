@@ -48,7 +48,7 @@ pub fn load(gpa: std.mem.Allocator, root_path: []const u8, basalt: []const u8) !
     const a = set.arena.allocator();
     set.root = try std.fs.cwd().realpathAlloc(a, root_path);
     var problems: std.ArrayList(catalog.Problem) = .empty;
-    const files = try catalog.scan(a, gpa, set.root, "feed", &problems);
+    const files = try catalog.scan(a, gpa, set.root, .feed, &problems);
     var probes = catalog.Probes.init(gpa, basalt);
     defer probes.deinit();
     var feeds: std.ArrayList(Feed) = .empty;

@@ -11,6 +11,12 @@
 //! the PARAMs it declares, with their types, defaults and doc comments. vent
 //! never parses SQL itself.
 //!
+//! A file or folder named `[name]` is a path param: `orders/[id].sql` serves
+//! `/v1/q/orders/42` with `$id` = 42, so it must declare `PARAM id`. A path takes
+//! the endpoint whose name matches it exactly, else the template that matches it
+//! with the most literal segments first, from the left; two templates that match
+//! the same paths refuse the folder.
+//!
 //! Each endpoint carries a hash of its text and of every module beside it (the
 //! `.sql` files a `_` or `.` name keeps private, which any file may include): a
 //! reload (live.zig) keeps what an endpoint holds, warm kernels and cached
@@ -48,12 +54,65 @@ pub const Endpoint = struct {
     hash: u64 = 0,
     /// How it is called: its `-- @http` line.
     route: route.Route = .{},
+    /// Whether its name holds a `[param]` segment.
+    template: bool = false,
 
     pub fn param(self: *const Endpoint, name: []const u8) ?*const Param {
         for (self.params) |*p| if (std.mem.eql(u8, p.name, name)) return p;
         return null;
     }
 };
+
+pub const PathParam = struct { name: []const u8, value: []const u8 };
+
+pub const Matched = struct { index: usize, params: []const PathParam };
+
+/// The param a `[name]` segment names; null for a literal segment.
+pub fn paramOf(seg: []const u8) ?[]const u8 {
+    if (seg.len < 3 or seg[0] != '[' or seg[seg.len - 1] != ']') return null;
+    return seg[1 .. seg.len - 1];
+}
+
+/// Whether template `t` matches path `name`: as many segments, literal ones equal.
+fn fits(t: []const u8, name: []const u8) bool {
+    var ts = std.mem.splitScalar(u8, t, '/');
+    var ns = std.mem.splitScalar(u8, name, '/');
+    while (true) {
+        const a = ts.next();
+        const b = ns.next();
+        if (a == null or b == null) return a == null and b == null;
+        if (paramOf(a.?) == null and !std.mem.eql(u8, a.?, b.?)) return false;
+    }
+}
+
+/// Whether template `x` wins over `y` for a path both match: at the first segment
+/// where one is literal and the other a param, the literal one.
+fn before(x: []const u8, y: []const u8) bool {
+    var xs = std.mem.splitScalar(u8, x, '/');
+    var ys = std.mem.splitScalar(u8, y, '/');
+    while (xs.next()) |a| {
+        const b = ys.next() orelse return false;
+        const pa = paramOf(a) != null;
+        const pb = paramOf(b) != null;
+        if (pa != pb) return !pa;
+    }
+    return false;
+}
+
+/// Whether templates `x` and `y` match the same paths: as many segments, each a
+/// param in both or the same literal.
+fn sameShape(x: []const u8, y: []const u8) bool {
+    var xs = std.mem.splitScalar(u8, x, '/');
+    var ys = std.mem.splitScalar(u8, y, '/');
+    while (true) {
+        const a = xs.next();
+        const b = ys.next();
+        if (a == null or b == null) return a == null and b == null;
+        const pa = paramOf(a.?) != null;
+        if (pa != (paramOf(b.?) != null)) return false;
+        if (!pa and !std.mem.eql(u8, a.?, b.?)) return false;
+    }
+}
 
 pub const Problem = struct {
     file: []const u8,
@@ -86,6 +145,27 @@ pub const Catalog = struct {
             }
         }
         return null;
+    }
+
+    /// The endpoint `name` (a request's path below /v1/q/) calls, and the path
+    /// params it gives, in `a`: its exact name first, else the template whose
+    /// first literal segment comes soonest.
+    pub fn match(self: *const Catalog, a: std.mem.Allocator, name: []const u8) !?Matched {
+        if (self.find(name)) |i| return .{ .index = i, .params = &.{} };
+        var best: ?usize = null;
+        for (self.endpoints, 0..) |ep, i| {
+            if (!ep.template or !fits(ep.name, name)) continue;
+            if (best == null or before(ep.name, self.endpoints[best.?].name)) best = i;
+        }
+        const i = best orelse return null;
+        var out: std.ArrayList(PathParam) = .empty;
+        var t = std.mem.splitScalar(u8, self.endpoints[i].name, '/');
+        var p = std.mem.splitScalar(u8, name, '/');
+        while (t.next()) |seg| {
+            const v = p.next().?;
+            if (paramOf(seg)) |n| try out.append(a, .{ .name = n, .value = v });
+        }
+        return .{ .index = i, .params = out.items };
     }
 
     pub fn fatal(self: *const Catalog) bool {
@@ -141,7 +221,7 @@ pub fn load(gpa: std.mem.Allocator, root_path: []const u8, basalt: []const u8) !
     const a = cat.arena.allocator();
     cat.root = try std.fs.cwd().realpathAlloc(a, root_path);
     var problems: std.ArrayList(Problem) = .empty;
-    const files = try scan(a, gpa, cat.root, "endpoint", &problems);
+    const files = try scan(a, gpa, cat.root, .endpoint, &problems);
     var eps: std.ArrayList(Endpoint) = .empty;
     var probes = Probes.init(gpa, basalt);
     defer probes.deinit();
@@ -154,6 +234,8 @@ pub fn load(gpa: std.mem.Allocator, root_path: []const u8, basalt: []const u8) !
         try eps.append(a, ep);
     }
     std.mem.sort(Endpoint, eps.items, {}, lessEndpoint);
+    for (eps.items, 0..) |x, i| if (x.template) for (eps.items[i + 1 ..]) |y| if (y.template and sameShape(x.name, y.name))
+        try problems.append(a, .{ .file = try std.fmt.allocPrint(a, "{s}.sql", .{y.name}), .msg = try std.fmt.allocPrint(a, "`{s}` and `{s}` match the same paths; rename one", .{ x.name, y.name }), .fatal = true });
     cat.endpoints = eps.items;
     cat.problems = problems.items;
     return cat;
@@ -176,9 +258,10 @@ pub const File = struct {
 };
 
 /// The files under `root_abs` that are no module, sorted by path, read into `a`;
-/// the problems of the rest go to `problems`. `noun` names a file in them
-/// ("endpoint", "feed").
-pub fn scan(a: std.mem.Allocator, gpa: std.mem.Allocator, root_abs: []const u8, noun: []const u8, problems: *std.ArrayList(Problem)) ![]File {
+/// the problems of the rest go to `problems`. `kind` names a file in them, and
+/// only an endpoint's name may hold `[param]` segments.
+pub fn scan(a: std.mem.Allocator, gpa: std.mem.Allocator, root_abs: []const u8, kind: Kind, problems: *std.ArrayList(Problem)) ![]File {
+    const noun = @tagName(kind);
     var root = try std.fs.openDirAbsolute(root_abs, .{ .iterate = true });
     defer root.close();
     var rels: std.ArrayList([]const u8) = .empty;
@@ -197,8 +280,8 @@ pub fn scan(a: std.mem.Allocator, gpa: std.mem.Allocator, root_abs: []const u8, 
             try problems.append(a, .{ .file = rel, .msg = "skipped: only regular files are read, not symlinks", .fatal = false });
             continue;
         }
-        if (!validName(rel[0 .. rel.len - ".sql".len])) {
-            try problems.append(a, .{ .file = rel, .msg = try std.fmt.allocPrint(a, "a {s} name takes letters, digits, `-` and `_` in each folder and file name; rename the file", .{noun}), .fatal = true });
+        if (!(if (kind == .endpoint) validTemplate(rel[0 .. rel.len - ".sql".len]) else validName(rel[0 .. rel.len - ".sql".len]))) {
+            try problems.append(a, .{ .file = rel, .msg = try std.fmt.allocPrint(a, "a {s} name takes letters, digits, `-` and `_` in each folder and file name{s}; rename the file", .{ noun, if (kind == .endpoint) ", or `[param]` for a path param" else "" }), .fatal = true });
             continue;
         }
         try rels.append(a, rel);
@@ -324,6 +407,18 @@ fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, f: File, problems: *st
         try problems.append(a, .{ .file = rel, .line = 1, .msg = m, .fatal = true });
         return null;
     };
+    var template = false;
+    var segs = std.mem.splitScalar(u8, f.name(), '/');
+    while (segs.next()) |seg| if (paramOf(seg)) |pn| {
+        template = true;
+        const declared = for (params.items) |p| {
+            if (std.mem.eql(u8, p.name, pn)) break true;
+        } else false;
+        if (!declared or std.mem.eql(u8, pn, "body") or std.mem.eql(u8, pn, "body_format")) {
+            try problems.append(a, .{ .file = rel, .msg = try std.fmt.allocPrint(a, "the path param `[{s}]` needs `PARAM {s}` in the file, and a name other than body and body_format", .{ pn, pn }), .fatal = true });
+            return null;
+        }
+    };
     return .{
         .name = f.name(),
         .path = f.path,
@@ -332,6 +427,7 @@ fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, f: File, problems: *st
         .params = params.items,
         .hash = f.hash,
         .route = rt,
+        .template = template,
     };
 }
 
@@ -391,6 +487,29 @@ fn hidden(path: []const u8) bool {
     var it = std.mem.tokenizeAny(u8, path, "/\\");
     while (it.next()) |seg| if (seg[0] == '.' or seg[0] == '_') return true;
     return false;
+}
+
+pub const Kind = enum { endpoint, feed };
+
+/// `validName`, where a whole segment may also be `[param]`, the param a name
+/// of letters, digits and `_`, each named once.
+pub fn validTemplate(name: []const u8) bool {
+    if (name.len == 0) return false;
+    var it = std.mem.splitScalar(u8, name, '/');
+    var seen: [16][]const u8 = undefined;
+    var n: usize = 0;
+    while (it.next()) |seg| {
+        const p = paramOf(seg) orelse {
+            if (!validName(seg)) return false;
+            continue;
+        };
+        for (p) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+        for (seen[0..n]) |q| if (std.mem.eql(u8, q, p)) return false;
+        if (n == seen.len) return false;
+        seen[n] = p;
+        n += 1;
+    }
+    return true;
 }
 
 /// Letters, digits, `-` and `_` per segment, segments joined by `/`.
@@ -453,4 +572,42 @@ test "catalog.fingerprint: changes with a file's text or the files there, not wi
     try std.testing.expect(f2 != f1);
     try tmp.dir.deleteFile("b.sql");
     try std.testing.expect(try fingerprint(std.testing.allocator, path) != f2);
+}
+
+test "catalog.validTemplate: `[param]` segments, each named once, on endpoint names only" {
+    try std.testing.expect(validTemplate("orders/[id]"));
+    try std.testing.expect(validTemplate("orders/[id]/items/[n]"));
+    try std.testing.expect(validTemplate("orders/list"));
+    try std.testing.expect(!validTemplate("orders/[id]/[id]"));
+    try std.testing.expect(!validTemplate("orders/a[id]"));
+    try std.testing.expect(!validTemplate("orders/[]"));
+    try std.testing.expect(!validTemplate("orders/[i-d]"));
+    try std.testing.expect(!validName("orders/[id]"));
+}
+
+test "catalog.match: the exact name, else the template literal first from the left" {
+    var eps = [_]Endpoint{
+        .{ .name = "orders/[id]", .path = "", .dir = "", .script_json = "", .params = &.{}, .template = true },
+        .{ .name = "orders/[id]/items", .path = "", .dir = "", .script_json = "", .params = &.{}, .template = true },
+        .{ .name = "orders/latest", .path = "", .dir = "", .script_json = "", .params = &.{} },
+        .{ .name = "orders/latest/[n]", .path = "", .dir = "", .script_json = "", .params = &.{}, .template = true },
+    };
+    std.mem.sort(Endpoint, &eps, {}, lessEndpoint);
+    const cat = Catalog{ .arena = undefined, .root = "", .endpoints = &eps, .problems = &.{} };
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const one = (try cat.match(a, "orders/42")).?;
+    try std.testing.expectEqualStrings("orders/[id]", eps[one.index].name);
+    try std.testing.expectEqualStrings("id", one.params[0].name);
+    try std.testing.expectEqualStrings("42", one.params[0].value);
+    try std.testing.expectEqualStrings("orders/latest", eps[(try cat.match(a, "orders/latest")).?.index].name);
+    try std.testing.expectEqual(@as(usize, 0), (try cat.match(a, "orders/latest")).?.params.len);
+    try std.testing.expectEqualStrings("orders/latest/[n]", eps[(try cat.match(a, "orders/latest/items")).?.index].name);
+    try std.testing.expectEqualStrings("orders/[id]/items", eps[(try cat.match(a, "orders/7/items")).?.index].name);
+    try std.testing.expect(try cat.match(a, "orders") == null);
+    try std.testing.expect(try cat.match(a, "orders/7/lines") == null);
+    try std.testing.expect(sameShape("a/[x]/b", "a/[y]/b"));
+    try std.testing.expect(!sameShape("a/[x]/b", "a/[y]/c"));
+    try std.testing.expect(!sameShape("a/[x]", "a/[x]/b"));
 }

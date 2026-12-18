@@ -1343,6 +1343,20 @@ fn methodsFolder(dir: std.fs.Dir) !void {
         \\UPDATE 'orders.csv' SET qty = $qty WHERE id = $id;
         \\
     });
+    try dir.makePath("orders/[id]");
+    try dir.writeFile(.{ .sub_path = "orders/[id].sql", .data = 
+        \\-- @http GET
+        \\PARAM id INT;
+        \\SELECT id, qty FROM 'orders.csv' WHERE id = $id;
+        \\
+    });
+    try dir.writeFile(.{ .sub_path = "orders/[id]/qty.sql", .data = 
+        \\-- @http PUT empty=404
+        \\PARAM id INT;
+        \\PARAM qty INT;
+        \\UPDATE '../orders.csv' SET qty = $qty WHERE id = $id;
+        \\
+    });
     try dir.writeFile(.{ .sub_path = "orders/guarded.sql", .data = 
         \\-- @http GET
         \\PARAM boom BOOL DEFAULT false;
@@ -1438,6 +1452,22 @@ test "e2e: -- @http: methods, answer formats by Accept, statuses a THROW chooses
     try std.testing.expectEqualStrings("not_found", try nothing.code(a));
     const left = try tmp.dir.readFileAlloc(a, "orders/orders.csv", 1 << 16);
     try std.testing.expect(std.mem.indexOf(u8, left, "3,9") == null and std.mem.indexOf(u8, left, "2,7") != null);
+
+    const by_path = try h.get(a, "/v1/q/orders/2");
+    try std.testing.expectEqual(@as(u16, 200), by_path.status);
+    try std.testing.expectEqualStrings("{\"id\":2,\"qty\":7}", try by_path.rows());
+    try std.testing.expectEqualStrings("{\"id\":1,\"qty\":5},{\"id\":2,\"qty\":7}", try (try h.get(a, "/v1/q/orders/list")).rows());
+    const not_int = try h.get(a, "/v1/q/orders/two");
+    try std.testing.expectEqual(@as(u16, 400), not_int.status);
+    try std.testing.expectEqualStrings("bad_param", try not_int.code(a));
+    const twice = try h.get(a, "/v1/q/orders/2?id=1");
+    try std.testing.expectEqual(@as(u16, 400), twice.status);
+    try std.testing.expect(std.mem.indexOf(u8, twice.body, "comes from the path") != null);
+    const set = try h.call(a, "PUT", "/v1/q/orders/2/qty", "Content-Type: application/json\r\n", "{\"qty\":70}");
+    try std.testing.expectEqual(@as(u16, 200), set.status);
+    try std.testing.expect(std.mem.startsWith(u8, set.body, "{\"written\":{\"rows\":1},"));
+    try std.testing.expectEqual(@as(u16, 404), (try h.call(a, "PUT", "/v1/q/orders/99/qty", "Content-Type: application/json\r\n", "{\"qty\":1}")).status);
+    try std.testing.expectEqual(@as(u16, 404), (try h.get(a, "/v1/q/orders/2/lines")).status);
 
     const hidden = try h.get(a, "/v1/q/orders/guarded?boom=true");
     try std.testing.expectEqual(@as(u16, 500), hidden.status);
@@ -1550,4 +1580,28 @@ test "e2e: -- @http body=<types>: a file that does not declare `PARAM body STRIN
     try std.testing.expectEqual(@as(usize, 2), cat.problems.len);
     try std.testing.expectEqualStrings("a body of rows needs `PARAM body STRING;`, read with `FROM IDENTIFIER($body) WITH (format = 'csv')`", cat.problems[0].msg);
     try std.testing.expectEqualStrings("a body of rows needs `PARAM body_format STRING;`, read with `FROM IDENTIFIER($body) WITH (format = $body_format)`", cat.problems[1].msg);
+}
+
+test "e2e: -- @http path params: a template whose param the file lacks, or two that match the same paths, refuse the folder" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("a");
+    try tmp.dir.writeFile(.{ .sub_path = "a/[x].sql", .data = "PARAM x INT;\nSELECT $x AS x;\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "a/[y].sql", .data = "PARAM y INT;\nSELECT $y AS y;\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "[k].sql", .data = "SELECT 1 AS one;\n" });
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const basalt = try findBasalt(std.testing.allocator);
+    defer std.testing.allocator.free(basalt);
+    var cat = try vent.catalog.load(std.testing.allocator, try tmp.dir.realpathAlloc(a, "."), basalt);
+    defer cat.deinit();
+    try std.testing.expect(cat.fatal());
+    var lacks = false;
+    var same = false;
+    for (cat.problems) |p| {
+        if (std.mem.eql(u8, p.msg, "the path param `[k]` needs `PARAM k` in the file, and a name other than body and body_format")) lacks = true;
+        if (std.mem.eql(u8, p.msg, "`a/[x]` and `a/[y]` match the same paths; rename one")) same = true;
+    }
+    try std.testing.expect(lacks and same);
 }

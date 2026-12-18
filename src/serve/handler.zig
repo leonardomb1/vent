@@ -106,6 +106,8 @@ const Access = struct {
     proxy: ?netip.Addr = null,
     /// The catalog endpoint the path names, known or not to the caller.
     index: ?usize = null,
+    /// What the path gives its template's `[param]` segments.
+    path_params: []const catalog.PathParam = &.{},
     endpoint: []const u8 = "",
     rows: u64 = 0,
     cached: bool = false,
@@ -300,7 +302,10 @@ pub const App = struct {
         const prefix = "/v1/q/";
         const listing = std.mem.eql(u8, path, "/v1/q") or std.mem.eql(u8, path, "/v1/q/");
         const endpoint: ?[]const u8 = if (!listing and std.mem.startsWith(u8, path, prefix)) path[prefix.len..] else null;
-        if (endpoint) |name| acc.index = if (catalog.validName(name)) acc.gen.cat.find(name) else null;
+        if (endpoint) |name| if (catalog.validName(name)) if (try acc.gen.cat.match(a, name)) |m| {
+            acc.index = m.index;
+            acc.path_params = m.params;
+        };
         var aw = std.Io.Writer.Allocating.init(a);
         if (!try self.admit(a, ex, head, id, acc, endpoint, if (listing) &aw.writer else null)) return;
         if (listing) {
@@ -352,7 +357,8 @@ pub const App = struct {
         };
         acc.who = try a.dupe(u8, caller.name);
         acc.how = @tagName(caller.kind);
-        if (endpoint) |e| if (!caller.allows(e))
+        const named = if (acc.index) |i| acc.gen.cat.endpoints[i].name else endpoint;
+        if (named) |e| if (!caller.allows(e))
             return .{ .status = 403, .msg = try std.fmt.allocPrint(a, "`{s}` may not call `{s}`", .{ caller.name, e[0..@min(e.len, 128)] }) };
         if (list) |w| try acc.gen.cat.writeList(w, allowedBy, caller);
         return null;
@@ -390,6 +396,14 @@ pub const App = struct {
         };
         const fmt = routing.pick(rt.returns(), head.header("accept")) orelse
             return self.fail(a, ex, id, 406, "not_acceptable", try offeredText(a, rt));
+        if (acc.path_params.len > 0) {
+            for (given) |g| for (acc.path_params) |pp| if (std.mem.eql(u8, g.name, pp.name))
+                return self.fail(a, ex, id, 400, "bad_param", try std.fmt.allocPrint(a, "`{s}` comes from the path; it is not given again", .{pp.name}));
+            const all = try a.alloc(params.Given, given.len + acc.path_params.len);
+            @memcpy(all[0..given.len], given);
+            for (acc.path_params, all[given.len..]) |pp, *g| g.* = .{ .name = pp.name, .value = .{ .text = pp.value } };
+            given = all;
+        }
         var spooled: ?[]const u8 = null;
         defer if (spooled) |p| std.fs.deleteFileAbsolute(p) catch {};
         if (rt.body == .data) switch (try spool(a, self.cfg.body_dir, head, ex.body, ep, given)) {

@@ -108,7 +108,7 @@ pub fn parse(a: std.mem.Allocator, text: []const u8, path: []const u8, why: *Ref
         var gl: std.ArrayList([]const u8) = .empty;
         var it = std.mem.splitScalar(u8, globs, ',');
         while (it.next()) |g| {
-            if (!validGlob(g)) return refuse(why, "{s}:{d}: `{s}` is not an endpoint glob (letters, digits, `-`, `_`, `/` and `*`)", .{ path, n, clip(g) });
+            if (!validGlob(g)) return refuse(why, "{s}:{d}: `{s}` is not an endpoint glob (letters, digits, `-`, `_`, `/`, `*`, and `[` `]` of a path param)", .{ path, n, clip(g) });
             try gl.append(a, g);
         }
         c.grants = gl.items;
@@ -129,7 +129,7 @@ pub fn validName(s: []const u8) bool {
 
 pub fn validGlob(s: []const u8) bool {
     if (s.len == 0) return false;
-    for (s) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '/' or ch == '*')) return false;
+    for (s) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '/' or ch == '*' or ch == '[' or ch == ']')) return false;
     return true;
 }
 
@@ -182,6 +182,9 @@ test "auth.glob: stars span any run, slashes included" {
     try std.testing.expect(glob("*", "a/b/c"));
     try std.testing.expect(glob("finance/*", "finance/revenue"));
     try std.testing.expect(glob("finance/*", "finance/eu/revenue"));
+    try std.testing.expect(glob("orders/[id]", "orders/[id]") and glob("orders/*", "orders/[id]/items"));
+    try std.testing.expect(!glob("orders/[id]", "orders/42"));
+    try std.testing.expect(validGlob("orders/[id]") and !validGlob("orders/{id}"));
     try std.testing.expect(!glob("finance/*", "financed/x"));
     try std.testing.expect(!glob("finance/*", "hr/pay"));
     try std.testing.expect(glob("*/revenue", "finance/revenue"));
