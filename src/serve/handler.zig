@@ -13,6 +13,9 @@
 //! format the kernel's bytes as they are, the row count and a cut in headers; a
 //! write that gives no result `{"written":{"rows":n},...}`, n the rows it loaded.
 //! An error answers `{"error":{"status":...,"code":"...","msg":"..."},"trace_id":"..."}`.
+//! A body of rows is written to a file of its own in the private body folder,
+//! named to the script as `$body` (`$body_format` its type) and deleted when the
+//! run ends, answered or not.
 //! A fired THROW whose message reads `<4xx> <code>: <text>` is that error, the
 //! text the script's own: the kernel marks it thrown, so no other message can
 //! pass for one.
@@ -87,6 +90,9 @@ pub const Config = struct {
     queue_timeout_ms: u64 = 5_000,
     cancel_grace_ms: u64 = 5_000,
     max_response: usize = 64 << 20,
+    /// The private folder a request body of rows is written to for its run;
+    /// empty when none was made, and such an endpoint is then unavailable.
+    body_dir: []const u8 = "",
 };
 
 const json_type = "application/json";
@@ -378,12 +384,21 @@ pub const App = struct {
         const ep = &acc.gen.cat.endpoints[i];
         acc.endpoint = ep.name;
         const rt = &ep.route;
-        const given = switch (try takeParams(a, head, ex.body, rt)) {
+        var given = switch (try takeParams(a, head, ex.body, rt)) {
             .ok => |g| g,
             .bad => |b| return self.failWith(a, ex, id, b.status, b.code, b.msg, if (b.allow) |v| &.{.{ .name = "Allow", .value = v }} else &.{}),
         };
         const fmt = routing.pick(rt.returns(), head.header("accept")) orelse
             return self.fail(a, ex, id, 406, "not_acceptable", try offeredText(a, rt));
+        var spooled: ?[]const u8 = null;
+        defer if (spooled) |p| std.fs.deleteFileAbsolute(p) catch {};
+        if (rt.body == .data) switch (try spool(a, self.cfg.body_dir, head, ex.body, ep, given)) {
+            .ok => |s| {
+                spooled = s.path;
+                given = s.given;
+            },
+            .bad => |b| return self.fail(a, ex, id, b.status, b.code, b.msg),
+        };
         const bound = switch (try params.bind(a, ep, given)) {
             .ok => |s| s,
             .bad => |m| return self.fail(a, ex, id, 400, "bad_param", m),
@@ -781,7 +796,66 @@ fn takeParams(a: std.mem.Allocator, head: *const request.Head, body: []const u8,
             .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "this endpoint takes its params in the JSON body, not the query string" } }
         else
             bodyTaken(try fromBody(a, head, body, .flat)),
+        .data => blk: {
+            if (body.len == 0) break :blk .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "this endpoint takes rows in its body" } };
+            const g = try fromQuery(a, head.query) orelse break :blk malformedQuery();
+            for (g) |x| if (std.mem.eql(u8, x.name, "body") or std.mem.eql(u8, x.name, "body_format"))
+                break :blk .{ .bad = .{ .status = 400, .code = "bad_param", .msg = try std.fmt.allocPrint(a, "`{s}` is the request body's; it is not given in the query string", .{x.name}) } };
+            break :blk .{ .ok = g };
+        },
     };
+}
+
+/// A body of rows written for its run: the file, and the params that name it.
+const Spooled = union(enum) {
+    ok: struct { path: []const u8, given: []params.Given },
+    bad: struct { status: u16, code: []const u8, msg: []const u8 },
+};
+
+/// Writes the body to a file of its own in `dir`, named for its compression
+/// (basalt reads a .gz or .zst through), and gives `$body` its path and
+/// `$body_format` its type, when the file declares that param.
+fn spool(a: std.mem.Allocator, dir: []const u8, head: *const request.Head, body: []const u8, ep: *const catalog.Endpoint, given: []params.Given) !Spooled {
+    const rt = &ep.route;
+    const ct = head.header("content-type") orelse "";
+    const in = rt.inputOf(ct) orelse {
+        var aw = std.Io.Writer.Allocating.init(a);
+        try aw.writer.writeAll("this endpoint takes a body of ");
+        for (rt.inputs(), 0..) |x, j| {
+            if (j > 0) try aw.writer.writeAll(", ");
+            try aw.writer.writeAll(x.mimes()[0]);
+        }
+        return .{ .bad = .{ .status = 415, .code = "unsupported_media_type", .msg = aw.written() } };
+    };
+    const enc = std.mem.trim(u8, head.header("content-encoding") orelse "", " \t");
+    const suffix: []const u8 = if (enc.len == 0 or std.ascii.eqlIgnoreCase(enc, "identity"))
+        ""
+    else if (std.ascii.eqlIgnoreCase(enc, "gzip") or std.ascii.eqlIgnoreCase(enc, "x-gzip"))
+        ".gz"
+    else if (std.ascii.eqlIgnoreCase(enc, "zstd"))
+        ".zst"
+    else
+        return .{ .bad = .{ .status = 415, .code = "unsupported_media_type", .msg = "Content-Encoding takes gzip or zstd" } };
+    if (suffix.len > 0 and !in.compressible())
+        return .{ .bad = .{ .status = 415, .code = "unsupported_media_type", .msg = try std.fmt.allocPrint(a, "a {s} body is sent as it is: it compresses its own pages", .{@tagName(in)}) } };
+    if (rt.body_max) |most| if (body.len > most)
+        return .{ .bad = .{ .status = 413, .code = "body_too_large", .msg = "the body is larger than this endpoint's body_max" } };
+    if (dir.len == 0) return .{ .bad = .{ .status = 503, .code = "unavailable", .msg = "this server keeps no folder for request bodies" } };
+    var id: [16]u8 = undefined;
+    std.crypto.random.bytes(&id);
+    const path = try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ dir, std.fmt.bytesToHex(id, .lower), suffix });
+    const f = try std.fs.createFileAbsolute(path, .{ .exclusive = true, .mode = 0o600 });
+    defer f.close();
+    f.writeAll(body) catch |e| {
+        std.fs.deleteFileAbsolute(path) catch {};
+        return e;
+    };
+    const extra: usize = if (ep.param("body_format") != null) 2 else 1;
+    const all = try a.alloc(params.Given, given.len + extra);
+    @memcpy(all[0..given.len], given);
+    all[given.len] = .{ .name = "body", .value = .{ .text = path } };
+    if (extra == 2) all[given.len + 1] = .{ .name = "body_format", .value = .{ .text = @tagName(in) } };
+    return .{ .ok = .{ .path = path, .given = all } };
 }
 
 fn malformedQuery() Taken {

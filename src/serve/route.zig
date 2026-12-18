@@ -2,10 +2,15 @@
 //!
 //!   -- @http POST body=params returns=json,csv status=201
 //!
-//! A bare word is the method (GET, POST, PUT, PATCH or DELETE). `body` is where
-//! the params come from: `none`, the query string, or `params`, a JSON object of
-//! name: value (POST, PUT and PATCH default to it, GET and DELETE to none, and a
-//! GET takes no body). `returns` lists the answer formats, the first the default
+//! A bare word is the method (GET, POST, PUT, PATCH or DELETE). `body` is what
+//! the body holds: `none` (the params come from the query string), `params`, a
+//! JSON object of name: value (POST, PUT and PATCH default to it, GET and DELETE
+//! to none, and a GET takes no body), or rows, in the types it lists (csv, json,
+//! ndjson, parquet, arrow, avro, xml, xlsx: what basalt reads), the params then
+//! from the query string. Rows reach the script as a file: `$body` its path and
+//! `$body_format` the type it came in, read with
+//! `FROM IDENTIFIER($body) WITH (format = $body_format)`. `body_max` caps the
+//! body below --max-body. `returns` lists the answer formats, the first the default
 //! when the caller's Accept names none (json, ndjson, csv, tsv, arrow: what a
 //! basalt kernel writes as it runs). `status` is the success status, 200 unless
 //! given: 201, 202 or 204 for a method other than GET, and 204 answers no body.
@@ -21,11 +26,50 @@
 
 const std = @import("std");
 const header = @import("../base/header.zig");
+const units = @import("../base/units.zig");
 const response = @import("../http/response.zig");
 
 pub const Method = enum { GET, POST, PUT, PATCH, DELETE };
 
-pub const Body = enum { none, params };
+pub const Body = enum { none, params, data };
+
+/// A body's rows, in a type basalt reads.
+pub const Input = enum {
+    csv,
+    json,
+    ndjson,
+    parquet,
+    arrow,
+    avro,
+    xml,
+    xlsx,
+
+    /// The Content-Types a body of this type comes as.
+    pub fn mimes(self: Input) []const []const u8 {
+        return switch (self) {
+            .csv => &.{"text/csv"},
+            .json => &.{"application/json"},
+            .ndjson => &.{ "application/x-ndjson", "application/jsonl" },
+            .parquet => &.{"application/vnd.apache.parquet"},
+            .arrow => &.{ "application/vnd.apache.arrow.stream", "application/vnd.apache.arrow.file" },
+            .avro => &.{ "application/avro", "avro/binary" },
+            .xml => &.{ "application/xml", "text/xml" },
+            .xlsx => &.{"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+        };
+    }
+
+    /// Whether basalt reads it through a .gz or .zst: a format that compresses
+    /// its own pages (Parquet, Arrow, Excel) is never sent so.
+    pub fn compressible(self: Input) bool {
+        return switch (self) {
+            .csv, .json, .ndjson, .avro, .xml => true,
+            .parquet, .arrow, .xlsx => false,
+        };
+    }
+};
+
+const n_inputs = std.meta.fields(Input).len;
+const input_names = "none, params, or types among csv, json, ndjson, parquet, arrow, avro, xml and xlsx";
 
 pub const Format = enum {
     json,
@@ -66,6 +110,22 @@ pub const Route = struct {
     status: u16 = 200,
     /// The status of a write that touched no row; null answers it as any other.
     empty: ?u16 = null,
+    inputs_buf: [n_inputs]Input = undefined,
+    inputs_len: u8 = 0,
+    /// The largest body, below the server's --max-body; null for that alone.
+    body_max: ?u64 = null,
+
+    /// The types a `data` body comes in.
+    pub fn inputs(self: *const Route) []const Input {
+        return self.inputs_buf[0..self.inputs_len];
+    }
+
+    /// The type of a body sent as `content_type`, among `inputs`; null if none.
+    pub fn inputOf(self: *const Route, content_type: []const u8) ?Input {
+        const bare = std.mem.trim(u8, content_type[0 .. std.mem.indexOfScalar(u8, content_type, ';') orelse content_type.len], " \t");
+        for (self.inputs()) |in| for (in.mimes()) |m| if (std.ascii.eqlIgnoreCase(bare, m)) return in;
+        return null;
+    }
 
     pub fn returns(self: *const Route) []const Format {
         return self.returns_buf[0..self.returns_len];
@@ -98,8 +158,15 @@ pub fn parse(a: std.mem.Allocator, sql: []const u8) !Parsed {
             continue;
         };
         if (std.mem.eql(u8, w.key, "body")) {
-            body = std.meta.stringToEnum(Body, value) orelse
-                return .{ .bad = try std.fmt.allocPrint(a, "\"{s}\" is no body; body takes none or params", .{value}) };
+            if (std.mem.eql(u8, value, "none") or std.mem.eql(u8, value, "params")) {
+                body = std.meta.stringToEnum(Body, value).?;
+            } else {
+                if (try inputList(a, value, &r)) |m| return .{ .bad = m };
+                body = .data;
+            }
+        } else if (std.mem.eql(u8, w.key, "body_max")) {
+            r.body_max = units.size(value) orelse return .{ .bad = try std.fmt.allocPrint(a, "\"{s}\" is no size, such as 64MiB", .{value}) };
+            if (r.body_max.? == 0) return .{ .bad = "body_max is 0: a body of no bytes holds no rows" };
         } else if (std.mem.eql(u8, w.key, "returns")) {
             if (try formats(a, value, &r)) |m| return .{ .bad = m };
         } else if (std.mem.eql(u8, w.key, "empty")) {
@@ -109,10 +176,10 @@ pub fn parse(a: std.mem.Allocator, sql: []const u8) !Parsed {
             status = std.fmt.parseInt(u16, value, 10) catch 0;
             if (status.? != 200 and status.? != 201 and status.? != 202 and status.? != 204)
                 return .{ .bad = try std.fmt.allocPrint(a, "\"{s}\" is no success status; status takes 200, 201, 202 or 204", .{value}) };
-        } else return .{ .bad = try std.fmt.allocPrint(a, "unknown setting \"{s}\"; the header takes a method, body, returns, status and empty", .{w.key}) };
+        } else return .{ .bad = try std.fmt.allocPrint(a, "unknown setting \"{s}\"; the header takes a method, body, body_max, returns, status and empty", .{w.key}) };
     }
     const m = r.method orelse {
-        if (body != null or status != null or r.empty != null) return .{ .bad = "body, status and empty need a method, as in `-- @http POST body=params status=201`" };
+        if (body != null or status != null or r.empty != null or r.body_max != null) return .{ .bad = "body, body_max, status and empty need a method, as in `-- @http POST body=params status=201`" };
         return .{ .ok = r };
     };
     r.body = body orelse switch (m) {
@@ -120,6 +187,7 @@ pub fn parse(a: std.mem.Allocator, sql: []const u8) !Parsed {
         .GET, .DELETE => .none,
     };
     if (m == .GET and r.body != .none) return .{ .bad = "a GET takes no body; its params come from the query string" };
+    if (r.body_max != null and r.body == .none) return .{ .bad = "body_max is for an endpoint that takes a body" };
     r.status = status orelse 200;
     if (m == .GET and r.status != 200) return .{ .bad = "a GET answers 200" };
     if (m == .GET and r.empty != null) return .{ .bad = "empty is for writes; a GET that finds nothing can THROW '404 not_found: ...'" };
@@ -130,6 +198,21 @@ pub fn parse(a: std.mem.Allocator, sql: []const u8) !Parsed {
 fn hasReturns(words: []const header.Word) bool {
     for (words) |w| if (std.mem.eql(u8, w.key, "returns")) return true;
     return false;
+}
+
+/// Reads `list` into `r.inputs`; why it does not read, or null.
+fn inputList(a: std.mem.Allocator, list: []const u8, r: *Route) !?[]const u8 {
+    var n: u8 = 0;
+    var it = std.mem.splitScalar(u8, list, ',');
+    while (it.next()) |name| {
+        const f = std.meta.stringToEnum(Input, name) orelse
+            return try std.fmt.allocPrint(a, "\"{s}\" is no body; body takes {s}", .{ name, input_names });
+        for (r.inputs_buf[0..n]) |g| if (g == f) return try std.fmt.allocPrint(a, "\"{s}\" is listed twice in body", .{name});
+        r.inputs_buf[n] = f;
+        n += 1;
+    }
+    r.inputs_len = n;
+    return null;
 }
 
 /// Reads `list` into `r.returns`; why it does not read, or null.
@@ -281,15 +364,21 @@ test "route.parse: methods, their default bodies, and statuses" {
 test "route.parse: refusals say what is wrong" {
     try expectBad("-- @http post", "\"post\" is no method or setting; the method is GET, POST, PUT, PATCH or DELETE, a setting key=value");
     try expectBad("-- @http GET POST", "the header names two methods; an endpoint takes one");
-    try expectBad("-- @http POST body=rows", "\"rows\" is no body; body takes none or params");
+    try expectBad("-- @http POST body=rows", "\"rows\" is no body; body takes none, params, or types among csv, json, ndjson, parquet, arrow, avro, xml and xlsx");
+    try expectBad("-- @http POST body=csv,csv", "\"csv\" is listed twice in body");
+    try expectBad("-- @http POST body=csv,params", "\"params\" is no body; body takes none, params, or types among csv, json, ndjson, parquet, arrow, avro, xml and xlsx");
+    try expectBad("-- @http POST body_max=big", "\"big\" is no size, such as 64MiB");
+    try expectBad("-- @http POST body_max=0", "body_max is 0: a body of no bytes holds no rows");
+    try expectBad("-- @http DELETE body_max=1MiB", "body_max is for an endpoint that takes a body");
+    try expectBad("-- @http GET body=csv", "a GET takes no body; its params come from the query string");
     try expectBad("-- @http GET returns=parquet", "\"parquet\" is no answer format; returns takes json, ndjson, csv, tsv or arrow");
     try expectBad("-- @http GET returns=csv,csv", "\"csv\" is listed twice in returns");
     try expectBad("-- @http GET returns=", "\"\" is no answer format; returns takes json, ndjson, csv, tsv or arrow");
     try expectBad("-- @http POST status=404", "\"404\" is no success status; status takes 200, 201, 202 or 204");
     try expectBad("-- @http POST status=x", "\"x\" is no success status; status takes 200, 201, 202 or 204");
-    try expectBad("-- @http POST cache=1", "unknown setting \"cache\"; the header takes a method, body, returns, status and empty");
-    try expectBad("-- @http status=201", "body, status and empty need a method, as in `-- @http POST body=params status=201`");
-    try expectBad("-- @http empty=404", "body, status and empty need a method, as in `-- @http POST body=params status=201`");
+    try expectBad("-- @http POST cache=1", "unknown setting \"cache\"; the header takes a method, body, body_max, returns, status and empty");
+    try expectBad("-- @http status=201", "body, body_max, status and empty need a method, as in `-- @http POST body=params status=201`");
+    try expectBad("-- @http empty=404", "body, body_max, status and empty need a method, as in `-- @http POST body=params status=201`");
     try expectBad("-- @http DELETE empty=410", "\"410\" is no empty status; empty takes 404");
     try expectBad("-- @http GET empty=404", "empty is for writes; a GET that finds nothing can THROW '404 not_found: ...'");
     try expectBad("-- @http GET body=params", "a GET takes no body; its params come from the query string");
@@ -338,4 +427,16 @@ test "route.thrown: `<4xx> <code>: <text>` only" {
     try std.testing.expect(thrown("404 : no") == null);
     try std.testing.expect(thrown("4040 x: no") == null);
     try std.testing.expect(thrown("499 closed: no") == null);
+}
+
+test "route.parse: a body of rows, its types and cap; inputOf reads a Content-Type" {
+    const r = try expectOk("-- @http POST body=csv,ndjson,parquet body_max=8MiB status=201");
+    try std.testing.expect(r.body == .data and r.body_max.? == 8 << 20);
+    try std.testing.expectEqualSlices(Input, &.{ .csv, .ndjson, .parquet }, r.inputs());
+    try std.testing.expectEqual(Input.csv, r.inputOf("text/csv; charset=utf-8").?);
+    try std.testing.expectEqual(Input.ndjson, r.inputOf("Application/JSONL").?);
+    try std.testing.expectEqual(Input.parquet, r.inputOf("application/vnd.apache.parquet").?);
+    try std.testing.expect(r.inputOf("application/json") == null);
+    try std.testing.expect(r.inputOf("") == null);
+    try std.testing.expect((try expectOk("-- @http PUT body=params body_max=4KiB")).body_max.? == 4096);
 }

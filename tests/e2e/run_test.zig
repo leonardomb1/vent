@@ -34,6 +34,8 @@ const Opts = struct {
     trusted: []const vent.ip.Cidr = &.{},
     /// The folder served; tests/e2e/queries when null.
     root: ?[]const u8 = null,
+    /// Where request bodies of rows are written; none when empty.
+    body_dir: []const u8 = "",
 };
 
 const Harness = struct {
@@ -81,7 +83,7 @@ const Harness = struct {
             .live = &h.live,
             .pools = &h.pools,
             .cache = if (opts.cache_ttl_ms > 0) &h.cache else null,
-            .cfg = .{ .timeout_ms = opts.timeout_ms, .cancel_grace_ms = 3000, .max_rows = opts.max_rows },
+            .cfg = .{ .timeout_ms = opts.timeout_ms, .cancel_grace_ms = 3000, .max_rows = opts.max_rows, .body_dir = opts.body_dir },
             .log = &h.log,
             .auth = opts.keys != null,
             .keys = opts.keys,
@@ -1448,4 +1450,95 @@ test "e2e: -- @http: a header that does not read refuses the folder, naming the 
     try std.testing.expect(cat.fatal());
     try std.testing.expectEqualStrings("bad.sql", cat.problems[0].file);
     try std.testing.expectEqualStrings("\"parquet\" is no answer format; returns takes json, ndjson, csv, tsv or arrow", cat.problems[0].msg);
+}
+
+/// `data` as a gzip member of stored deflate blocks, which basalt reads as any.
+fn gzipStored(a: std.mem.Allocator, data: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, &.{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff });
+    try out.append(a, 1);
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, @intCast(data.len))));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u16, ~@as(u16, @intCast(data.len)))));
+    try out.appendSlice(a, data);
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, std.hash.Crc32.hash(data))));
+    try out.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(data.len))));
+    return out.items;
+}
+
+test "e2e: -- @http body=<types>: rows in the body reach the script as a file, in the type they came in" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("q/orders");
+    try tmp.dir.makePath("bodies");
+    try tmp.dir.writeFile(.{ .sub_path = "q/orders/orders.csv", .data = "id,qty\n1,5\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "q/orders/import.sql", .data = 
+        \\-- @http POST body=csv,ndjson,parquet status=201
+        \\PARAM body STRING;
+        \\PARAM body_format STRING;
+        \\PARAM bump INT DEFAULT 0;
+        \\INSERT INTO 'orders.csv' SELECT id, qty + $bump AS qty FROM IDENTIFIER($body) WITH (format = $body_format);
+        \\
+    });
+    try tmp.dir.writeFile(.{ .sub_path = "q/orders/small.sql", .data = 
+        \\-- @http PUT body=csv body_max=32
+        \\PARAM body STRING;
+        \\INSERT INTO 'orders.csv' SELECT id, qty FROM IDENTIFIER($body) WITH (format = 'csv');
+        \\
+    });
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const bodies = try tmp.dir.realpathAlloc(a, "bodies");
+    const h = try Harness.start(std.testing.allocator, .{ .root = try tmp.dir.realpathAlloc(a, "q"), .body_dir = bodies });
+    defer h.stop();
+
+    const csv = try h.call(a, "POST", "/v1/q/orders/import?bump=100", "Content-Type: text/csv\r\n", "id,qty\n10,1\n11,2\n");
+    try std.testing.expectEqual(@as(u16, 201), csv.status);
+    try std.testing.expect(std.mem.startsWith(u8, csv.body, "{\"written\":{\"rows\":2},"));
+    const nd = try h.call(a, "POST", "/v1/q/orders/import", "Content-Type: application/x-ndjson\r\nContent-Encoding: gzip\r\n", try gzipStored(a, "{\"id\":12,\"qty\":3}\n"));
+    try std.testing.expectEqual(@as(u16, 201), nd.status);
+    try std.testing.expect(std.mem.startsWith(u8, nd.body, "{\"written\":{\"rows\":1},"));
+    const rows = try tmp.dir.readFileAlloc(a, "q/orders/orders.csv", 1 << 16);
+    try std.testing.expectEqualStrings("id,qty\n1,5\n10,101\n11,102\n12,3\n", rows);
+
+    const html = try h.call(a, "POST", "/v1/q/orders/import", "Content-Type: text/html\r\n", "<p>");
+    try std.testing.expectEqual(@as(u16, 415), html.status);
+    try std.testing.expect(std.mem.indexOf(u8, html.body, "text/csv, application/x-ndjson, application/vnd.apache.parquet") != null);
+    const pq_gz = try h.call(a, "POST", "/v1/q/orders/import", "Content-Type: application/vnd.apache.parquet\r\nContent-Encoding: gzip\r\n", "PAR1");
+    try std.testing.expectEqual(@as(u16, 415), pq_gz.status);
+    const br = try h.call(a, "POST", "/v1/q/orders/import", "Content-Type: text/csv\r\nContent-Encoding: br\r\n", "id\n1\n");
+    try std.testing.expectEqual(@as(u16, 415), br.status);
+    const named = try h.call(a, "POST", "/v1/q/orders/import?body=/etc/passwd", "Content-Type: text/csv\r\n", "id,qty\n1,1\n");
+    try std.testing.expectEqual(@as(u16, 400), named.status);
+    try std.testing.expectEqualStrings("bad_param", try named.code(a));
+    const empty = try h.call(a, "POST", "/v1/q/orders/import", "Content-Type: text/csv\r\n", "");
+    try std.testing.expectEqual(@as(u16, 400), empty.status);
+    const big = try h.call(a, "PUT", "/v1/q/orders/small", "Content-Type: text/csv\r\n", "id,qty\n1,1\n2,2\n3,3\n4,4\n5,5\n6,6\n7,7\n8,8\n");
+    try std.testing.expectEqual(@as(u16, 413), big.status);
+    try std.testing.expectEqualStrings("body_too_large", try big.code(a));
+    const small = try h.call(a, "PUT", "/v1/q/orders/small", "Content-Type: text/csv\r\n", "id,qty\n7,7\n");
+    try std.testing.expectEqual(@as(u16, 200), small.status);
+
+    var left = try tmp.dir.openDir("bodies", .{ .iterate = true });
+    defer left.close();
+    var it = left.iterate();
+    try std.testing.expect(try it.next() == null);
+}
+
+test "e2e: -- @http body=<types>: a file that does not declare `PARAM body STRING` refuses the folder" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "nobody.sql", .data = "-- @http POST body=csv\nSELECT 1 AS x;\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "twotypes.sql", .data = "-- @http POST body=csv,ndjson\nPARAM body STRING;\nSELECT count(*) AS n FROM IDENTIFIER($body) WITH (format = 'csv');\n" });
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const basalt = try findBasalt(std.testing.allocator);
+    defer std.testing.allocator.free(basalt);
+    var cat = try vent.catalog.load(std.testing.allocator, try tmp.dir.realpathAlloc(a, "."), basalt);
+    defer cat.deinit();
+    try std.testing.expect(cat.fatal());
+    try std.testing.expectEqual(@as(usize, 2), cat.problems.len);
+    try std.testing.expectEqualStrings("a body of rows needs `PARAM body STRING;`, read with `FROM IDENTIFIER($body) WITH (format = 'csv')`", cat.problems[0].msg);
+    try std.testing.expectEqualStrings("a body of rows needs `PARAM body_format STRING;`, read with `FROM IDENTIFIER($body) WITH (format = $body_format)`", cat.problems[1].msg);
 }

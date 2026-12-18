@@ -320,6 +320,10 @@ fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, f: File, problems: *st
         });
     }
     std.mem.sort(Param, params.items, {}, lessParam);
+    if (rt.body == .data) if (try bodyProblem(a, &rt, params.items)) |m| {
+        try problems.append(a, .{ .file = rel, .line = 1, .msg = m, .fatal = true });
+        return null;
+    };
     return .{
         .name = f.name(),
         .path = f.path,
@@ -329,6 +333,26 @@ fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, f: File, problems: *st
         .hash = f.hash,
         .route = rt,
     };
+}
+
+/// Why a file whose body is rows cannot take them: it must declare `PARAM body
+/// STRING` (the file's path), and `PARAM body_format STRING` (its type) when it
+/// takes more than one type.
+fn bodyProblem(a: std.mem.Allocator, rt: *const route.Route, ps: []const Param) !?[]const u8 {
+    const names = [_][]const u8{ "body", "body_format" };
+    for (names, 0..) |name, i| {
+        const p = for (ps) |*p| {
+            if (std.mem.eql(u8, p.name, name)) break p;
+        } else null;
+        const needed = i == 0 or rt.inputs().len > 1;
+        const q = p orelse {
+            if (!needed) continue;
+            return try std.fmt.allocPrint(a, "a body of rows needs `PARAM {s} STRING;`, read with `FROM IDENTIFIER($body) WITH (format = {s})`", .{ name, if (rt.inputs().len > 1) "$body_format" else try std.fmt.allocPrint(a, "'{s}'", .{@tagName(rt.inputs()[0])}) });
+        };
+        if (!std.mem.eql(u8, q.type_name, "string")) return try std.fmt.allocPrint(a, "`{s}` is the request body's {s}: declare it `PARAM {s} STRING;`", .{ name, if (i == 0) "path" else "type", name });
+        if (q.default != null) return try std.fmt.allocPrint(a, "`{s}` is the request body's {s}: declare it with no DEFAULT", .{ name, if (i == 0) "path" else "type" });
+    }
+    return null;
 }
 
 /// What the folder's `.sql` files are now, endpoints and modules alike: their

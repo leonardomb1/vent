@@ -126,6 +126,19 @@ fn onReload(_: i32) callconv(.c) void {
     reload_requested.store(true, .release);
 }
 
+/// A folder of vent's own for request bodies, `vent-bodies-<random>` under
+/// `parent` ($TMPDIR, else /tmp), readable by this user alone; removed at exit.
+fn bodyFolder(gpa: std.mem.Allocator, parent: ?[]const u8) ![]u8 {
+    const base = try std.fs.cwd().realpathAlloc(gpa, parent orelse std.posix.getenv("TMPDIR") orelse "/tmp");
+    defer gpa.free(base);
+    var id: [8]u8 = undefined;
+    std.crypto.random.bytes(&id);
+    const path = try std.fmt.allocPrint(gpa, "{s}/vent-bodies-{s}", .{ base, std.fmt.bytesToHex(id, .lower) });
+    errdefer gpa.free(path);
+    try std.posix.mkdir(path, 0o700);
+    return path;
+}
+
 fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) !u8 {
     var opts = args_mod.Http{};
     (try args_mod.parseHttp(rest, &opts, err)) orelse return 2;
@@ -316,12 +329,21 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
     defer if (tracer) |*t| t.deinit();
     if (tracer) |*t| mets.exporter = t;
 
+    const body_dir = bodyFolder(gpa, opts.body_dir) catch |e| {
+        try err.print("error: cannot make a folder for request bodies under {s}: {s}\n", .{ opts.body_dir orelse std.posix.getenv("TMPDIR") orelse "/tmp", @errorName(e) });
+        return 1;
+    };
+    defer {
+        std.fs.deleteTreeAbsolute(body_dir) catch {};
+        gpa.free(body_dir);
+    }
+
     var app = handler.App{
         .gpa = gpa,
         .live = &lv,
         .pools = &pools,
         .cache = if (opts.cache_ttl_ms > 0) &resp_cache else null,
-        .cfg = .{ .max_rows = opts.max_rows, .timeout_ms = opts.timeout_ms, .queue_timeout_ms = opts.queue_timeout_ms, .max_response = opts.max_response },
+        .cfg = .{ .max_rows = opts.max_rows, .timeout_ms = opts.timeout_ms, .queue_timeout_ms = opts.queue_timeout_ms, .max_response = opts.max_response, .body_dir = body_dir },
         .log = &lg,
         .auth = keys != null,
         .keys = keys,
