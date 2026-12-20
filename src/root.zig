@@ -27,6 +27,7 @@ pub const otel_otlp = @import("otel/otlp.zig");
 pub const otel_exporter = @import("otel/exporter.zig");
 pub const catalog = @import("serve/catalog.zig");
 pub const route = @import("serve/route.zig");
+pub const mcp = @import("serve/mcp.zig");
 pub const params = @import("serve/params.zig");
 pub const pool = @import("serve/pool.zig");
 pub const live = @import("serve/live.zig");

@@ -4,6 +4,7 @@
 //!   GET  /v1/q                 every endpoint and its params
 //!   GET  /v1/q/<name>?k=v      runs <name>.sql, params from the query string
 //!   POST /v1/q/<name>          runs it, params from `{"params":{...}}`
+//!   POST /mcp                  the endpoints as MCP tools (mcp.zig)
 //!
 //! A file whose first line is `-- @http <METHOD> ...` takes that method alone,
 //! its params where the line says, and answers in the formats it lists
@@ -69,6 +70,8 @@ const request = @import("../http/request.zig");
 const url = @import("../http/url.zig");
 const json = @import("../base/json.zig");
 const routing = @import("route.zig");
+const mcp = @import("mcp.zig");
+const build_options = @import("build_options");
 const trace = @import("../base/trace.zig");
 const protocol = @import("../kernel/protocol.zig");
 const kernel = @import("../kernel/kernel.zig");
@@ -98,7 +101,7 @@ pub const Config = struct {
 const json_type = "application/json";
 
 /// What the access line reports of a request.
-const Access = struct {
+pub const Access = struct {
     /// The generation of the served folder the request was admitted to.
     gen: *const live.Gen,
     /// Who sent the request, and the trusted proxy it came through, if any.
@@ -299,6 +302,7 @@ pub const App = struct {
             if (!onlyGet(self, a, ex, head, id)) return;
             return ex.respond(200, json_type, &.{}, "{\"ok\":true}");
         }
+        if (std.mem.eql(u8, path, "/mcp")) return self.mcpHttp(a, ex, head, id, acc);
         const prefix = "/v1/q/";
         const listing = std.mem.eql(u8, path, "/v1/q") or std.mem.eql(u8, path, "/v1/q/");
         const endpoint: ?[]const u8 = if (!listing and std.mem.startsWith(u8, path, prefix)) path[prefix.len..] else null;
@@ -338,6 +342,11 @@ pub const App = struct {
 
     /// Who calls and whether it may, under the keys lock; null when admitted.
     fn judge(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, acc: *Access, endpoint: ?[]const u8, list: ?*std.Io.Writer) !?Denial {
+        return self.judgeGrants(a, ex, head, acc, endpoint, list, null);
+    }
+
+    /// `judge`, copying the caller's grants into `grants` when admitted.
+    fn judgeGrants(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, acc: *Access, endpoint: ?[]const u8, list: ?*std.Io.Writer, grants: ?*[]const []const u8) !?Denial {
         self.keys_lock.lockShared();
         defer self.keys_lock.unlockShared();
         const keys = self.keys.?;
@@ -361,6 +370,11 @@ pub const App = struct {
         if (named) |e| if (!caller.allows(e))
             return .{ .status = 403, .msg = try std.fmt.allocPrint(a, "`{s}` may not call `{s}`", .{ caller.name, e[0..@min(e.len, 128)] }) };
         if (list) |w| try acc.gen.cat.writeList(w, allowedBy, caller);
+        if (grants) |g| {
+            const copy = try a.alloc([]const u8, caller.grants.len);
+            for (caller.grants, copy) |x, *y| y.* = try a.dupe(u8, x);
+            g.* = copy;
+        }
         return null;
     }
 
@@ -386,7 +400,6 @@ pub const App = struct {
     }
 
     fn run(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, i: usize, id: *const trace.Id, acc: *Access) !void {
-        const t0 = clock.ms();
         const ep = &acc.gen.cat.endpoints[i];
         acc.endpoint = ep.name;
         const rt = &ep.route;
@@ -413,9 +426,37 @@ pub const App = struct {
             },
             .bad => |b| return self.fail(a, ex, id, b.status, b.code, b.msg),
         };
+        switch (try self.execute(a, i, given, fmt, if (rt.reads()) ex.fd() else null, id, acc)) {
+            .answer => |r| return self.answer(a, ex, id, r.answer, r.t0),
+            .failure => |f| return self.failWith(a, ex, id, f.status, f.code, f.msg, f.extra),
+            .gone => ex.status = 499,
+        }
+    }
+
+    pub const Failure = struct { status: u16, code: []const u8, msg: []const u8, extra: []const @import("../http/response.zig").Extra = &.{} };
+
+    /// What a call of an endpoint came to: its answer and when it began, the
+    /// error to answer, or nothing, as the caller hung up.
+    pub const Result = union(enum) {
+        answer: struct { answer: Answer, t0: i64 },
+        failure: Failure,
+        gone,
+    };
+
+    /// Calls endpoint `i` of the request's generation with the params `given`,
+    /// answering in `fmt`: binds and checks the params, answers from the cache
+    /// when it may, else runs the file in a kernel of the endpoint's pool, and
+    /// maps what the kernel says to an answer or an error. `watch` is the
+    /// caller's connection, whose hang-up cancels the run; null runs it to its
+    /// end. Every way in (HTTP, MCP) calls an endpoint through here.
+    pub fn execute(self: *App, a: std.mem.Allocator, i: usize, given: []params.Given, fmt: routing.Format, watch: ?std.posix.fd_t, id: *const trace.Id, acc: *Access) !Result {
+        const t0 = clock.ms();
+        const ep = &acc.gen.cat.endpoints[i];
+        acc.endpoint = ep.name;
+        const rt = &ep.route;
         const bound = switch (try params.bind(a, ep, given)) {
             .ok => |s| s,
-            .bad => |m| return self.fail(a, ex, id, 400, "bad_param", m),
+            .bad => |m| return fail400(m),
         };
         acc.params_mac = paramsMac(self.params_key, bound);
         const version = std.mem.toBytes(ep.hash);
@@ -430,7 +471,7 @@ pub const App = struct {
                     e.cache_hits.add(1);
                     e.rows.add(hit.rows);
                 }
-                return self.answer(a, ex, id, .{ .format = fmt, .body = hit.rows_json, .rows = hit.rows, .truncated = hit.truncated, .age_ms = hit.age_ms, .name = ep.name }, t0);
+                return .{ .answer = .{ .answer = .{ .format = fmt, .body = hit.rows_json, .rows = hit.rows, .truncated = hit.truncated, .age_ms = hit.age_ms, .name = ep.name }, .t0 = t0 } };
             }
             if (m) |e| e.cache_misses.add(1);
         }
@@ -440,39 +481,36 @@ pub const App = struct {
         const k = self.pools.acquire(acc.gen.pools[i], t0 + @as(i64, @intCast(self.cfg.queue_timeout_ms))) catch |e| {
             if (m) |me| me.queue.observe(@intCast(@max(clock.us() - q0, 0)));
             acc.queue_ns = .{ q0n, clock.ns() };
-            if (e == error.Busy) return self.failWith(a, ex, id, 503, "busy", "every kernel for this endpoint is busy; retry shortly", &.{.{ .name = "Retry-After", .value = "1" }});
+            if (e == error.Busy) return .{ .failure = .{ .status = 503, .code = "busy", .msg = "every kernel for this endpoint is busy; retry shortly", .extra = &.{.{ .name = "Retry-After", .value = "1" }} } };
             var l = self.log.line(self.gpa, .@"error");
             _ = l.str("msg", "cannot start a kernel").str("trace_id", id).str("endpoint", ep.name).str("error", @errorName(e));
             l.done();
-            return self.fail(a, ex, id, 503, "unavailable", "the server cannot start a kernel for this endpoint");
+            return .{ .failure = .{ .status = 503, .code = "unavailable", .msg = "the server cannot start a kernel for this endpoint" } };
         };
         if (m) |e| e.queue.observe(@intCast(@max(clock.us() - q0, 0)));
         const r0n = clock.ns();
         acc.queue_ns = .{ q0n, r0n };
         acc.pid = k.pid();
         var out = Outcome{};
-        const healthy = self.drive(a, ex, k, ep, bound, fmt, &out);
+        const healthy = self.drive(a, watch, k, ep, bound, fmt, &out);
         acc.run_ns = .{ r0n, clock.ns() };
         self.pools.release(acc.gen.pools[i], k, healthy);
 
-        if (out.gone) {
-            ex.status = 499;
-            return;
-        }
+        if (out.gone) return .gone;
         if (out.exited) {
             self.logKernel(id, ep.name, "the kernel exited during the run", null);
-            return self.fail(a, ex, id, 502, "kernel_failed", "the query's kernel stopped; the server log has the trace id");
+            return .{ .failure = .{ .status = 502, .code = "kernel_failed", .msg = "the query's kernel stopped; the server log has the trace id" } };
         }
-        if (out.timed_out) return self.fail(a, ex, id, 504, "timeout", "the query ran past --timeout and was cancelled");
+        if (out.timed_out) return .{ .failure = .{ .status = 504, .code = "timeout", .msg = "the query ran past --timeout and was cancelled" } };
         if (out.too_large) {
             self.logKernel(id, ep.name, "the result passed --max-response and was cancelled", null);
-            return self.fail(a, ex, id, 500, "result_too_large", "the result is larger than the server answers; narrow the query");
+            return .{ .failure = .{ .status = 500, .code = "result_too_large", .msg = "the result is larger than the server answers; narrow the query" } };
         }
         if (out.multi) {
             self.logKernel(id, ep.name, "the file gave more than one result; an endpoint answers one (make the earlier ones CTEs or `LET t = TABLE (...)`)", null);
-            return self.fail(a, ex, id, 500, "endpoint_shape", "this endpoint's query gives more than one result; the server log says how to fix it");
+            return .{ .failure = .{ .status = 500, .code = "endpoint_shape", .msg = "this endpoint's query gives more than one result; the server log says how to fix it" } };
         }
-        const st = out.status orelse return self.fail(a, ex, id, 502, "kernel_failed", "the query's kernel gave no status");
+        const st = out.status orelse return .{ .failure = .{ .status = 502, .code = "kernel_failed", .msg = "the query's kernel gave no status" } };
         acc.scan = st.scan_cache;
         if (m) |e| if (st.scan_cache) |sc| {
             e.scan_hits.add(sc.hits);
@@ -480,12 +518,12 @@ pub const App = struct {
         };
         if (!st.ok) {
             const err = st.@"error" orelse protocol.ErrorInfo{ .msg = "no message" };
-            if (err.thrown) if (routing.thrown(err.msg)) |t| return self.fail(a, ex, id, t.status, t.code, t.msg);
+            if (err.thrown) if (routing.thrown(err.msg)) |t| return .{ .failure = .{ .status = t.status, .code = t.code, .msg = t.msg } };
             const refused = paramRefused(ep, err.msg);
             self.logKernel(id, ep.name, redact(a, err.msg, bound, refused), err.transient);
-            if (refused != null) return self.fail(a, ex, id, 400, "bad_param", err.msg);
-            if (err.transient) return self.failWith(a, ex, id, 503, "unavailable", "a source of this query is unavailable; retry later", &.{.{ .name = "Retry-After", .value = "5" }});
-            return self.fail(a, ex, id, 500, "query_failed", "the query failed; the server log has the reason under this trace id");
+            if (refused != null) return fail400(err.msg);
+            if (err.transient) return .{ .failure = .{ .status = 503, .code = "unavailable", .msg = "a source of this query is unavailable; retry later", .extra = &.{.{ .name = "Retry-After", .value = "5" }} } };
+            return .{ .failure = .{ .status = 500, .code = "query_failed", .msg = "the query failed; the server log has the reason under this trace id" } };
         }
         const body = if (fmt == .json) spliceRows(out.rows.items) else out.rows.items;
         const truncated = st.truncated or out.truncated;
@@ -493,9 +531,9 @@ pub const App = struct {
         if (m) |e| e.rows.add(out.n_rows);
         const touched = (st.rows_loaded orelse 0) + (st.rows_changed orelse 0);
         if (rt.empty) |code| if (touched == 0)
-            return self.fail(a, ex, id, code, "not_found", "nothing matched: the write wrote, deleted and updated no row");
+            return .{ .failure = .{ .status = code, .code = "not_found", .msg = "nothing matched: the write wrote, deleted and updated no row" } };
         if (answers) |c| c.put(key, body, out.n_rows, truncated, clock.ms());
-        return self.answer(a, ex, id, .{
+        return .{ .answer = .{ .answer = .{
             .format = fmt,
             .status = rt.status,
             .body = body,
@@ -504,7 +542,11 @@ pub const App = struct {
             .query_ms = st.elapsed_ms,
             .written = if (!rt.reads() and out.results == 0) touched else null,
             .name = ep.name,
-        }, t0);
+        }, .t0 = t0 } };
+    }
+
+    fn fail400(msg: []const u8) Result {
+        return .{ .failure = .{ .status = 400, .code = "bad_param", .msg = msg } };
     }
 
     const Outcome = struct {
@@ -521,7 +563,7 @@ pub const App = struct {
     };
 
     /// Runs `ep` in `k` to its status frame; false when the kernel must not be reused.
-    fn drive(self: *App, a: std.mem.Allocator, ex: *server.Exchange, k: *kernel.Kernel, ep: *const catalog.Endpoint, bound: []const u8, fmt: routing.Format, out: *Outcome) bool {
+    fn drive(self: *App, a: std.mem.Allocator, watch_fd: ?std.posix.fd_t, k: *kernel.Kernel, ep: *const catalog.Endpoint, bound: []const u8, fmt: routing.Format, out: *Outcome) bool {
         const run_id = k.nextId();
         var aw = std.Io.Writer.Allocating.init(a);
         protocol.writeRun(&aw.writer, run_id, ep.script_json, bound, self.cfg.max_rows, fmt.kernel()) catch return false;
@@ -533,7 +575,7 @@ pub const App = struct {
         const want = std.fmt.bufPrint(&idbuf, "{d}", .{run_id}) catch unreachable;
         var deadline = clock.ms() + @as(i64, @intCast(self.cfg.timeout_ms));
         var cancelled = false;
-        var watch: ?std.posix.fd_t = if (ep.route.reads()) ex.fd() else null;
+        var watch: ?std.posix.fd_t = watch_fd;
         while (true) {
             switch (k.wait(deadline, watch)) {
                 .data => |d| {
@@ -630,6 +672,12 @@ pub const App = struct {
             }
             return ex.respond(r.status, r.format.mime(), extra[0..n], r.body);
         }
+        ex.respond(r.status, json_type, &.{}, try answerJson(a, id, r, t0));
+    }
+
+    /// A JSON answer as vent writes it: `{"rows":[...],"stats":{...}}`, or
+    /// `{"written":{"rows":n},...}` for a write that gave no result.
+    fn answerJson(a: std.mem.Allocator, id: *const trace.Id, r: Answer, t0: i64) ![]const u8 {
         var aw = std.Io.Writer.Allocating.init(a);
         try aw.ensureTotalCapacity(r.body.len + 256);
         const w = &aw.writer;
@@ -637,7 +685,7 @@ pub const App = struct {
             try w.print("{{\"written\":{{\"rows\":{d}}},\"stats\":{{\"elapsed_ms\":{d}", .{ rows, @max(clock.ms() - t0, 0) });
             if (r.query_ms) |q| try w.print(",\"query_ms\":{d}", .{q});
             try w.print("}},\"trace_id\":\"{s}\"}}", .{id});
-            return ex.respond(r.status, json_type, &.{}, aw.written());
+            return aw.written();
         }
         try w.writeAll("{\"rows\":[");
         try w.writeAll(r.body);
@@ -646,7 +694,103 @@ pub const App = struct {
         try w.print(",\"cached\":{}", .{r.age_ms != null});
         if (r.age_ms) |age| try w.print(",\"cache_age_s\":{d}", .{age / 1000});
         try w.print("}},\"trace_id\":\"{s}\"}}", .{id});
-        ex.respond(r.status, json_type, &.{}, aw.written());
+        return aw.written();
+    }
+
+    /// An error as vent answers it: `{"error":{"status":...,"code":...,"msg":...}}`.
+    fn errorJson(a: std.mem.Allocator, id: *const trace.Id, status: u16, code: []const u8, msg: []const u8) ![]const u8 {
+        var aw = std.Io.Writer.Allocating.init(a);
+        const w = &aw.writer;
+        try w.print("{{\"error\":{{\"status\":{d},\"code\":\"{s}\",\"msg\":", .{ status, code });
+        try json.string(w, msg);
+        try w.print("}},\"trace_id\":\"{s}\"}}", .{id});
+        return aw.written();
+    }
+
+    /// MCP over Streamable HTTP: one JSON-RPC message a POST, its reply the JSON
+    /// body, a notification 202 with none. vent keeps no session and sends no
+    /// stream of its own, so GET is 405. The caller proves who it is as for the
+    /// API, and sees and calls the tools its grants cover.
+    fn mcpHttp(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, acc: *Access) !void {
+        if (head.method != .POST) return self.failWith(a, ex, id, 405, "method_not_allowed", "/mcp takes POST: one JSON-RPC message a request", &.{.{ .name = "Allow", .value = "POST" }});
+        if (head.header("mcp-protocol-version")) |v| if (!mcp.supported(std.mem.trim(u8, v, " ")))
+            return self.fail(a, ex, id, 400, "bad_request", try std.fmt.allocPrint(a, "MCP-Protocol-Version `{s}` is not one vent speaks: {s}", .{ v[0..@min(v.len, 32)], mcp.versions[0] }));
+        var grants: ?[]const []const u8 = null;
+        if (self.auth) {
+            var g: []const []const u8 = &.{};
+            if (try self.judgeGrants(a, ex, head, acc, null, null, &g)) |d| {
+                const challenge = [_]@import("../http/response.zig").Extra{.{ .name = "WWW-Authenticate", .value = "Bearer realm=\"vent\"" }};
+                return self.failWith(a, ex, id, d.status, if (d.status == 401) "unauthorized" else "forbidden", d.msg, if (d.status == 401) &challenge else &.{});
+            }
+            grants = g;
+        }
+        const reply = try self.mcpMessage(a, ex.body, grants, id, acc);
+        if (reply) |r| return ex.respond(200, json_type, &.{}, r);
+        ex.respond(202, json_type, &.{}, "");
+    }
+
+    /// Answers one MCP message: the reply's JSON, or null for a notification.
+    /// `grants` limits the tools to those globs; null offers every tool.
+    pub fn mcpMessage(self: *App, a: std.mem.Allocator, text: []const u8, grants: ?[]const []const u8, id: *const trace.Id, acc: *Access) !?[]const u8 {
+        var aw = std.Io.Writer.Allocating.init(a);
+        const w = &aw.writer;
+        const req = switch (try mcp.parse(a, text)) {
+            .ok => |r| r,
+            .bad => |b| {
+                try mcp.writeError(w, b.id, b.code, b.msg);
+                return aw.written();
+            },
+        };
+        if (req.id == null) return null;
+        const cat = &acc.gen.cat;
+        if (std.mem.eql(u8, req.method, "initialize")) {
+            const asked: ?[]const u8 = if (req.params) |p| if (p == .object) if (p.object.get("protocolVersion")) |v| if (v == .string) v.string else null else null else null else null;
+            try mcp.writeInitialize(w, req.id, mcp.negotiate(asked), build_options.version);
+        } else if (std.mem.eql(u8, req.method, "ping")) {
+            try mcp.writeResultHead(w, req.id);
+            try w.writeAll("{}}");
+        } else if (std.mem.eql(u8, req.method, "tools/list")) {
+            try mcp.writeResultHead(w, req.id);
+            try w.writeAll("{\"tools\":[");
+            var n: usize = 0;
+            for (cat.endpoints) |*ep| {
+                if (!mcp.offered(ep) or !grantedTo(grants, ep.name)) continue;
+                if (n > 0) try w.writeByte(',');
+                try mcp.writeTool(w, a, ep);
+                n += 1;
+            }
+            try w.writeAll("]}}");
+        } else if (std.mem.eql(u8, req.method, "tools/call")) {
+            const p = req.params orelse {
+                try mcp.writeError(w, req.id, mcp.invalid_params, "tools/call takes `name` and `arguments`");
+                return aw.written();
+            };
+            const name = if (p == .object) if (p.object.get("name")) |v| if (v == .string) v.string else null else null else null;
+            const i = if (name) |nm| try mcp.findTool(a, cat, nm) else null;
+            if (i == null or !grantedTo(grants, cat.endpoints[i.?].name)) {
+                const asked: []const u8 = name orelse "";
+                try mcp.writeError(w, req.id, mcp.invalid_params, try std.fmt.allocPrint(a, "no tool `{s}`; tools/list lists them", .{asked[0..@min(asked.len, 128)]}));
+                return aw.written();
+            }
+            acc.index = i;
+            var given: std.ArrayList(params.Given) = .empty;
+            if (p.object.get("arguments")) |args| {
+                if (args != .object) {
+                    try mcp.writeError(w, req.id, mcp.invalid_params, "`arguments` is an object of param: value");
+                    return aw.written();
+                }
+                var it = args.object.iterator();
+                while (it.next()) |e| try given.append(a, .{ .name = e.key_ptr.*, .value = .{ .json = e.value_ptr.* } });
+            }
+            switch (try self.execute(a, i.?, given.items, .json, null, id, acc)) {
+                .answer => |r| try mcp.writeToolResult(w, req.id, try answerJson(a, id, r.answer, r.t0), false),
+                .failure => |f| try mcp.writeToolResult(w, req.id, try errorJson(a, id, f.status, f.code, f.msg), true),
+                .gone => return null,
+            }
+        } else {
+            try mcp.writeError(w, req.id, mcp.method_not_found, try std.fmt.allocPrint(a, "vent does not answer `{s}`; it offers tools", .{req.method[0..@min(req.method.len, 64)]}));
+        }
+        return aw.written();
     }
 
     fn fail(self: *App, a: std.mem.Allocator, ex: *server.Exchange, id: *const trace.Id, status: u16, code: []const u8, msg: []const u8) void {
@@ -670,6 +814,13 @@ pub const App = struct {
         l.done();
     }
 };
+
+/// Whether `grants` cover endpoint `name`; null grants cover every one.
+fn grantedTo(grants: ?[]const []const u8, name: []const u8) bool {
+    const gs = grants orelse return true;
+    for (gs) |g| if (auth.glob(g, name)) return true;
+    return false;
+}
 
 /// The method as OpenTelemetry names it: one HTTP defines, else `_OTHER`.
 fn otelMethod(m: request.Method) []const u8 {

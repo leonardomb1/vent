@@ -56,6 +56,8 @@ pub const Endpoint = struct {
     route: route.Route = .{},
     /// Whether its name holds a `[param]` segment.
     template: bool = false,
+    /// The file's opening comment, its lines joined: what it answers.
+    doc: ?[]const u8 = null,
 
     pub fn param(self: *const Endpoint, name: []const u8) ?*const Param {
         for (self.params) |*p| if (std.mem.eql(u8, p.name, name)) return p;
@@ -184,6 +186,10 @@ pub const Catalog = struct {
             first = false;
             try w.writeAll("{\"name\":");
             try json.string(w, ep.name);
+            if (ep.doc) |d| {
+                try w.writeAll(",\"doc\":");
+                try json.string(w, d);
+            }
             if (ep.route.method) |m| try w.print(",\"methods\":[\"{s}\"]", .{@tagName(m)}) else try w.writeAll(",\"methods\":[\"GET\",\"POST\"]");
             try w.writeAll(",\"returns\":[");
             for (ep.route.returns(), 0..) |f, j| {
@@ -428,7 +434,25 @@ fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, f: File, problems: *st
         .hash = f.hash,
         .route = rt,
         .template = template,
+        .doc = try leadingComment(a, text),
     };
+}
+
+/// The `--` comment lines a file opens with, before its first other line, joined
+/// by spaces; its `-- @http` line is not part of it. Null when there are none.
+pub fn leadingComment(a: std.mem.Allocator, text: []const u8) !?[]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, if (std.mem.startsWith(u8, text, "\xEF\xBB\xBF")) text[3..] else text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (!std.mem.startsWith(u8, line, "--")) break;
+        const body = std.mem.trim(u8, line[2..], " \t");
+        if (std.mem.startsWith(u8, body, "@")) continue;
+        if (body.len == 0) continue;
+        if (out.items.len > 0) try out.append(a, ' ');
+        try out.appendSlice(a, body);
+    }
+    return if (out.items.len == 0) null else out.items;
 }
 
 /// Why a file whose body is rows cannot take them: it must declare `PARAM body
@@ -610,4 +634,13 @@ test "catalog.match: the exact name, else the template literal first from the le
     try std.testing.expect(sameShape("a/[x]/b", "a/[y]/b"));
     try std.testing.expect(!sameShape("a/[x]/b", "a/[y]/c"));
     try std.testing.expect(!sameShape("a/[x]", "a/[x]/b"));
+}
+
+test "catalog.leadingComment: the comment a file opens with, past its header" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    try std.testing.expectEqualStrings("Revenue by ship mode. Decimals as text.", (try leadingComment(a, "-- @http GET\n-- Revenue by ship mode.\n--\n-- Decimals as text.\nPARAM x INT;\n-- not this")).?);
+    try std.testing.expect(try leadingComment(a, "SELECT 1;\n-- later") == null);
+    try std.testing.expect(try leadingComment(a, "-- @http POST\nSELECT 1;") == null);
 }

@@ -58,6 +58,7 @@ it would serve. `vent help` lists every option.
 | `<METHOD> /v1/q/<name>` | runs a file whose first line is `-- @http <METHOD>` ([Methods and answers](#methods-and-answers)) |
 | `GET /v1/q` | every endpoint, its methods, answer types, params, their types, defaults and doc comments |
 | `GET /healthz` | `{"ok":true}` |
+| `POST /mcp` | the endpoints as MCP tools ([MCP](#mcp)) |
 
 A run answers `{"rows":[...],"stats":{...},"trace_id":"..."}`. The rows are
 basalt's own JSON (decimals as strings, so no digit is lost). An error answers
@@ -188,6 +189,45 @@ The script's author wrote that text, so it may reach the caller. basalt
 (newer than 0.17.4) marks the error of a fired `THROW` as one, so no other
 message, whatever it reads, is ever shown; any other `THROW` is a 500 with its
 words in the log, as before.
+
+## MCP
+
+vent is also a [Model Context Protocol](https://modelcontextprotocol.io) server,
+so an AI assistant can call the endpoints as tools: each endpoint is a tool, its
+arguments the endpoint's params (typed, required ones marked, each PARAM's
+comment as its description) and its description the file's opening comment.
+A tool answers vent's JSON answer, as text and as structured content; a call
+that fails answers `isError` with vent's error, which says what to change.
+
+```sql
+-- finance/revenue.sql
+-- Revenue and order lines by ship mode for shipments between two dates.
+-- First ship date counted.
+PARAM desde DATE;
+...
+```
+
+is the tool `finance.revenue` (`/` becomes `.`, a path param `[id]` becomes
+`by_id`), described as "Revenue and order lines by ship mode for shipments
+between two dates."
+
+- **Over HTTP:** `vent http` answers MCP at `POST /mcp` (Streamable HTTP, each
+  reply a JSON body; a GET is 405, as vent sends no stream of its own). A
+  client authenticates as for the API, with `Authorization: Bearer <key>`, and
+  sees and calls only the tools its grants cover.
+- **Over stdio:** `vent mcp <folder>` serves the same tools on stdin and stdout,
+  one message a line, for an assistant on the same machine. It takes the run
+  options of `vent http` (`--basalt`, `--kernels`, `--timeout`, `--cache-ttl`,
+  `--scan-cache`, ...), not the network ones; the log goes to stderr.
+
+```json
+{"mcpServers": {"vent": {"command": "vent", "args": ["mcp", "/srv/queries"]}}}
+```
+
+vent keeps no session: `initialize` is answered, but `tools/list` and
+`tools/call` work without it, as the protocol's 2025-03-26 to 2026-07-28
+versions allow. An endpoint whose body is rows (`body=csv,...`) is no tool, as
+an assistant has no file to send.
 
 ## Writing endpoints
 

@@ -1605,3 +1605,100 @@ test "e2e: -- @http path params: a template whose param the file lacks, or two t
     }
     try std.testing.expect(lacks and same);
 }
+
+/// One MCP message POSTed to /mcp, with the key when given.
+fn mcpPost(h: *Harness, a: std.mem.Allocator, key: ?[]const u8, body: []const u8) !Reply {
+    const auth_line = if (key) |k| try std.fmt.allocPrint(a, "Authorization: Bearer {s}\r\n", .{k}) else "";
+    return h.call(a, "POST", "/mcp", try std.fmt.allocPrint(a, "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{s}", .{auth_line}), body);
+}
+
+test "e2e: MCP over HTTP: initialize, the tools a key may see and call, answers and errors as vent gives them" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const ops = vent.auth.newKey();
+    const fin = vent.auth.newKey();
+    const text = try std.fmt.allocPrint(a, "ops {s} *\nfin {s} finance/*\n", .{ vent.auth.hashHex(&ops), vent.auth.hashHex(&fin) });
+    var why = vent.auth.Refusal{};
+    var keys = vent.auth.Keys{ .arena = .init(std.testing.allocator), .callers = &.{} };
+    defer keys.deinit();
+    keys.callers = try vent.auth.parse(keys.arena.allocator(), text, "keys.txt", &why);
+    const h = try Harness.start(std.testing.allocator, .{ .keys = &keys });
+    defer h.stop();
+
+    const anon = try mcpPost(h, a, null, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
+    try std.testing.expectEqual(@as(u16, 401), anon.status);
+    try std.testing.expect(anon.hasLine("WWW-Authenticate: Bearer realm=\"vent\""));
+    const get = try h.call(a, "GET", "/mcp", try std.fmt.allocPrint(a, "Authorization: Bearer {s}\r\n", .{&ops}), "");
+    try std.testing.expectEqual(@as(u16, 405), get.status);
+    try std.testing.expect(get.hasLine("Allow: POST"));
+
+    const init = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}");
+    try std.testing.expectEqual(@as(u16, 200), init.status);
+    const iv = try std.json.parseFromSliceLeaky(std.json.Value, a, init.body, .{});
+    try std.testing.expectEqualStrings("2025-06-18", iv.object.get("result").?.object.get("protocolVersion").?.string);
+    const note = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}");
+    try std.testing.expectEqual(@as(u16, 202), note.status);
+    try std.testing.expectEqualStrings("", note.body);
+
+    const fin_list = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
+    const fl = try std.json.parseFromSliceLeaky(std.json.Value, a, fin_list.body, .{});
+    const tools = fl.object.get("result").?.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), tools.len);
+    try std.testing.expectEqualStrings("finance.revenue", tools[0].object.get("name").?.string);
+    const req = tools[0].object.get("inputSchema").?.object.get("required").?.array.items;
+    try std.testing.expectEqualStrings("desde", req[0].string);
+    const ops_list = try mcpPost(h, a, &ops, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
+    const ol = try std.json.parseFromSliceLeaky(std.json.Value, a, ops_list.body, .{});
+    try std.testing.expect(ol.object.get("result").?.object.get("tools").?.array.items.len > 1);
+
+    const call = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"finance.revenue\",\"arguments\":{\"desde\":\"1995-06-01\",\"ate\":\"1995-06-30\"}}}");
+    try std.testing.expectEqual(@as(u16, 200), call.status);
+    const cv = try std.json.parseFromSliceLeaky(std.json.Value, a, call.body, .{});
+    const res = cv.object.get("result").?.object;
+    try std.testing.expect(!res.get("isError").?.bool);
+    const rows = res.get("structuredContent").?.object.get("rows").?.array.items;
+    try std.testing.expectEqualStrings("200.00", rows[0].object.get("revenue").?.string);
+    try std.testing.expect(std.mem.indexOf(u8, res.get("content").?.array.items[0].object.get("text").?.string, "\"l_shipmode\":\"AIR\"") != null);
+
+    const missing = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"finance.revenue\",\"arguments\":{}}}");
+    const mv = try std.json.parseFromSliceLeaky(std.json.Value, a, missing.body, .{});
+    try std.testing.expect(mv.object.get("result").?.object.get("isError").?.bool);
+    try std.testing.expectEqualStrings("bad_param", mv.object.get("result").?.object.get("structuredContent").?.object.get("error").?.object.get("code").?.string);
+
+    const denied = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"hello\",\"arguments\":{}}}");
+    const dv = try std.json.parseFromSliceLeaky(std.json.Value, a, denied.body, .{});
+    try std.testing.expectEqual(@as(i64, -32602), dv.object.get("error").?.object.get("code").?.integer);
+    const unknown = try mcpPost(h, a, &ops, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"resources/list\"}");
+    const uv = try std.json.parseFromSliceLeaky(std.json.Value, a, unknown.body, .{});
+    try std.testing.expectEqual(@as(i64, -32601), uv.object.get("error").?.object.get("code").?.integer);
+    const badver = try h.call(a, "POST", "/mcp", try std.fmt.allocPrint(a, "Content-Type: application/json\r\nAuthorization: Bearer {s}\r\nMCP-Protocol-Version: 1999-01-01\r\n", .{&ops}), "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}");
+    try std.testing.expectEqual(@as(u16, 400), badver.status);
+}
+
+test "e2e: MCP over stdio: one message a line, replies on their own lines, notifications unanswered" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const h = try Harness.start(std.testing.allocator, .{});
+    defer h.stop();
+    const input =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n" ++
+        "\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"tools/call\",\"params\":{\"name\":\"hello\",\"arguments\":{}}}\n" ++
+        "not json\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}";
+    var in: std.Io.Reader = .fixed(input);
+    var out = std.Io.Writer.Allocating.init(a);
+    try vent.cli.serveMcp(std.testing.allocator, &h.app, &in, &out.writer, &h.log);
+    var lines = std.mem.splitScalar(u8, std.mem.trimRight(u8, out.written(), "\n"), '\n');
+    var got: std.ArrayList(std.json.Value) = .empty;
+    while (lines.next()) |l| try got.append(a, try std.json.parseFromSliceLeaky(std.json.Value, a, l, .{}));
+    try std.testing.expectEqual(@as(usize, 4), got.items.len);
+    try std.testing.expectEqualStrings(vent.mcp.versions[0], got.items[0].object.get("result").?.object.get("protocolVersion").?.string);
+    try std.testing.expectEqualStrings("x", got.items[1].object.get("id").?.string);
+    try std.testing.expect(!got.items[1].object.get("result").?.object.get("isError").?.bool);
+    try std.testing.expectEqual(@as(i64, -32700), got.items[2].object.get("error").?.object.get("code").?.integer);
+    try std.testing.expectEqual(@as(i64, 9), got.items[3].object.get("id").?.integer);
+}

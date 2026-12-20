@@ -26,6 +26,7 @@
 
 const std = @import("std");
 const clock = @import("../base/clock.zig");
+const trace = @import("../base/trace.zig");
 const build_options = @import("build_options");
 const args_mod = @import("args.zig");
 const catalog = @import("../serve/catalog.zig");
@@ -50,6 +51,9 @@ const usage =
     \\
     \\  vent http <folder> [options]    serve every .sql file under <folder> as a
     \\                                  JSON HTTP API
+    \\  vent mcp <folder> [options]     serve the same endpoints as MCP tools over
+    \\                                  stdin and stdout, for a local AI assistant
+    \\                                  (`vent http` serves them at POST /mcp too)
     \\  vent cdc <folder> [options]     run every .sql file under <folder> as a feed,
     \\                                  on the schedule its `-- @cdc` line gives
     \\  vent cdc status|run|pause|resume|reload [<feed>] [--admin ADDR] [--json]
@@ -93,6 +97,7 @@ pub fn run(gpa: std.mem.Allocator) !u8 {
     const cmd = argv[1];
     const rest: []const []const u8 = @ptrCast(argv[2..]);
     if (std.mem.eql(u8, cmd, "http")) return httpCmd(gpa, rest, err);
+    if (std.mem.eql(u8, cmd, "mcp")) return mcpCmd(gpa, rest, err);
     if (std.mem.eql(u8, cmd, "cdc")) return cdc_cmd.run(gpa, rest, out, err);
     if (std.mem.eql(u8, cmd, "check")) return check(gpa, rest, out, err);
     if (std.mem.eql(u8, cmd, "key")) return key_cmd.run(gpa, rest, out, err);
@@ -137,6 +142,147 @@ fn bodyFolder(gpa: std.mem.Allocator, parent: ?[]const u8) ![]u8 {
     errdefer gpa.free(path);
     try std.posix.mkdir(path, 0o700);
     return path;
+}
+
+/// `vent mcp <folder>`: the folder's endpoints as MCP tools, one JSON-RPC
+/// message a line on stdin, each reply a line on stdout, until stdin closes.
+/// The client that started vent is the only caller, so there are no keys, and
+/// the options of a network server are refused; the log goes to stderr (or
+/// --log-file), never to stdout, which carries the protocol alone.
+fn mcpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) !u8 {
+    var opts = args_mod.Http{};
+    (try args_mod.parseHttp(rest, &opts, err)) orelse return 2;
+    const dir = opts.dir orelse {
+        try err.writeAll("error: `vent mcp` takes the folder of SQL files to serve; see `vent help`\n");
+        return 2;
+    };
+    const network = [_]struct { bool, []const u8 }{
+        .{ opts.keys != null, "--keys" },
+        .{ opts.tls_cert != null or opts.tls_key != null, "--tls-cert/--tls-key" },
+        .{ opts.metrics_listen != null, "--metrics-listen" },
+        .{ opts.otlp_endpoint != null, "--otlp-endpoint" },
+        .{ opts.public, "--public" },
+        .{ !std.mem.eql(u8, opts.listen, (args_mod.Http{}).listen), "--listen" },
+    };
+    for (network) |n| if (n[0]) {
+        try err.print("error: {s} is an option of `vent http`; `vent mcp` answers only the client that started it, on stdin and stdout\n", .{n[1]});
+        return 2;
+    };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const basalt = try findBasalt(arena.allocator(), opts.basalt, err) orelse return 2;
+    if (opts.scan_cache) |b| {
+        if (!try takesScanCache(gpa, basalt, b)) {
+            try err.print("error: --scan-cache: `{s}` does not take it (basalt 0.17.2 and newer do); upgrade basalt or drop --scan-cache\n", .{basalt});
+            return 2;
+        }
+    }
+    var lg = log.Log{ .min = opts.log_level };
+    if (try openLog(arena.allocator(), &lg, opts.log_file, opts.log_max_size, opts.log_keep, err)) |code| return code;
+    defer lg.close();
+    var cat = catalog.load(gpa, dir, basalt) catch |e| {
+        try err.print("error: cannot read the folder `{s}`: {s}\n", .{ dir, @errorName(e) });
+        return 1;
+    };
+    var cat_ours = true;
+    defer if (cat_ours) cat.deinit();
+    logProblems(gpa, &lg, cat.problems);
+    if (cat.fatal()) {
+        try err.writeAll("error: the folder has files basalt refuses (above); fix them, or move them under a `_` folder\n");
+        return 1;
+    }
+    const cpus = std.Thread.getCpuCount() catch 4;
+    const max_total = opts.kernels orelse @min(cpus, 4);
+    var pools = pool.Pools.init(gpa, .{
+        .max_total = max_total,
+        .per_endpoint = @min(opts.per_query orelse max_total, max_total),
+        .idle_ms = opts.kernel_idle_ms,
+        .isolation = opts.isolation,
+        .basalt = basalt,
+        .threads = opts.kernel_threads,
+        .scan_cache = if (opts.scan_cache) |b| @as(u64, b) else null,
+    });
+    defer pools.deinit();
+    var resp_cache = cache.Cache.init(gpa, opts.cache_ttl_ms, opts.cache_size);
+    defer resp_cache.deinit();
+    var params_key: [32]u8 = undefined;
+    std.crypto.random.bytes(&params_key);
+    defer std.crypto.secureZero(u8, &params_key);
+    var mets = metrics.Metrics.init(gpa);
+    defer mets.deinit();
+    mets.pools = &pools;
+    cat_ours = false;
+    var lv = try live.Live.init(gpa, &pools, &mets, cat);
+    defer lv.deinit();
+    var app = handler.App{
+        .gpa = gpa,
+        .live = &lv,
+        .pools = &pools,
+        .cache = if (opts.cache_ttl_ms > 0) &resp_cache else null,
+        .cfg = .{ .max_rows = opts.max_rows, .timeout_ms = opts.timeout_ms, .queue_timeout_ms = opts.queue_timeout_ms, .max_response = opts.max_response },
+        .log = &lg,
+        .params_key = &params_key,
+        .metrics = &mets,
+    };
+    {
+        var l = lg.line(gpa, .info);
+        _ = l.str("msg", "serving MCP on stdin and stdout").str("folder", lv.cur.cat.root).int("endpoints", lv.cur.cat.endpoints.len).int("kernels", max_total);
+        l.done();
+    }
+    var in_buf: [64 << 10]u8 = undefined;
+    var in = std.fs.File.stdin().readerStreaming(&in_buf);
+    var out_buf: [64 << 10]u8 = undefined;
+    var out = std.fs.File.stdout().writerStreaming(&out_buf);
+    try serveMcp(gpa, &app, &in.interface, &out.interface, &lg);
+    return 0;
+}
+
+/// Answers each line of `in` as one MCP message until `in` ends, each reply a
+/// line of `out`, flushed at once; a line too long for the buffer is answered
+/// with a parse error and skipped.
+pub fn serveMcp(gpa: std.mem.Allocator, app: *handler.App, in: *std.Io.Reader, out: *std.Io.Writer, lg: *log.Log) !void {
+    while (true) {
+        const line = in.takeDelimiterInclusive('\n') catch |e| switch (e) {
+            error.EndOfStream => {
+                const tail = in.buffered();
+                if (tail.len == 0) return;
+                in.toss(tail.len);
+                try answerMcp(gpa, app, tail, out, lg);
+                return;
+            },
+            error.StreamTooLong => {
+                _ = in.discardDelimiterInclusive('\n') catch return;
+                try out.writeAll("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"the message is longer than vent reads\"}}\n");
+                try out.flush();
+                continue;
+            },
+            else => return e,
+        };
+        try answerMcp(gpa, app, line, out, lg);
+    }
+}
+
+fn answerMcp(gpa: std.mem.Allocator, app: *handler.App, raw: []const u8, out: *std.Io.Writer, lg: *log.Log) !void {
+    const line = std.mem.trim(u8, raw, " \t\r\n");
+    if (line.len == 0) return;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const t0 = clock.ms();
+    const id = trace.new();
+    const g = app.live.hold();
+    defer app.live.drop(g);
+    var acc = handler.Access{ .gen = g };
+    const reply = try app.mcpMessage(arena.allocator(), line, null, &id, &acc);
+    if (reply) |r| {
+        try out.writeAll(r);
+        try out.writeByte('\n');
+        try out.flush();
+    }
+    if (acc.endpoint.len > 0) {
+        var l = lg.line(gpa, .info);
+        _ = l.str("msg", "mcp tool call").str("trace_id", &id).str("endpoint", acc.endpoint).int("rows", acc.rows).flag("cached", acc.cached).int("ms", @intCast(@max(clock.ms() - t0, 0)));
+        l.done();
+    }
 }
 
 fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer) !u8 {
