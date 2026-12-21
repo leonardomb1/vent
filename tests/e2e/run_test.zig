@@ -320,7 +320,7 @@ test "e2e: failures are answered without the kernel's text, and the kernel serve
     const f = try h.get(a, "/v1/q/fails");
     try std.testing.expectEqual(@as(u16, 500), f.status);
     try std.testing.expectEqualStrings("query_failed", try f.code(a));
-    try std.testing.expect(std.mem.indexOf(u8, f.body, "abc") == null);
+    try std.testing.expect(std.mem.indexOf(u8, f.body, "kernel-only") == null);
     const two = try h.get(a, "/v1/q/two");
     try std.testing.expectEqualStrings("endpoint_shape", try two.code(a));
     const slow = try h.get(a, "/v1/q/slow");
@@ -906,6 +906,7 @@ test "e2e: /metrics counts requests by endpoint and code, latency, caches and ke
     try std.testing.expectEqual(@as(u16, 401), (try h.get(a, "/v1/q/hello")).status);
     try std.testing.expectEqual(@as(u16, 400), (try withAuth(h, a, "/v1/q/finance/revenue?desde=nope", &ops)).status);
     try std.testing.expectEqual(@as(u16, 200), (try withAuth(h, a, "/v1/q/finance/revenue?desde=1995-01-01", &ops)).status);
+    try std.testing.expectEqual(@as(u16, 200), (try withAuth(h, a, "/v1/q/slow?upto=100000000", &ops)).status);
 
     const m = try scrape(h, a);
     try std.testing.expect(has(m, "vent_requests_total{endpoint=\"hello\",code=\"200\"} 3"));
@@ -920,8 +921,8 @@ test "e2e: /metrics counts requests by endpoint and code, latency, caches and ke
     try std.testing.expect(has(m, "vent_kernels_started_total{endpoint=\"hello\"} 1"));
     try std.testing.expect(has(m, "vent_kernels_limit 4"));
     try std.testing.expect(std.mem.indexOf(u8, m, "\nvent_result_bytes_total{endpoint=\"hello\"} ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, m, "\nvent_kernel_cpu_seconds_total{endpoint=\"finance/revenue\"} ") != null);
-    try std.testing.expect(has(m, "vent_connections_accepted_total 6"));
+    try std.testing.expect(std.mem.indexOf(u8, m, "\nvent_kernel_cpu_seconds_total{endpoint=\"slow\"} ") != null);
+    try std.testing.expect(has(m, "vent_connections_accepted_total 7"));
     try std.testing.expect(std.mem.indexOf(u8, m, "vent_kernels_resident_memory_bytes 0\n") == null);
     try std.testing.expect(std.mem.indexOf(u8, m, "1995") == null);
     try std.testing.expect(std.mem.indexOf(u8, m, "ops") == null);
