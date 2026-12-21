@@ -93,7 +93,14 @@ pub fn instructions(tools: Tools) []const u8 {
 const Found = struct {
     name: []const u8,
     doc: ?[]const u8,
-    score: u32,
+    /// Its params' or columns' names.
+    fields: []const u8,
+    score: u32 = 0,
+
+    /// What holding `stem` is worth: most in the name, then the doc, then a field.
+    fn worth(self: Found, stem: []const u8) u32 {
+        return @as(u32, 3) * @intFromBool(startsWord(self.name, stem)) + @as(u32, 2) * @intFromBool(startsWord(self.doc orelse "", stem)) + @intFromBool(startsWord(self.fields, stem));
+    }
 
     fn better(_: void, x: Found, y: Found) bool {
         return x.score > y.score;
@@ -102,6 +109,7 @@ const Found = struct {
 
 /// What `find` answers: with no words every name, else the endpoints and tables
 /// the words match, each with its doc, those far below the best match left out.
+/// A word few of them hold counts for more: in `euro exchange rate`, `euro` does.
 /// It says how a table is read, as a client may show an agent only the tools new
 /// to it.
 pub fn writeFind(w: *std.Io.Writer, a: std.mem.Allocator, v: View, words: []const u8) !void {
@@ -109,27 +117,47 @@ pub fn writeFind(w: *std.Io.Writer, a: std.mem.Allocator, v: View, words: []cons
     var eps: std.ArrayList(Found) = .empty;
     for (v.cat.endpoints) |*ep| {
         if (!v.shows(ep)) continue;
-        var s = score(stems, ep.name, 3) + score(stems, ep.doc orelse "", 2);
-        for (ep.params) |p| s += score(stems, p.name, 1);
-        try eps.append(a, .{ .name = ep.name, .doc = ep.doc, .score = s });
+        var names = std.Io.Writer.Allocating.init(a);
+        for (ep.params) |p| try names.writer.print("{s} ", .{p.name});
+        try eps.append(a, .{ .name = ep.name, .doc = ep.doc, .fields = names.written() });
     }
     var tables: std.ArrayList(Found) = .empty;
-    for (v.tables) |t|
-        try tables.append(a, .{ .name = t.name, .doc = t.doc, .score = score(stems, t.name, 3) + score(stems, t.doc orelse "", 2) + score(stems, t.columns orelse "", 1) });
-    var best: u32 = 0;
-    for (eps.items) |f| best = @max(best, f.score);
-    for (tables.items) |f| best = @max(best, f.score);
-    const least: ?u32 = if (stems.len == 0) null else @max(1, (best + 1) / 2);
+    for (v.tables) |t| try tables.append(a, .{ .name = t.name, .doc = t.doc, .fields = t.columns orelse "" });
+    const all = eps.items.len + tables.items.len;
+    for (stems) |s| {
+        var with: usize = 0;
+        for ([_][]Found{ eps.items, tables.items }) |list| for (list) |f| {
+            with += @intFromBool(f.worth(s) > 0);
+        };
+        if (with == 0) continue;
+        const rarity: u32 = 1 + std.math.log2_int(usize, all / with);
+        for ([_][]Found{ eps.items, tables.items }) |list| for (list) |*f| {
+            f.score += rarity * f.worth(s);
+        };
+    }
+    const best = @max(top(eps.items), top(tables.items));
     try w.writeAll("{\"endpoints\":");
-    var hits = try writeFound(w, eps.items, least);
+    var hits = try writeFound(w, eps.items, if (stems.len == 0) null else cutoff(eps.items, best));
     if (v.tables.len > 0) {
         try w.writeAll(",\"tables\":");
-        const n = try writeFound(w, tables.items, least);
+        const n = try writeFound(w, tables.items, if (stems.len == 0) null else cutoff(tables.items, best));
         if (n > 0) try w.writeAll(",\"note\":\"`run` runs an endpoint; query a table with the tool `sql`\"");
         hits += n;
     }
     if (hits == 0) try w.writeAll(",\"note\":\"nothing matches; `find` without words lists every name\"");
     try w.writeByte('}');
+}
+
+fn top(all: []const Found) u32 {
+    var n: u32 = 0;
+    for (all) |f| n = @max(n, f.score);
+    return n;
+}
+
+/// The least score answered of `all`: half its own best, as tables have shorter
+/// docs than endpoints and score lower, and a quarter of the best of both.
+fn cutoff(all: []const Found, best: u32) u32 {
+    return @max(1, (top(all) + 1) / 2, (best + 3) / 4);
 }
 
 /// Writes `all`'s names, or the matches scored `least` or more, best first, with
@@ -181,14 +209,6 @@ fn stemsOf(a: std.mem.Allocator, text: []const u8) ![]const []const u8 {
 
 fn wordByte(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c >= 0x80;
-}
-
-fn score(stems: []const []const u8, text: []const u8, weight: u32) u32 {
-    var n: u32 = 0;
-    for (stems) |s| if (startsWord(text, s)) {
-        n += weight;
-    };
-    return n;
 }
 
 /// Whether a word of `text` starts with `stem`, case ignored: `rate` is in
@@ -450,7 +470,7 @@ test "agent.writeFind: words match names, docs and columns, best first, plurals 
     const v = View{ .cat = &cat, .grants = null, .tables = &tables };
     var aw = std.Io.Writer.Allocating.init(a);
     try writeFind(&aw.writer, a, v, "FUND quote");
-    try std.testing.expectEqualStrings("{\"endpoints\":[{\"name\":\"funds/[cnpj]/quotes\",\"doc\":\"A fund's daily quotes.\"},{\"name\":\"funds/top\",\"doc\":\"The largest funds.\"}],\"tables\":[{\"name\":\"fund_quotes\",\"doc\":\"Quotes.\"}],\"note\":\"`run` runs an endpoint; query a table with the tool `sql`\"}", aw.written());
+    try std.testing.expectEqualStrings("{\"endpoints\":[{\"name\":\"funds/[cnpj]/quotes\",\"doc\":\"A fund's daily quotes.\"}],\"tables\":[{\"name\":\"fund_quotes\",\"doc\":\"Quotes.\"}],\"note\":\"`run` runs an endpoint; query a table with the tool `sql`\"}", aw.written());
     aw.clearRetainingCapacity();
     try writeFind(&aw.writer, a, v, "company");
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "companies/search") != null);
