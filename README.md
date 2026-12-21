@@ -8,9 +8,17 @@ it: it runs `basalt kernel` processes, checks every file and every request befor
 a kernel sees it, and reports on them. One static binary, no dependencies, written
 in Zig.
 
-Clients never send SQL. The operator writes the SQL files; clients call them by
-name and pass their `PARAM`s. vent speaks HTTPS itself, TLS 1.3 with hybrid
+The operator writes the SQL files; clients call them by name and pass their
+`PARAM`s. Clients send SQL of their own only where the operator allows it, over
+the tables `--sql-prelude` names and in sandboxed kernels. vent speaks HTTPS itself, TLS 1.3 with hybrid
 post-quantum key exchange first.
+
+## Install
+
+Each [release](https://github.com/leonardomb1/vent/releases) has static Linux
+binaries with their sha256: `vent-x86_64-linux` (AVX2), `-baseline` (any x86-64),
+`-avx512`, and `vent-aarch64-linux`. vent runs `basalt` from the PATH, or from
+`--basalt PATH`; it is tested with basalt v0.19.1.
 
 ## Quick start
 
