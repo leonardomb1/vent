@@ -29,6 +29,8 @@ runs:
     # Tarball naming is arch-first since 0.14.1: zig-<arch>-<os>-<version>. Each
     # tarball is checked against the sha256 ziglang.org/download/index.json lists
     # for it, so a version without its sums here fails rather than runs unchecked.
+    # The mirrors come first (ziglang.org/download/community-mirrors.txt): the site
+    # itself is often too slow for CI.
     - name: Install Zig
       if: steps.zig-cache.outputs.cache-hit != 'true'
       shell: bash
@@ -39,7 +41,10 @@ runs:
           *) echo "no sha256 for Zig ${{ inputs.version }} on ${{ steps.arch.outputs.zig }}: add it from ziglang.org/download/index.json" >&2; exit 1 ;;
         esac
         tarball="$RUNNER_TEMP/zig.tar.xz"
-        curl -fsSL -o "$tarball" "https://ziglang.org/download/${{ inputs.version }}/zig-${{ steps.arch.outputs.zig }}-linux-${{ inputs.version }}.tar.xz"
+        for url in https://zig.linus.dev/zig https://zig.squirl.dev "https://ziglang.org/download/${{ inputs.version }}"; do
+          curl -fsSL --connect-timeout 10 --max-time 300 -o "$tarball" "$url/zig-${{ steps.arch.outputs.zig }}-linux-${{ inputs.version }}.tar.xz" || continue
+          echo "$sum  $tarball" | sha256sum -c - && break
+        done
         echo "$sum  $tarball" | sha256sum -c -
         mkdir -p ~/.zig
         tar -xJf "$tarball" -C ~/.zig --strip-components=1

@@ -8,7 +8,7 @@
 # the build machine for the image's platform with the flags of basalt's release
 # assets: x86_64_v3 (AVX2) on amd64, as basalt's default asset assumes, baseline
 # on arm64. basalt is its pinned release asset. Every download is checked against
-# the sha256 pinned here. The image is distroless static: no shell, the system
+# the sha256 pinned here, Zig's from a mirror first. The image is distroless static: no shell, the system
 # CAs vent's and basalt's TLS clients read, a non-root user, and basalt on the
 # PATH where vent looks for it.
 
@@ -28,7 +28,10 @@ RUN set -eu; \
       arm64) zarch=aarch64; zsum="$ZIG_SHA256_arm64" ;; \
       *) echo "no pinned Zig for a $BUILDARCH build machine" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/$ZIG_VERSION/zig-$zarch-linux-$ZIG_VERSION.tar.xz"; \
+    for url in https://zig.linus.dev/zig https://zig.squirl.dev "https://ziglang.org/download/$ZIG_VERSION"; do \
+      curl -fsSL --connect-timeout 10 --max-time 300 -o /tmp/zig.tar.xz "$url/zig-$zarch-linux-$ZIG_VERSION.tar.xz" || continue; \
+      echo "$zsum  /tmp/zig.tar.xz" | sha256sum -c - && break; \
+    done; \
     echo "$zsum  /tmp/zig.tar.xz" | sha256sum -c -; \
     mkdir /zig; tar -xJf /tmp/zig.tar.xz -C /zig --strip-components=1; rm /tmp/zig.tar.xz
 RUN set -eu; mkdir -p /out; \
