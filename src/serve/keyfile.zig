@@ -50,15 +50,29 @@ pub const File = struct {
     }
 };
 
+/// The symlinks a keys file may be behind, as many as Linux follows.
+const max_links = 40;
+
+/// Where `path` points, its symlinks read by name. realpath asks for the open
+/// file's own path, which is `<path> (deleted)` once another change has renamed
+/// a new file over it, and that would be written instead.
+fn target(a: std.mem.Allocator, path: []const u8, why: *Refusal) ![]const u8 {
+    var at = path;
+    for (0..max_links) |hop| {
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const to = std.fs.cwd().readLink(at, &buf) catch |e| switch (e) {
+            error.NotLink => return at,
+            error.FileNotFound => if (hop == 0) return at else return refuse(why, "`{s}` is a symlink to a file that does not exist; create it, or point --keys at it", .{path}),
+            else => return refuse(why, "cannot resolve `{s}`: {s}", .{ path, @errorName(e) }),
+        };
+        at = if (std.fs.path.isAbsolute(to)) try a.dupe(u8, to) else try std.fs.path.join(a, &.{ std.fs.path.dirname(at) orelse ".", to });
+    }
+    return refuse(why, "cannot resolve `{s}`: too many symlinks", .{path});
+}
+
 /// Opens and locks the keys file at `path`, which need not exist yet.
 pub fn open(a: std.mem.Allocator, path: []const u8, why: *Refusal) !File {
-    const real = std.fs.cwd().realpathAlloc(a, path) catch |e| switch (e) {
-        error.FileNotFound => if (std.posix.fstatat(std.fs.cwd().fd, path, std.posix.AT.SYMLINK_NOFOLLOW)) |_|
-            return refuse(why, "`{s}` is a symlink to a file that does not exist; create it, or point --keys at it", .{path})
-        else |_|
-            path,
-        else => return refuse(why, "cannot resolve `{s}`: {s}", .{ path, @errorName(e) }),
-    };
+    const real = try target(a, path, why);
     var dir = std.fs.cwd().openDir(std.fs.path.dirname(real) orelse ".", .{ .iterate = true }) catch |e|
         return refuse(why, "cannot open the directory of `{s}`: {s}", .{ path, @errorName(e) });
     errdefer dir.close();
@@ -212,4 +226,32 @@ test "keyfile: an owner that cannot be kept is refused, not dropped" {
     defer f.close();
     try keepOwner(f, .{ std.os.linux.geteuid(), std.os.linux.getegid() });
     try std.testing.expectError(error.OwnerNotKept, keepOwner(f, .{ 0, 0 }));
+}
+
+test "keyfile: a file replaced while it is being resolved keeps its name" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    (try tmp.dir.createFile("keys.txt", .{})).close();
+    const path = try std.fs.path.join(a, &.{ try tmp.dir.realpathAlloc(a, "."), "keys.txt" });
+    const Swap = struct {
+        fn run(dir: std.fs.Dir, done: *std.atomic.Value(bool)) void {
+            while (!done.load(.acquire)) {
+                (dir.createFile("next", .{}) catch return).close();
+                dir.rename("next", "keys.txt") catch return;
+            }
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    const t = try std.Thread.spawn(.{}, Swap.run, .{ tmp.dir, &done });
+    defer t.join();
+    defer done.store(true, .release);
+    var why = Refusal{};
+    for (0..20_000) |_| {
+        var f = try open(a, path, &why);
+        defer f.close();
+        try std.testing.expectEqualStrings("keys.txt", f.base);
+    }
 }
