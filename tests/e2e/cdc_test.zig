@@ -273,6 +273,18 @@ fn call(port: u16, a: std.mem.Allocator, method: []const u8, path: []const u8) !
     return .{ .status = try std.fmt.parseInt(u16, all[9..12], 10), .body = all[end + 4 ..] };
 }
 
+/// Asks for a run until the feed is not in the middle of one, which answers 409;
+/// any other answer, or the last after 10 seconds, is returned.
+fn runWhenIdle(port: u16, a: std.mem.Allocator, path: []const u8) !u16 {
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        const got = try call(port, a, "POST", path);
+        const running = got.status == 409 and std.mem.indexOf(u8, got.body, "running now") != null;
+        if (!running or tries == 1000) return got.status;
+        std.Thread.sleep(10 * std.time.ns_per_ms);
+    }
+}
+
 test "cdc e2e: the admin API shows the feeds, pauses, resumes, runs, lifts a halt and asks for a reload" {
     const r = try Rig.start(std.testing.allocator, &.{
         .{ "feeds/a.sql", "-- @cdc every=50ms\nLOAD INTO 'out/a.csv' REPLACE AS SELECT 1 AS x;" },
@@ -322,7 +334,7 @@ test "cdc e2e: the admin API shows the feeds, pauses, resumes, runs, lifts a hal
     try std.testing.expectEqual(@as(u16, 202), (try call(port, a, "POST", "/v1/feeds/slow/resume")).status);
     try r.waitRuns("slow", .timeout, 2, 10_000);
 
-    try std.testing.expectEqual(@as(u16, 202), (try call(port, a, "POST", "/v1/feeds/a/run")).status);
+    try std.testing.expectEqual(@as(u16, 202), try runWhenIdle(port, a, "/v1/feeds/a/run"));
     try std.testing.expectEqual(@as(u16, 202), (try call(port, a, "POST", "/v1/reload")).status);
     try std.testing.expect(reload.load(.acquire));
     try std.testing.expectEqual(@as(u16, 404), (try call(port, a, "POST", "/v1/feeds/nope/run")).status);
