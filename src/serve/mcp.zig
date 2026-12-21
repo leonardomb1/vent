@@ -180,6 +180,16 @@ pub fn writeTool(w: *std.Io.Writer, a: std.mem.Allocator, ep: *const catalog.End
     try w.print("],\"additionalProperties\":false}},\"annotations\":{{\"readOnlyHint\":{},\"destructiveHint\":{},\"idempotentHint\":{},\"openWorldHint\":false}}}}", .{ reads, destroys, reads });
 }
 
+/// The name of the tool that runs a caller's own SQL (`/v1/sql`).
+pub const sql_tool = "sql";
+
+/// The `sql` tool: `describe` is what it does and the tables it reads.
+pub fn writeSqlTool(w: *std.Io.Writer, describe: []const u8) !void {
+    try w.print("{{\"name\":\"{s}\",\"title\":\"SQL\",\"description\":", .{sql_tool});
+    try json.string(w, describe);
+    try w.writeAll(",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\",\"description\":\"One read-only query over the tables listed; values as $name.\"},\"params\":{\"type\":\"object\",\"description\":\"The values the query reads as $name: strings, numbers or bools.\",\"additionalProperties\":{\"type\":[\"string\",\"number\",\"boolean\"]}}},\"required\":[\"sql\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}");
+}
+
 /// The endpoint index a tool name calls, among `cat`'s offered endpoints.
 pub fn findTool(a: std.mem.Allocator, cat: *const catalog.Catalog, name: []const u8) !?usize {
     for (cat.endpoints, 0..) |*ep, i| {

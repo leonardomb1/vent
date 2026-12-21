@@ -38,6 +38,8 @@ const Opts = struct {
     body_dir: []const u8 = "",
     /// What callers used and may still use; none counts nothing.
     ledger: ?*vent.ledger.Ledger = null,
+    /// A prelude to serve /v1/sql with; none serves no SQL.
+    sql_prelude: ?[]const u8 = null,
 };
 
 const Harness = struct {
@@ -53,6 +55,7 @@ const Harness = struct {
     port: u16,
     ident: ?vent.tls_identity.Identity = null,
     tls_cfg: vent.tls_server.Config = undefined,
+    sql: ?vent.sql.Sql = null,
 
     fn start(gpa: std.mem.Allocator, opts: Opts) !*Harness {
         const h = try gpa.create(Harness);
@@ -94,8 +97,19 @@ const Harness = struct {
             .tracer = opts.tracer,
             .trusted = opts.trusted,
             .ledger = opts.ledger,
+            .sql_open = opts.keys == null,
         };
         h.metrics.ledger = opts.ledger;
+        h.sql = null;
+        if (opts.sql_prelude) |pre| {
+            var why = vent.sql.Refusal{};
+            h.sql = vent.sql.open(gpa, &h.pools, pre, 20_000, &why) catch |e| {
+                std.debug.print("sql prelude refused: {s}\n", .{why.msg});
+                return e;
+            };
+            h.app.sql = &h.sql.?;
+            h.app.sql_stats = try h.metrics.counters("sql");
+        }
         h.ident = null;
         if (opts.tls) {
             var why = vent.tls_identity.Refusal{};
@@ -126,6 +140,7 @@ const Harness = struct {
         h.srv.wait();
         h.srv.listener.close();
         h.live.deinit();
+        if (h.sql) |*s| s.deinit();
         h.pools.deinit();
         h.cache.deinit();
         h.metrics.deinit();
@@ -1867,4 +1882,96 @@ test "e2e: the admin API makes, lists, changes and revokes callers, and shows th
     try std.testing.expectEqual(@as(u16, 200), (try adminCall(a, port, "DELETE", "/v1/callers/bob", auth_h, "")).status);
     try std.testing.expectEqualStrings("# callers\n", try tmp.dir.readFileAlloc(a, "keys.txt", 1 << 16));
     try std.testing.expectEqual(@as(u16, 404), (try adminCall(a, port, "DELETE", "/v1/callers/bob", auth_h, "")).status);
+}
+
+/// A folder holding a prelude that serves tests/e2e/data/lineitem.csv as the view `lineitem`.
+fn sqlPrelude(a: std.mem.Allocator, dir: std.fs.Dir) ![]const u8 {
+    const csv = try std.fs.cwd().realpathAlloc(a, "tests/e2e/data/lineitem.csv");
+    try dir.writeFile(.{ .sub_path = "prelude.sql", .data = try std.fmt.allocPrint(a, "-- Order lines, one row a line.\nCREATE VIEW lineitem AS SELECT * FROM '{s}';\n", .{csv}) });
+    return dir.realpathAlloc(a, "prelude.sql");
+}
+
+test "e2e: /v1/sql runs a caller's own query over the prelude's tables, and nothing else" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const h = try Harness.start(std.testing.allocator, .{ .sql_prelude = try sqlPrelude(a, tmp.dir) });
+    defer h.stop();
+
+    const posted = try h.post(a, "/v1/sql", "{\"sql\":\"SELECT l_shipmode, count(*) AS n FROM lineitem WHERE l_shipdate >= $since GROUP BY ALL ORDER BY 1\",\"params\":{\"since\":\"1995-01-01\"}}");
+    try std.testing.expectEqual(@as(u16, 200), posted.status);
+    try std.testing.expectEqualStrings("{\"l_shipmode\":\"AIR\",\"n\":3},{\"l_shipmode\":\"MAIL\",\"n\":2},{\"l_shipmode\":\"SHIP\",\"n\":1},{\"l_shipmode\":\"TRUCK\",\"n\":1}", try posted.rows());
+    try std.testing.expect(std.mem.indexOf(u8, posted.body, "\"cost\":{") != null);
+
+    const got = try h.get(a, "/v1/sql?q=SELECT%20count(*)%20AS%20n%20FROM%20lineitem%20WHERE%20l_shipmode%20%3D%20$m&m=AIR");
+    try std.testing.expectEqual(@as(u16, 200), got.status);
+    try std.testing.expectEqualStrings("{\"n\":3}", try got.rows());
+
+    const file = try h.get(a, "/v1/sql?q=SELECT%20*%20FROM%20'%2Fetc%2Fpasswd'");
+    try std.testing.expectEqual(@as(u16, 400), file.status);
+    try std.testing.expectEqualStrings("sql_refused", try file.code(a));
+    try std.testing.expect(std.mem.indexOf(u8, file.body, "lineitem") != null);
+    const env = try h.get(a, "/v1/sql?q=SELECT%20env('HOME')%20AS%20h");
+    try std.testing.expectEqual(@as(u16, 400), env.status);
+    try std.testing.expectEqualStrings("sql_refused", try env.code(a));
+    const write = try h.post(a, "/v1/sql", "{\"sql\":\"LOAD INTO 'x.csv' AS SELECT * FROM lineitem\"}");
+    try std.testing.expectEqual(@as(u16, 400), write.status);
+
+    const typo = try h.get(a, "/v1/sql?q=SELECT%20nope%20FROM%20lineitem");
+    try std.testing.expectEqual(@as(u16, 400), typo.status);
+    try std.testing.expectEqualStrings("sql_failed", try typo.code(a));
+    try std.testing.expect(std.mem.indexOf(u8, typo.body, "/") == null or std.mem.indexOf(u8, typo.body, "lineitem.csv") == null);
+    const two = try h.post(a, "/v1/sql", "{\"sql\":\"SELECT 1 AS a; SELECT 2 AS b;\"}");
+    try std.testing.expectEqual(@as(u16, 400), two.status);
+    try std.testing.expectEqualStrings("one_query", try two.code(a));
+    try std.testing.expectEqual(@as(u16, 400), (try h.post(a, "/v1/sql", "{\"sql\":\"SELECT $1\",\"params\":{\"1x\":1}}")).status);
+    try std.testing.expectEqual(@as(u16, 400), (try h.post(a, "/v1/sql", "{\"params\":{}}")).status);
+
+    const tables = try h.get(a, "/v1/sql/tables");
+    try std.testing.expectEqual(@as(u16, 200), tables.status);
+    try std.testing.expect(std.mem.indexOf(u8, tables.body, "\"name\":\"lineitem\",\"kind\":\"view\",\"doc\":\"Order lines, one row a line.\",\"columns\":[{\"column\":\"l_orderkey\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tables.body, "lineitem.csv") == null);
+    const m = try scrape(h, a);
+    try std.testing.expect(has(m, "vent_requests_total{endpoint=\"sql\",code=\"200\"} 3"));
+}
+
+test "e2e: /v1/sql and the MCP sql tool serve only callers whose keys line says sql=yes" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const plain = vent.auth.newKey();
+    const analyst = vent.auth.newKey();
+    const text = try std.fmt.allocPrint(a, "plain {s} *\nanalyst {s} * sql=yes\n", .{ vent.auth.hashHex(&plain), vent.auth.hashHex(&analyst) });
+    var why = vent.auth.Refusal{};
+    var keys = vent.auth.Keys{ .arena = .init(std.testing.allocator), .callers = &.{} };
+    defer keys.deinit();
+    keys.callers = try vent.auth.parse(keys.arena.allocator(), text, "keys.txt", &why);
+    var book = try vent.ledger.Ledger.init(std.testing.allocator, null, "t", .{});
+    defer book.deinit();
+    const h = try Harness.start(std.testing.allocator, .{ .keys = &keys, .ledger = &book, .sql_prelude = try sqlPrelude(a, tmp.dir) });
+    defer h.stop();
+    const q = "/v1/sql?q=SELECT%20count(*)%20AS%20n%20FROM%20lineitem";
+    try std.testing.expectEqual(@as(u16, 401), (try h.get(a, q)).status);
+    const no = try withAuth(h, a, q, &plain);
+    try std.testing.expectEqual(@as(u16, 403), no.status);
+    const yes = try withAuth(h, a, q, &analyst);
+    try std.testing.expectEqual(@as(u16, 200), yes.status);
+    try std.testing.expectEqualStrings("{\"n\":8}", try yes.rows());
+    try std.testing.expectEqual(@as(u64, 1), book.month("analyst", vent.ledger.dayOf(std.time.timestamp())).requests);
+
+    const list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+    const plain_tools = try h.raw(a, try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ &plain, list.len, list }));
+    try std.testing.expect(std.mem.indexOf(u8, plain_tools.body, "\"name\":\"sql\"") == null);
+    const tools = try h.raw(a, try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ &analyst, list.len, list }));
+    try std.testing.expect(std.mem.indexOf(u8, tools.body, "\"name\":\"sql\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tools.body, "lineitem: Order lines, one row a line. Columns: l_orderkey") != null);
+    const call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"sql\",\"arguments\":{\"sql\":\"SELECT max(l_orderkey) AS k FROM lineitem WHERE l_shipmode = $m\",\"params\":{\"m\":\"AIR\"}}}}";
+    const called = try h.raw(a, try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ &analyst, call.len, call }));
+    try std.testing.expectEqual(@as(u16, 200), called.status);
+    try std.testing.expect(std.mem.indexOf(u8, called.body, "\"structuredContent\":{\"rows\":[{\"k\":8}]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, called.body, "\"isError\":false") != null);
 }

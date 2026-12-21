@@ -28,6 +28,9 @@ pub const Spawn = struct {
     threads: ?u32 = null,
     /// `--scan-cache`: the bytes the kernel keeps of the sources it read; null leaves it off.
     scan_cache: ?u64 = null,
+    /// `--sandbox`: the prelude whose tables alone the kernel serves to untrusted
+    /// requests (basalt 0.19 and newer); null runs it as a plain kernel.
+    sandbox: ?[]const u8 = null,
     /// The kernel's environment; null passes vent's own.
     env: ?*const std.process.EnvMap = null,
     /// Where the kernel's log lines go; null leaves them on vent's stderr.
@@ -67,13 +70,14 @@ pub const Kernel = struct {
     pub fn spawn(gpa: std.mem.Allocator, opts: Spawn) !*Kernel {
         const ign = posix.Sigaction{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
         posix.sigaction(posix.SIG.PIPE, &ign, null);
-        var argv_buf: [12][]const u8 = undefined;
+        var argv_buf: [14][]const u8 = undefined;
         var argv: std.ArrayList([]const u8) = .initBuffer(&argv_buf);
         argv.appendSliceAssumeCapacity(&.{ opts.basalt, "kernel", "--format", "json", "--log-format", "json", "--log-level", "warn" });
         var jbuf: [16]u8 = undefined;
         if (opts.threads) |t| argv.appendSliceAssumeCapacity(&.{ "-j", try std.fmt.bufPrint(&jbuf, "{d}", .{t}) });
         var cbuf: [24]u8 = undefined;
         if (opts.scan_cache) |b| argv.appendSliceAssumeCapacity(&.{ "--scan-cache", try std.fmt.bufPrint(&cbuf, "{d}", .{b}) });
+        if (opts.sandbox) |s| argv.appendSliceAssumeCapacity(&.{ "--sandbox", s });
         const k = try gpa.create(Kernel);
         errdefer gpa.destroy(k);
         k.* = .{ .gpa = gpa, .child = std.process.Child.init(argv.items, gpa), .sink = opts.stderr };

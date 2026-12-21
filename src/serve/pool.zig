@@ -53,6 +53,9 @@ pub const Pool = struct {
     live: usize = 0,
     /// The endpoint's folder, the pool's own copy.
     dir: []const u8,
+    /// The prelude its kernels are sandboxed with, the pool's own copy; null for
+    /// an endpoint's kernels.
+    sandbox: ?[]const u8 = null,
     /// Generations holding the pool; under `Pools.list_mu`.
     gens: usize = 1,
     /// Requests waiting for a kernel, oldest first.
@@ -96,10 +99,21 @@ pub const Pools = struct {
 
     /// A new pool for the endpoint folder `dir`, held by one generation.
     pub fn open(self: *Pools, dir: []const u8) !*Pool {
+        return self.openWith(dir, null);
+    }
+
+    /// A pool whose kernels run in `dir` sandboxed with the prelude `sandbox`.
+    pub fn openSandbox(self: *Pools, dir: []const u8, sandbox: []const u8) !*Pool {
+        return self.openWith(dir, sandbox);
+    }
+
+    fn openWith(self: *Pools, dir: []const u8, sandbox: ?[]const u8) !*Pool {
         const p = try self.gpa.create(Pool);
         errdefer self.gpa.destroy(p);
         p.* = .{ .dir = try self.gpa.dupe(u8, dir) };
         errdefer self.gpa.free(p.dir);
+        if (sandbox) |s| p.sandbox = try self.gpa.dupe(u8, s);
+        errdefer if (p.sandbox) |s| self.gpa.free(s);
         try p.idle.ensureTotalCapacity(self.gpa, self.limits.per_endpoint);
         errdefer p.idle.deinit(self.gpa);
         self.list_mu.lock();
@@ -138,6 +152,7 @@ pub const Pools = struct {
         for (p.idle.items) |k| k.close(close_grace_ms);
         p.idle.deinit(self.gpa);
         self.gpa.free(p.dir);
+        if (p.sandbox) |s| self.gpa.free(s);
         self.gpa.destroy(p);
     }
 
@@ -206,7 +221,7 @@ pub const Pools = struct {
     fn start(self: *Pools, p: *Pool) AcquireError!*kernel.Kernel {
         p.live += 1;
         p.mu.unlock();
-        const k = kernel.Kernel.spawn(self.gpa, .{ .basalt = self.limits.basalt, .cwd = p.dir, .threads = self.limits.threads, .scan_cache = self.limits.scan_cache }) catch |e| {
+        const k = kernel.Kernel.spawn(self.gpa, .{ .basalt = self.limits.basalt, .cwd = p.dir, .threads = self.limits.threads, .scan_cache = self.limits.scan_cache, .sandbox = p.sandbox }) catch |e| {
             p.mu.lock();
             p.live -= 1;
             p.nudge();

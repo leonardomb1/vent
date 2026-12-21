@@ -5,6 +5,10 @@
 //!   GET  /v1/q/<name>?k=v      runs <name>.sql, params from the query string
 //!   POST /v1/q/<name>          runs it, params from `{"params":{...}}`
 //!   POST /mcp                  the endpoints as MCP tools (mcp.zig)
+//!   POST /v1/sql               the caller's own SQL, `{"sql":"...","params":{...}}`,
+//!                              in kernels sandboxed with --sql-prelude (sql.zig)
+//!   GET  /v1/sql?q=...&k=v     the same, its params strings from the query string
+//!   GET  /v1/sql/tables        the tables SQL may read, with their columns
 //!
 //! A file whose first line is `-- @http <METHOD> ...` takes that method alone,
 //! its params where the line says, and answers in the formats it lists
@@ -84,6 +88,7 @@ const log = @import("log.zig");
 const auth = @import("auth.zig");
 const ledger = @import("ledger.zig");
 const metrics = @import("metrics.zig");
+const sql_mod = @import("sql.zig");
 const proto = @import("../otel/proto.zig");
 const otlp = @import("../otel/otlp.zig");
 const exporter = @import("../otel/exporter.zig");
@@ -121,6 +126,8 @@ pub const Access = struct {
     cost: ?protocol.Cost = null,
     /// The caller's limits from its keys file line.
     limits: auth.Limits = .{},
+    /// The counters the request is counted under when it names no catalog endpoint.
+    stats: ?*metrics.PerEndpoint = null,
     who: []const u8 = "",
     how: []const u8 = "",
     params_mac: ?[32]u8 = null,
@@ -167,6 +174,12 @@ pub const App = struct {
     trusted: []const netip.Cidr = &.{},
     /// What each caller used, and whether it may go on; null counts nothing.
     ledger: ?*ledger.Ledger = null,
+    /// `/v1/sql`'s sandboxed kernels and tables; null serves no SQL.
+    sql: ?*sql_mod.Sql = null,
+    /// Whether a request with no caller may send SQL: vent without keys, on loopback.
+    sql_open: bool = false,
+    /// The counters `/v1/sql` is counted under, as endpoint `sql`.
+    sql_stats: ?*metrics.PerEndpoint = null,
 
     pub fn serve(self: *App, ex: *server.Exchange) void {
         const t0 = clock.ms();
@@ -210,7 +223,7 @@ pub const App = struct {
         if (acc.who.len > 0) _ = l.str("who", acc.who).str("auth", acc.how);
         if (acc.params_mac) |m| _ = l.str("params_hmac", &m);
         l.done();
-        if (self.metrics) |m| m.request(if (acc.index) |i| g.stats[i] else null, ex.status, @intCast(@max(clock.us() - t0_us, 0)));
+        if (self.metrics) |m| m.request(acc.stats orelse if (acc.index) |i| g.stats[i] else null, ex.status, @intCast(@max(clock.us() - t0_us, 0)));
         if (self.tracer) |tr| if (!std.mem.eql(u8, head.path, "/healthz")) {
             const keep = if (parent) |p| p.sampled else trace.sampled(&id, self.sample);
             if (keep) self.spans(tr, a, ex, head, &id, parent, &acc, sc) catch {};
@@ -314,6 +327,7 @@ pub const App = struct {
             return ex.respond(200, json_type, &.{}, "{\"ok\":true}");
         }
         if (std.mem.eql(u8, path, "/mcp")) return self.mcpHttp(a, ex, head, id, acc);
+        if (std.mem.eql(u8, path, "/v1/sql") or std.mem.eql(u8, path, "/v1/sql/tables")) return self.sqlHttp(a, ex, head, id, acc, path.len > "/v1/sql".len);
         const prefix = "/v1/q/";
         const listing = std.mem.eql(u8, path, "/v1/q") or std.mem.eql(u8, path, "/v1/q/");
         const endpoint: ?[]const u8 = if (!listing and std.mem.startsWith(u8, path, prefix)) path[prefix.len..] else null;
@@ -462,13 +476,19 @@ pub const App = struct {
     /// caller's connection, whose hang-up cancels the run; null runs it to its
     /// end. Every way in (HTTP, MCP) calls an endpoint through here.
     pub fn execute(self: *App, a: std.mem.Allocator, i: usize, given: []params.Given, fmt: routing.Format, watch: ?std.posix.fd_t, id: *const trace.Id, acc: *Access) !Result {
+        return self.metered(a, acc, executeRun, .{ self, a, i, given, fmt, watch, id, acc });
+    }
+
+    /// Runs `f(args)` for the caller when its rate and budget let it, and charges
+    /// it what the run used: every way to run a query goes through here.
+    fn metered(self: *App, a: std.mem.Allocator, acc: *Access, comptime f: anytype, args: anytype) !Result {
         const book = if (acc.who.len > 0) self.ledger else null;
         const today = ledger.dayOf(std.time.timestamp());
         if (book) |l| if (try gate(a, l, acc, today)) |refused| {
             l.charge(acc.who, today, .{ .refused = 1 });
             return refused;
         };
-        const r = try self.executeRun(a, i, given, fmt, watch, id, acc);
+        const r = try @call(.auto, f, args);
         if (book) |l| charge(l, acc, today);
         return r;
     }
@@ -485,31 +505,86 @@ pub const App = struct {
         acc.params_mac = paramsMac(self.params_key, bound);
         const version = std.mem.toBytes(ep.hash);
         const key = try std.mem.concat(a, u8, &.{ ep.name, "\x00", &version, @tagName(fmt), "\x00", bound });
-        const m = acc.gen.stats[i];
-        const answers = if (rt.reads()) self.cache else null;
+        const job = Job{ .pool = acc.gen.pools[i], .name = ep.name, .script_json = ep.script_json, .bound = bound, .key = if (rt.reads()) key else null, .stats = acc.gen.stats[i] };
+        const ran = switch (try self.runJob(a, job, fmt, watch, id, acc, t0)) {
+            .cached => |c| return .{ .answer = .{ .answer = c, .t0 = t0 } },
+            .stop => |r| return r,
+            .done => |d| d,
+        };
+        const st = ran.st;
+        const out = &ran.out;
+        if (out.multi) {
+            self.logKernel(id, ep.name, "the file gave more than one result; an endpoint answers one (make the earlier ones CTEs or `LET t = TABLE (...)`)", null);
+            return .{ .failure = .{ .status = 500, .code = "endpoint_shape", .msg = "this endpoint's query gives more than one result; the server log says how to fix it" } };
+        }
+        if (!st.ok) {
+            const err = st.@"error" orelse protocol.ErrorInfo{ .msg = "no message" };
+            if (err.thrown) if (routing.thrown(err.msg)) |th| return .{ .failure = .{ .status = th.status, .code = th.code, .msg = th.msg } };
+            const refused = paramRefused(ep, err.msg);
+            self.logKernel(id, ep.name, redact(a, err.msg, bound, refused), err.transient);
+            if (refused != null) return fail400(err.msg);
+            if (err.transient) return unavailable();
+            return .{ .failure = .{ .status = 500, .code = "query_failed", .msg = "the query failed; the server log has the reason under this trace id" } };
+        }
+        const touched = (st.rows_loaded orelse 0) + (st.rows_changed orelse 0);
+        if (rt.empty) |code| if (touched == 0)
+            return .{ .failure = .{ .status = code, .code = "not_found", .msg = "nothing matched: the write wrote, deleted and updated no row" } };
+        var answer_ = self.finish(job, fmt, st, out, acc);
+        answer_.status = rt.status;
+        answer_.written = if (!rt.reads() and out.results == 0) touched else null;
+        return .{ .answer = .{ .answer = answer_, .t0 = t0 } };
+    }
+
+    /// What one run is: the pool its kernels come from, the script and its bound
+    /// params, the cache key that answers a repeat (null caches nothing), and
+    /// the counters it is counted under.
+    const Job = struct {
+        pool: *pool.Pool,
+        name: []const u8,
+        script_json: []const u8,
+        bound: []const u8,
+        key: ?[]const u8,
+        stats: ?*metrics.PerEndpoint,
+    };
+
+    /// A job's end: an answer from the cache, a result that ends the request, or
+    /// a finished run's status, rows and limits.
+    const Ran = union(enum) {
+        cached: Answer,
+        stop: Result,
+        done: struct { st: protocol.Status, out: Outcome, lim: Run },
+    };
+
+    /// Answers `job` from the cache, or runs it in a kernel of its pool: the part
+    /// of a call endpoints and SQL share. What a kernel says, it answers itself
+    /// only for the outcomes that mean the same for both: the caller gone, the
+    /// kernel lost, the time or the size passed, a run limit.
+    fn runJob(self: *App, a: std.mem.Allocator, job: Job, fmt: routing.Format, watch: ?std.posix.fd_t, id: *const trace.Id, acc: *Access, t0: i64) !Ran {
+        const m = job.stats;
+        const answers = if (job.key != null) self.cache else null;
         if (answers) |c| {
-            if (try c.get(a, key, t0)) |hit| {
+            if (try c.get(a, job.key.?, t0)) |hit| {
                 acc.rows = hit.rows;
                 acc.cached = true;
                 if (m) |e| {
                     e.cache_hits.add(1);
                     e.rows.add(hit.rows);
                 }
-                return .{ .answer = .{ .answer = .{ .format = fmt, .body = hit.rows_json, .rows = hit.rows, .truncated = hit.truncated, .age_ms = hit.age_ms, .name = ep.name }, .t0 = t0 } };
+                return .{ .cached = .{ .format = fmt, .body = hit.rows_json, .rows = hit.rows, .truncated = hit.truncated, .age_ms = hit.age_ms, .name = job.name } };
             }
             if (m) |e| e.cache_misses.add(1);
         }
 
         const q0 = clock.us();
         const q0n = clock.ns();
-        const k = self.pools.acquire(acc.gen.pools[i], t0 + @as(i64, @intCast(self.cfg.queue_timeout_ms))) catch |e| {
+        const k = self.pools.acquire(job.pool, t0 + @as(i64, @intCast(self.cfg.queue_timeout_ms))) catch |e| {
             if (m) |me| me.queue.observe(@intCast(@max(clock.us() - q0, 0)));
             acc.queue_ns = .{ q0n, clock.ns() };
-            if (e == error.Busy) return .{ .failure = .{ .status = 503, .code = "busy", .msg = "every kernel for this endpoint is busy; retry shortly", .extra = &.{.{ .name = "Retry-After", .value = "1" }} } };
+            if (e == error.Busy) return .{ .stop = .{ .failure = .{ .status = 503, .code = "busy", .msg = "every kernel for this endpoint is busy; retry shortly", .extra = &.{.{ .name = "Retry-After", .value = "1" }} } } };
             var l = self.log.line(self.gpa, .@"error");
-            _ = l.str("msg", "cannot start a kernel").str("trace_id", id).str("endpoint", ep.name).str("error", @errorName(e));
+            _ = l.str("msg", "cannot start a kernel").str("trace_id", id).str("endpoint", job.name).str("error", @errorName(e));
             l.done();
-            return .{ .failure = .{ .status = 503, .code = "unavailable", .msg = "the server cannot start a kernel for this endpoint" } };
+            return .{ .stop = .{ .failure = .{ .status = 503, .code = "unavailable", .msg = "the server cannot start a kernel for this endpoint" } } };
         };
         if (m) |e| e.queue.observe(@intCast(@max(clock.us() - q0, 0)));
         const r0n = clock.ns();
@@ -517,66 +592,59 @@ pub const App = struct {
         acc.pid = k.pid();
         var out = Outcome{};
         const lim = self.runLimits(acc.limits);
-        const healthy = self.drive(a, watch, k, ep.script_json, bound, fmt, lim, &out);
+        const healthy = self.drive(a, watch, k, job.script_json, job.bound, fmt, lim, &out);
         acc.run_ns = .{ r0n, clock.ns() };
-        self.pools.release(acc.gen.pools[i], k, healthy);
+        self.pools.release(job.pool, k, healthy);
 
-        if (out.gone) return .gone;
+        if (out.gone) return .{ .stop = .gone };
         if (out.exited) {
-            self.logKernel(id, ep.name, "the kernel exited during the run", null);
-            return .{ .failure = .{ .status = 502, .code = "kernel_failed", .msg = "the query's kernel stopped; the server log has the trace id" } };
+            self.logKernel(id, job.name, "the kernel exited during the run", null);
+            return .{ .stop = .{ .failure = .{ .status = 502, .code = "kernel_failed", .msg = "the query's kernel stopped; the server log has the trace id" } } };
         }
-        if (out.timed_out) return .{ .failure = .{ .status = 504, .code = "timeout", .msg = "the query ran past its time and was cancelled" } };
+        if (out.timed_out) return .{ .stop = .{ .failure = .{ .status = 504, .code = "timeout", .msg = "the query ran past its time and was cancelled" } } };
         if (out.too_large) {
-            self.logKernel(id, ep.name, "the result passed --max-response and was cancelled", null);
-            return .{ .failure = .{ .status = 500, .code = "result_too_large", .msg = "the result is larger than the server answers; narrow the query" } };
+            self.logKernel(id, job.name, "the result passed --max-response and was cancelled", null);
+            return .{ .stop = .{ .failure = .{ .status = 500, .code = "result_too_large", .msg = "the result is larger than the server answers; narrow the query" } } };
         }
-        if (out.multi) {
-            self.logKernel(id, ep.name, "the file gave more than one result; an endpoint answers one (make the earlier ones CTEs or `LET t = TABLE (...)`)", null);
-            return .{ .failure = .{ .status = 500, .code = "endpoint_shape", .msg = "this endpoint's query gives more than one result; the server log says how to fix it" } };
-        }
-        const st = out.status orelse return .{ .failure = .{ .status = 502, .code = "kernel_failed", .msg = "the query's kernel gave no status" } };
+        const st = out.status orelse return .{ .stop = .{ .failure = .{ .status = 502, .code = "kernel_failed", .msg = "the query's kernel gave no status" } } };
         acc.scan = st.scan_cache;
         acc.cost = st.cost;
-        if (m) |e| if (st.cost) |c| e.cost(c);
-        if (limited(st)) |f| return .{ .failure = try f.say(a, lim) };
-        if (m) |e| if (st.scan_cache) |sc| {
-            e.scan_hits.add(sc.hits);
-            e.scan_misses.add(sc.misses);
-        };
-        if (!st.ok) {
-            const err = st.@"error" orelse protocol.ErrorInfo{ .msg = "no message" };
-            if (err.thrown) if (routing.thrown(err.msg)) |t| return .{ .failure = .{ .status = t.status, .code = t.code, .msg = t.msg } };
-            const refused = paramRefused(ep, err.msg);
-            self.logKernel(id, ep.name, redact(a, err.msg, bound, refused), err.transient);
-            if (refused != null) return fail400(err.msg);
-            if (err.transient) return .{ .failure = .{ .status = 503, .code = "unavailable", .msg = "a source of this query is unavailable; retry later", .extra = &.{.{ .name = "Retry-After", .value = "5" }} } };
-            return .{ .failure = .{ .status = 500, .code = "query_failed", .msg = "the query failed; the server log has the reason under this trace id" } };
+        if (m) |e| {
+            if (st.cost) |c| e.cost(c);
+            if (st.scan_cache) |sc| {
+                e.scan_hits.add(sc.hits);
+                e.scan_misses.add(sc.misses);
+            }
         }
+        if (limited(st)) |f| return .{ .stop = .{ .failure = try f.say(a, lim) } };
+        return .{ .done = .{ .st = st, .out = out, .lim = lim } };
+    }
+
+    /// A finished run's answer, counted and cached under its job.
+    fn finish(self: *App, job: Job, fmt: routing.Format, st: protocol.Status, out: *const Outcome, acc: *Access) Answer {
         const body = if (fmt == .json) spliceRows(out.rows.items) else out.rows.items;
         const truncated = st.truncated or out.truncated;
         acc.rows = out.n_rows;
-        if (m) |e| e.rows.add(out.n_rows);
-        const touched = (st.rows_loaded orelse 0) + (st.rows_changed orelse 0);
-        if (rt.empty) |code| if (touched == 0)
-            return .{ .failure = .{ .status = code, .code = "not_found", .msg = "nothing matched: the write wrote, deleted and updated no row" } };
-        if (answers) |c| c.put(key, body, out.n_rows, truncated, clock.ms());
-        return .{ .answer = .{ .answer = .{
+        if (job.stats) |e| e.rows.add(out.n_rows);
+        if (job.key) |key| if (self.cache) |c| c.put(key, body, out.n_rows, truncated, clock.ms());
+        return .{
             .format = fmt,
-            .status = rt.status,
             .body = body,
             .rows = out.n_rows,
             .truncated = truncated,
             .query_ms = st.elapsed_ms,
-            .written = if (!rt.reads() and out.results == 0) touched else null,
-            .name = ep.name,
+            .name = job.name,
             .cost = st.cost,
             .credits = self.creditsOf(st.cost),
-        }, .t0 = t0 } };
+        };
     }
 
     fn fail400(msg: []const u8) Result {
         return .{ .failure = .{ .status = 400, .code = "bad_param", .msg = msg } };
+    }
+
+    fn unavailable() Result {
+        return .{ .failure = .{ .status = 503, .code = "unavailable", .msg = "a source of this query is unavailable; retry later", .extra = &.{.{ .name = "Retry-After", .value = "5" }} } };
     }
 
     const Outcome = struct {
@@ -688,6 +756,80 @@ pub const App = struct {
         _ = k.send(w.buffered());
         deadline.* = clock.ms() + @as(i64, @intCast(self.cfg.cancel_grace_ms));
         return true;
+    }
+
+    /// The SQL served, when the request's caller may send it.
+    fn sqlFor(self: *const App, acc: *const Access) ?*sql_mod.Sql {
+        const s = self.sql orelse return null;
+        if (self.auth) return if (acc.limits.sql) s else null;
+        return if (self.sql_open) s else null;
+    }
+
+    /// The formats `/v1/sql` answers in, JSON first.
+    const sql_formats = [_]routing.Format{ .json, .ndjson, .csv, .tsv, .arrow };
+
+    /// `/v1/sql` and `/v1/sql/tables`: the caller proves who it is as for an
+    /// endpoint, and needs `sql=yes` on its keys line.
+    fn sqlHttp(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, acc: *Access, tables: bool) !void {
+        const s = self.sql orelse return self.fail(a, ex, id, 404, "not_found", "this server serves no SQL; it was started without --sql-prelude");
+        acc.endpoint = "sql";
+        acc.stats = self.sql_stats;
+        if (self.auth) {
+            if (try self.judge(a, ex, head, acc, null, null)) |d| {
+                const challenge = [_]@import("../http/response.zig").Extra{.{ .name = "WWW-Authenticate", .value = "Bearer realm=\"vent\"" }};
+                return self.failWith(a, ex, id, d.status, if (d.status == 401) "unauthorized" else "forbidden", d.msg, if (d.status == 401) &challenge else &.{});
+            }
+            if (!acc.limits.sql) return self.fail(a, ex, id, 403, "forbidden", try std.fmt.allocPrint(a, "`{s}` may not send SQL: its keys file line needs sql=yes", .{acc.who}));
+        } else if (!self.sql_open) return self.fail(a, ex, id, 403, "forbidden", "SQL is served to callers with keys (--keys), or on loopback without them");
+        if (tables) {
+            if (!onlyGet(self, a, ex, head, id)) return;
+            return ex.respond(200, json_type, &.{}, s.listing);
+        }
+        const asked = switch (try sqlRequest(a, head, ex.body)) {
+            .ok => |r| r,
+            .bad => |b| return self.failWith(a, ex, id, b.status, b.code, b.msg, if (b.allow) |v| &.{.{ .name = "Allow", .value = v }} else &.{}),
+        };
+        const fmt = routing.pick(&sql_formats, head.header("accept")) orelse
+            return self.fail(a, ex, id, 406, "not_acceptable", "/v1/sql answers application/json, application/x-ndjson, text/csv, text/tab-separated-values or application/vnd.apache.arrow.stream");
+        switch (try self.executeSql(a, asked.sql, asked.params, fmt, ex.fd(), id, acc)) {
+            .answer => |r| return self.answer(a, ex, id, r.answer, r.t0),
+            .failure => |f| return self.failWith(a, ex, id, f.status, f.code, f.msg, f.extra),
+            .gone => ex.status = 499,
+        }
+    }
+
+    /// Runs the caller's `text` with `params_json` (an object of scalars) in a
+    /// sandboxed kernel, metered as an endpoint's run is. HTTP and MCP call it.
+    pub fn executeSql(self: *App, a: std.mem.Allocator, text: []const u8, params_json: []const u8, fmt: routing.Format, watch: ?std.posix.fd_t, id: *const trace.Id, acc: *Access) !Result {
+        acc.endpoint = "sql";
+        acc.stats = self.sql_stats;
+        return self.metered(a, acc, executeSqlRun, .{ self, a, text, params_json, fmt, watch, id, acc });
+    }
+
+    fn executeSqlRun(self: *App, a: std.mem.Allocator, text: []const u8, params_json: []const u8, fmt: routing.Format, watch: ?std.posix.fd_t, id: *const trace.Id, acc: *Access) !Result {
+        const s = self.sql.?;
+        const t0 = clock.ms();
+        var sj = std.Io.Writer.Allocating.init(a);
+        try json.string(&sj.writer, text);
+        const both = try std.mem.concat(a, u8, &.{ text, "\x00", params_json });
+        acc.params_mac = paramsMac(self.params_key, both);
+        const version = std.mem.toBytes(s.hash);
+        const key = try std.mem.concat(a, u8, &.{ "\x00sql\x00", &version, @tagName(fmt), "\x00", both });
+        const job = Job{ .pool = s.pool, .name = "sql", .script_json = sj.written(), .bound = params_json, .key = key, .stats = self.sql_stats };
+        const ran = switch (try self.runJob(a, job, fmt, watch, id, acc, t0)) {
+            .cached => |c| return .{ .answer = .{ .answer = c, .t0 = t0 } },
+            .stop => |r| return r,
+            .done => |d| d,
+        };
+        if (ran.out.multi) return .{ .failure = .{ .status = 400, .code = "one_query", .msg = "a request answers one query; make the others CTEs of it" } };
+        if (!ran.st.ok) {
+            const err = ran.st.@"error" orelse protocol.ErrorInfo{ .msg = "no message" };
+            self.logKernel(id, "sql", redact(a, err.msg, params_json, null), err.transient);
+            if (err.transient) return unavailable();
+            const code = if (std.mem.startsWith(u8, err.msg, "sandbox:")) "sql_refused" else "sql_failed";
+            return .{ .failure = .{ .status = 400, .code = code, .msg = try sql_mod.scrub(a, err.msg) } };
+        }
+        return .{ .answer = .{ .answer = self.finish(job, fmt, ran.st, &ran.out, acc), .t0 = t0 } };
     }
 
     const Answer = struct {
@@ -818,6 +960,10 @@ pub const App = struct {
                 try mcp.writeTool(w, a, ep);
                 n += 1;
             }
+            if (self.sqlFor(acc)) |s| {
+                if (n > 0) try w.writeByte(',');
+                try mcp.writeSqlTool(w, s.describe);
+            }
             try w.writeAll("]}}");
         } else if (std.mem.eql(u8, req.method, "tools/call")) {
             const p = req.params orelse {
@@ -825,6 +971,24 @@ pub const App = struct {
                 return aw.written();
             };
             const name = if (p == .object) if (p.object.get("name")) |v| if (v == .string) v.string else null else null else null;
+            if (name) |nm| if (std.mem.eql(u8, nm, mcp.sql_tool)) if (self.sqlFor(acc) != null) {
+                const args = p.object.get("arguments") orelse std.json.Value{ .null = {} };
+                const body = try std.json.Stringify.valueAlloc(a, args, .{});
+                const head = request.Head{ .method = .POST, .method_text = "POST", .path = "/v1/sql", .query = "", .http10 = false, .keep_alive = true, .len = 0 };
+                const asked = switch (try sqlRequest(a, &head, body)) {
+                    .ok => |r| r,
+                    .bad => |b| {
+                        try mcp.writeToolResult(w, req.id, try errorJson(a, id, b.status, b.code, b.msg), true);
+                        return aw.written();
+                    },
+                };
+                switch (try self.executeSql(a, asked.sql, asked.params, .json, null, id, acc)) {
+                    .answer => |r| try mcp.writeToolResult(w, req.id, try answerJson(a, id, r.answer, r.t0), false),
+                    .failure => |f| try mcp.writeToolResult(w, req.id, try errorJson(a, id, f.status, f.code, f.msg), true),
+                    .gone => return null,
+                }
+                return aw.written();
+            };
             const i = if (name) |nm| try mcp.findTool(a, cat, nm) else null;
             if (i == null or !grantedTo(grants, cat.endpoints[i.?].name)) {
                 const asked: []const u8 = name orelse "";
@@ -939,6 +1103,70 @@ fn retryAfter(a: std.mem.Allocator, secs: u64) ![]const @import("../http/respons
     const extra = try a.alloc(@import("../http/response.zig").Extra, 1);
     extra[0] = .{ .name = "Retry-After", .value = try std.fmt.allocPrint(a, "{d}", .{secs}) };
     return extra;
+}
+
+const SqlAsk = struct { sql: []const u8, params: []const u8 };
+
+const SqlTaken = union(enum) {
+    ok: SqlAsk,
+    bad: struct { status: u16, code: []const u8, msg: []const u8, allow: ?[]const u8 = null },
+};
+
+/// The SQL and params of a `/v1/sql` request: POST `{"sql","params"}`, or GET
+/// `q=` with every other query pair a string param. The params come out as a
+/// JSON object of scalars, each named by an identifier.
+fn sqlRequest(a: std.mem.Allocator, head: *const request.Head, body: []const u8) !SqlTaken {
+    var given: std.ArrayList(struct { []const u8, std.json.Value }) = .empty;
+    var text: ?[]const u8 = null;
+    switch (head.method) {
+        .GET => {
+            const ps = try url.pairs(a, head.query) orelse return .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "the query string has a bad escape" } };
+            for (ps) |p| {
+                if (std.mem.eql(u8, p.key, "q")) text = p.value else try given.append(a, .{ p.key, .{ .string = p.value } });
+            }
+        },
+        .POST => {
+            const v = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "the body is `{\"sql\":\"...\",\"params\":{...}}`" } };
+            if (v != .object) return .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "the body is `{\"sql\":\"...\",\"params\":{...}}`" } };
+            var it = v.object.iterator();
+            while (it.next()) |e| {
+                if (std.mem.eql(u8, e.key_ptr.*, "sql")) {
+                    if (e.value_ptr.* != .string) return .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "`sql` is a string" } };
+                    text = e.value_ptr.string;
+                } else if (std.mem.eql(u8, e.key_ptr.*, "params")) {
+                    if (e.value_ptr.* != .object) return .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "`params` is an object of name: value" } };
+                    var pit = e.value_ptr.object.iterator();
+                    while (pit.next()) |pe| try given.append(a, .{ pe.key_ptr.*, pe.value_ptr.* });
+                } else return .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "the body takes `sql` and `params`" } };
+            }
+        },
+        else => return .{ .bad = .{ .status = 405, .code = "method_not_allowed", .msg = "/v1/sql takes GET or POST", .allow = "GET, POST" } },
+    }
+    const sql_text = text orelse return .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "give the query: `q=` in a GET, `sql` in a POST body" } };
+    if (std.mem.trim(u8, sql_text, " \t\r\n").len == 0) return .{ .bad = .{ .status = 400, .code = "bad_request", .msg = "the query is empty" } };
+    if (given.items.len > 64) return .{ .bad = .{ .status = 400, .code = "bad_param", .msg = "a query takes 64 params at most" } };
+    var aw = std.Io.Writer.Allocating.init(a);
+    const w = &aw.writer;
+    try w.writeByte('{');
+    for (given.items, 0..) |g, i| {
+        if (!identifier(g[0])) return .{ .bad = .{ .status = 400, .code = "bad_param", .msg = try std.fmt.allocPrint(a, "`{s}` is not a param name: letters, digits and `_`, not first a digit", .{g[0][0..@min(g[0].len, 64)]}) } };
+        switch (g[1]) {
+            .string, .integer, .float, .bool, .number_string => {},
+            else => return .{ .bad = .{ .status = 400, .code = "bad_param", .msg = try std.fmt.allocPrint(a, "`{s}` is a string, a number or a bool", .{g[0]}) } },
+        }
+        if (i > 0) try w.writeByte(',');
+        try json.string(w, g[0]);
+        try w.writeByte(':');
+        try std.json.Stringify.value(g[1], .{}, w);
+    }
+    try w.writeByte('}');
+    return .{ .ok = .{ .sql = sql_text, .params = aw.written() } };
+}
+
+fn identifier(s: []const u8) bool {
+    if (s.len == 0 or s.len > 128 or std.ascii.isDigit(s[0])) return false;
+    for (s) |c| if (!(std.ascii.isAlphanumeric(c) or c == '_')) return false;
+    return true;
 }
 
 /// Whether `grants` cover endpoint `name`; null grants cover every one.

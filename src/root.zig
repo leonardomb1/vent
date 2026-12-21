@@ -38,6 +38,7 @@ pub const auth = @import("serve/auth.zig");
 pub const keyfile = @import("serve/keyfile.zig");
 pub const ledger = @import("serve/ledger.zig");
 pub const admin = @import("serve/admin.zig");
+pub const sql = @import("serve/sql.zig");
 pub const metrics = @import("serve/metrics.zig");
 pub const cdc_settings = @import("cdc/settings.zig");
 pub const cdc_state = @import("cdc/state.zig");
