@@ -1,0 +1,159 @@
+name: Release
+
+# Releases only: a `v*` tag runs the tests on every architecture the release
+# ships for, builds the four binaries, has each serve a query through the pinned
+# basalt, and attaches them. Day-to-day checks are in ci.yml, whose basalt this
+# one's matches.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A tag run is never cancelled by a later one.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  BASALT_VERSION: v0.19.1
+
+jobs:
+  # Each binary is built on a runner of its architecture so it can be run there.
+  # The bytes run here are the bytes `release` attaches.
+  #   vent-x86_64-linux          x86-64-v3 + AES + PCLMUL (AVX2; Haswell, Zen and on)
+  #   vent-x86_64-linux-baseline x86-64 (any 64-bit x86 CPU)
+  #   vent-x86_64-linux-avx512   x86-64-v4 + AES + PCLMUL (AVX-512; Zen 4, Ice Lake and on)
+  #   vent-aarch64-linux         ARMv8-A
+  binaries:
+    name: binaries (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            basalt: basalt-x86_64-linux-baseline
+            basalt_sha256: 1a0e2f369cb15fc3542d7c06cccdaabc69d6124deded2fff4a42a1f935c99169
+            builds: |
+              vent-x86_64-linux x86_64-linux-musl x86_64_v3+aes+pclmul
+              vent-x86_64-linux-baseline x86_64-linux-musl baseline
+              vent-x86_64-linux-avx512 x86_64-linux-musl x86_64_v4+aes+pclmul
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            basalt: basalt-aarch64-linux
+            basalt_sha256: f8309500fabcc9992275e243304cf18617d259e1d301c06d1c276d8a741e0bdf
+            builds: |
+              vent-aarch64-linux aarch64-linux-musl baseline
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-zig
+
+      - name: The tag is the version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: grep -qF ".version = \"${GITHUB_REF_NAME#v}\"" build.zig.zon
+
+      - name: basalt
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/basalt" "https://github.com/leonardomb1/basalt/releases/download/$BASALT_VERSION/${{ matrix.basalt }}"
+          echo "${{ matrix.basalt_sha256 }}  $RUNNER_TEMP/basalt" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/basalt"
+          echo "VENT_BASALT=$RUNNER_TEMP/basalt" >> "$GITHUB_ENV"
+
+      - name: Test
+        run: zig build test
+
+      - name: Build
+        run: |
+          mkdir -p dist
+          while read -r name target cpu; do
+            [ -n "$name" ] || continue
+            zig build -Doptimize=ReleaseFast -Dtarget="$target" -Dcpu="$cpu" -Dstrip=true --prefix "out/$name"
+            cp "out/$name/bin/vent" "dist/$name"
+            (cd dist && sha256sum "$name" > "$name.sha256")
+          done <<< "${{ matrix.builds }}"
+          ls -l dist
+
+      # The AVX-512 binary is built and published, not run: a hosted runner has
+      # AVX-512 only some of the time.
+      - name: Each binary serves a query
+        run: |
+          mkdir -p "$RUNNER_TEMP/queries"
+          printf 'SELECT range AS id FROM range(3);\n' > "$RUNNER_TEMP/queries/ids.sql"
+          for b in dist/vent-*; do
+            case "$b" in *.sha256 | *avx512) continue ;; esac
+            "$b" version
+            "$b" http "$RUNNER_TEMP/queries" --listen 127.0.0.1:8080 --basalt "$VENT_BASALT" &
+            pid=$!
+            curl -fsS --retry 20 --retry-delay 1 --retry-all-errors http://127.0.0.1:8080/healthz
+            curl -fsS http://127.0.0.1:8080/v1/q/ids | grep -q '"rows":3'
+            kill "$pid"
+            wait "$pid"
+          done
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: binaries-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # Attaches the tested binaries as release assets, with no rebuild.
+  release:
+    needs: binaries
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download tested binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binaries-*
+          merge-multiple: true
+
+      - name: Verify checksums
+        run: sha256sum -c *.sha256
+
+      # `gh attestation verify <file> --repo leonardomb1/vent` checks these.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            vent-x86_64-linux
+            vent-x86_64-linux-baseline
+            vent-x86_64-linux-avx512
+            vent-aarch64-linux
+
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          path: src
+
+      - name: Release notes
+        working-directory: src
+        run: |
+          python3 tools/release_notes.py "$GITHUB_REF_NAME" > ../NOTES.md
+          cat ../NOTES.md
+
+      - name: Attach to release
+        uses: softprops/action-gh-release@v3
+        with:
+          body_path: NOTES.md
+          files: |
+            vent-x86_64-linux
+            vent-x86_64-linux.sha256
+            vent-x86_64-linux-baseline
+            vent-x86_64-linux-baseline.sha256
+            vent-x86_64-linux-avx512
+            vent-x86_64-linux-avx512.sha256
+            vent-aarch64-linux
+            vent-aarch64-linux.sha256
