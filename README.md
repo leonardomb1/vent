@@ -413,6 +413,21 @@ partner   9c0d...71                  funds/*,fuel/*           budget=500 rate=60
   counts every vent's use, a few seconds late at worst. A vent that restarts reads
   its own file back. Without `--usage-dir` the month lives in memory and a
   restart forgets it.
+- **Admin API:** `--admin-listen 127.0.0.1:9465` serves the callers to a
+  dashboard or a tool, in plain HTTP. Off loopback it takes
+  `--admin-token-file`, a bearer token of 16 characters or more, since whoever
+  reaches it may make keys.
+
+  ```text
+  GET    /v1/callers                every caller, its grants, its options and its month
+  POST   /v1/callers                {"name","grants":[...],"options":{...},"cert":false}: answers its key once
+  PATCH  /v1/callers/<name>         {"grants":[...],"options":{"budget":1000,"rate":null}}: null takes one off
+  DELETE /v1/callers/<name>         revokes it
+  GET    /v1/usage?caller=&from=&to=  use by UTC day (YYYY-MM-DD), this month by default
+  ```
+
+  Each change goes through the same lock and rename as `vent key`; the vent
+  serving the API takes it at once, the others within a second.
 - **Reload:** a changed keys file is read again within a second (and on
   `kill -HUP`, with the certificate); a key revoked is refused from the next
   request. The client CA file is read once, at start: restart vent to change it.

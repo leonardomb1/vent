@@ -45,6 +45,7 @@ const identity = @import("../tls/identity.zig");
 const peer = @import("../tls/peer.zig");
 const auth = @import("../serve/auth.zig");
 const ledger = @import("../serve/ledger.zig");
+const admin = @import("../serve/admin.zig");
 const key_cmd = @import("key.zig");
 const cdc_cmd = @import("cdc.zig");
 const metrics = @import("../serve/metrics.zig");
@@ -125,6 +126,8 @@ fn help(w: *std.Io.Writer) !void {
 }
 
 var stop_requested = std.atomic.Value(bool).init(false);
+/// Set by the admin API after it changed the keys file.
+var keys_changed = std.atomic.Value(bool).init(false);
 var reload_requested = std.atomic.Value(bool).init(false);
 
 fn onStop(_: i32) callconv(.c) void {
@@ -304,6 +307,39 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
         try err.print("error: --metrics-listen takes an address and port, such as 127.0.0.1:9464, not `{s}`\n", .{m});
         return 2;
     } else null;
+    const admin_addr: ?std.net.Address = if (opts.admin_listen) |m| std.net.Address.parseIpAndPort(m) catch {
+        try err.print("error: --admin-listen takes an address and port, such as 127.0.0.1:9465, not `{s}`\n", .{m});
+        return 2;
+    } else null;
+    if (admin_addr != null and opts.keys == null) {
+        try err.writeAll("error: --admin-listen manages the callers of --keys: give it too\n");
+        return 2;
+    }
+    if (opts.admin_token_file != null and admin_addr == null) {
+        try err.writeAll("error: --admin-token-file guards --admin-listen: give it too\n");
+        return 2;
+    }
+    if (admin_addr) |aa| if (!loopback(aa) and opts.admin_token_file == null) {
+        try err.print("error: --admin-listen {s}: whoever reaches the admin API may make keys, so off loopback it takes --admin-token-file\n", .{opts.admin_listen.?});
+        return 2;
+    };
+    var admin_token: ?[32]u8 = null;
+    if (opts.admin_token_file) |f| {
+        var tbuf: [1024]u8 = undefined;
+        const raw = std.fs.cwd().readFile(f, &tbuf) catch |e| {
+            try err.print("error: cannot read --admin-token-file `{s}`: {s}\n", .{ f, @errorName(e) });
+            return 2;
+        };
+        const tok = std.mem.trim(u8, raw, " \t\r\n");
+        if (tok.len < 16) {
+            try err.print("error: --admin-token-file `{s}` holds a token of {d} characters; give one of 16 or more\n", .{ f, tok.len });
+            return 2;
+        }
+        var h: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(tok, &h, .{});
+        std.crypto.secureZero(u8, &tbuf);
+        admin_token = h;
+    }
     if (opts.otlp_sample != null and opts.otlp_endpoint == null) {
         try err.writeAll("error: --otlp-sample samples the traces --otlp-endpoint sends; give it too\n");
         return 2;
@@ -565,6 +601,16 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
         mets_srv = .{ .gpa = gpa, .listener = ml, .cfg = .{ .workers = 2, .max_connections = metrics_connections }, .handler = &mets_http };
     }
     defer if (mets_srv) |*ms| ms.listener.close();
+    var admin_http = admin.Admin{ .gpa = gpa, .keys_path = opts.keys orelse "", .ledger = &book, .token = admin_token, .reload = &keys_changed };
+    var admin_srv: ?server.Server(admin.Admin) = null;
+    if (admin_addr) |aa| {
+        const al = server.Listener.open(aa) catch |e| {
+            try err.print("error: cannot listen on {s} for the admin API: {s}\n", .{ opts.admin_listen.?, @errorName(e) });
+            return 1;
+        };
+        admin_srv = .{ .gpa = gpa, .listener = al, .cfg = .{ .workers = 2, .max_connections = metrics_connections, .max_body = 64 << 10 }, .handler = &admin_http };
+    }
+    defer if (admin_srv) |*s| s.listener.close();
 
     const act = std.posix.Sigaction{ .handler = .{ .handler = onStop }, .mask = std.posix.sigemptyset(), .flags = 0 };
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
@@ -578,6 +624,11 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
     errdefer if (mets_srv) |*ms| {
         ms.stop();
         ms.wait();
+    };
+    if (admin_srv) |*s| try s.start();
+    errdefer if (admin_srv) |*s| {
+        s.stop();
+        s.wait();
     };
     try srv.start();
     errdefer {
@@ -596,6 +647,8 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
     if (opts.trusted_proxy.n > 0) _ = started.int("trusted_proxies", opts.trusted_proxy.n);
     if (opts.max_connections == null and max_conns < default_max_connections) _ = started.str("note", "max_connections lowered to fit the open-file limit");
     if (opts.metrics_listen) |m| _ = started.str("metrics", m);
+    if (opts.admin_listen) |m| _ = started.str("admin", m).flag("admin_token", admin_token != null);
+    if (opts.usage_dir) |d| _ = started.str("usage_dir", d).str("instance", inst);
     if (opts.otlp_endpoint) |u| _ = started.str("otlp_endpoint", u).str("service_instance_id", &instance_hex);
     if (opts.log_file) |f| _ = started.str("log_file", f);
     if (opts.watch_ms) |w| _ = started.int("watch_ms", w);
@@ -635,7 +688,7 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
             last_reap = now;
             if (opts.keys) |path| {
                 const seen = stampOf(path);
-                if (!std.meta.eql(seen, keys_stamp)) {
+                if (keys_changed.swap(false, .acq_rel) or !std.meta.eql(seen, keys_stamp)) {
                     keys_stamp = seen;
                     if (reloadKeys(gpa, path, &app, &lg)) |k| {
                         keys = k;
@@ -655,6 +708,10 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
     if (mets_srv) |*ms| {
         ms.stop();
         ms.wait();
+    }
+    if (admin_srv) |*s| {
+        s.stop();
+        s.wait();
     }
     if (tracer) |*t| t.stop();
     return 0;

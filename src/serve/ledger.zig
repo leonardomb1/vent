@@ -81,6 +81,11 @@ pub fn monthOf(d: Day) i32 {
     return c.y * 12 + c.m - 1;
 }
 
+/// The day of the month `d` is, from 1.
+pub fn dayOfMonth(d: Day) i32 {
+    return civil(d).d;
+}
+
 /// The first day of the month after `d`'s.
 pub fn nextMonth(d: Day) Day {
     const c = civil(d);

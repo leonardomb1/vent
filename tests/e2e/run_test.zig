@@ -1790,3 +1790,81 @@ test "e2e: MCP over stdio: one message a line, replies on their own lines, notif
     try std.testing.expectEqual(@as(i64, -32700), got.items[2].object.get("error").?.object.get("code").?.integer);
     try std.testing.expectEqual(@as(i64, 9), got.items[3].object.get("id").?.integer);
 }
+
+/// Sends one request to 127.0.0.1:`port` and reads the answer whole.
+fn adminCall(a: std.mem.Allocator, port: u16, method: []const u8, target: []const u8, extra: []const u8, body: []const u8) !Reply {
+    const s = try std.net.tcpConnectToAddress(try std.net.Address.parseIp("127.0.0.1", port));
+    defer s.close();
+    try s.writeAll(try std.fmt.allocPrint(a, "{s} {s} HTTP/1.1\r\nHost: t\r\n{s}Content-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ method, target, extra, body.len, body }));
+    var out: std.ArrayList(u8) = .empty;
+    var buf: [16 << 10]u8 = undefined;
+    while (true) {
+        const n = try posix.read(s.handle, &buf);
+        if (n == 0) break;
+        try out.appendSlice(a, buf[0..n]);
+    }
+    return Reply.parse(out.items);
+}
+
+test "e2e: the admin API makes, lists, changes and revokes callers, and shows their use" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(.{ .sub_path = "keys.txt", .data = "# callers\n" });
+    const path = try tmp.dir.realpathAlloc(a, "keys.txt");
+    var book = try vent.ledger.Ledger.init(std.testing.allocator, null, "t", .{});
+    defer book.deinit();
+    var reload = std.atomic.Value(bool).init(false);
+    var token: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash("admin-token-0123456789", &token, .{});
+    var adm = vent.admin.Admin{ .gpa = std.testing.allocator, .keys_path = path, .ledger = &book, .token = token, .reload = &reload };
+    const listener = try vent.server.Listener.open(try std.net.Address.parseIp("127.0.0.1", 0));
+    var srv = vent.server.Server(vent.admin.Admin){ .gpa = std.testing.allocator, .listener = listener, .cfg = .{ .workers = 2, .max_connections = 8, .max_body = 64 << 10 }, .handler = &adm };
+    try srv.start();
+    defer {
+        srv.stop();
+        srv.wait();
+        srv.listener.close();
+    }
+    const port = listener.address.getPort();
+    const auth_h = "Authorization: Bearer admin-token-0123456789\r\n";
+
+    try std.testing.expectEqual(@as(u16, 401), (try adminCall(a, port, "GET", "/v1/callers", "", "")).status);
+    try std.testing.expectEqual(@as(u16, 200), (try adminCall(a, port, "GET", "/healthz", "", "")).status);
+
+    const made = try adminCall(a, port, "POST", "/v1/callers", auth_h, "{\"name\":\"bob\",\"grants\":[\"funds/*\"],\"options\":{\"budget\":5,\"rate\":\"10/s\"}}");
+    try std.testing.expectEqual(@as(u16, 201), made.status);
+    const key = (try std.json.parseFromSliceLeaky(struct { name: []const u8, key: []const u8 }, a, made.body, .{})).key;
+    try std.testing.expect(reload.swap(false, .acq_rel));
+    var why = vent.auth.Refusal{};
+    var keys = try vent.auth.load(std.testing.allocator, path, &why);
+    try std.testing.expectEqualStrings("bob", keys.byKey(key).?.name);
+    try std.testing.expectEqual(@as(?u64, 5), keys.byKey(key).?.limits.budget);
+    keys.deinit();
+    try std.testing.expectEqual(@as(u16, 400), (try adminCall(a, port, "POST", "/v1/callers", auth_h, "{\"name\":\"bob\",\"grants\":[\"*\"]}")).status);
+    try std.testing.expectEqual(@as(u16, 400), (try adminCall(a, port, "POST", "/v1/callers", auth_h, "{\"name\":\"eve\",\"grants\":[\"*\"],\"options\":{\"rate\":\"fast\"}}")).status);
+
+    book.charge("bob", vent.ledger.dayOf(std.time.timestamp()), .{ .requests = 3, .cpu_ms = 2000 });
+    const listed = try adminCall(a, port, "GET", "/v1/callers", auth_h, "");
+    try std.testing.expectEqual(@as(u16, 200), listed.status);
+    try std.testing.expect(std.mem.indexOf(u8, listed.body, "\"name\":\"bob\",\"kind\":\"key\",\"grants\":[\"funds/*\"],\"options\":{\"budget\":\"5\",\"rate\":\"10/s\"},\"month\":{\"requests\":3,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed.body, "\"credits\":2.000000") != null);
+
+    const changed = try adminCall(a, port, "PATCH", "/v1/callers/bob", auth_h, "{\"options\":{\"budget\":null,\"sql\":true},\"grants\":[\"*\"]}");
+    try std.testing.expectEqual(@as(u16, 200), changed.status);
+    const text = try tmp.dir.readFileAlloc(a, "keys.txt", 1 << 16);
+    try std.testing.expect(std.mem.startsWith(u8, text, "# callers\nbob "));
+    try std.testing.expect(std.mem.endsWith(u8, text, " * rate=10/s sql=yes\n"));
+    try std.testing.expectEqual(@as(u16, 404), (try adminCall(a, port, "PATCH", "/v1/callers/nobody", auth_h, "{}")).status);
+
+    const used = try adminCall(a, port, "GET", "/v1/usage?caller=bob", auth_h, "");
+    try std.testing.expectEqual(@as(u16, 200), used.status);
+    try std.testing.expect(std.mem.indexOf(u8, used.body, "\"caller\":\"bob\",\"usage\":{\"requests\":3,") != null);
+    try std.testing.expectEqual(@as(u16, 400), (try adminCall(a, port, "GET", "/v1/usage?from=yesterday", auth_h, "")).status);
+
+    try std.testing.expectEqual(@as(u16, 200), (try adminCall(a, port, "DELETE", "/v1/callers/bob", auth_h, "")).status);
+    try std.testing.expectEqualStrings("# callers\n", try tmp.dir.readFileAlloc(a, "keys.txt", 1 << 16));
+    try std.testing.expectEqual(@as(u16, 404), (try adminCall(a, port, "DELETE", "/v1/callers/bob", auth_h, "")).status);
+}
