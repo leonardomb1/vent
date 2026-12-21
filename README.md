@@ -310,10 +310,20 @@ address, in plain HTTP as exporters do; keep it on loopback or behind a firewall
   sent.
 - **Process:** start time, memory, CPU, open files, version; reloads of the keys
   file, the certificate and the folder by result; OTLP spans exported and dropped.
+- **Cost:** by endpoint, the CPU time its runs took
+  (`vent_kernel_cpu_seconds_total`), the bytes they read
+  (`vent_read_bytes_total`) and the bytes of their results
+  (`vent_result_bytes_total`).
+- **Callers** (with `--keys`): by caller, requests let through and refused,
+  CPU time, bytes read, result bytes and rows on this vent
+  (`vent_caller_*_total`); for a caller with a budget, the budget
+  (`vent_caller_budget_credits`) and what it spent this month on every vent
+  (`vent_caller_month_credits`, the same on each vent: take the max).
 
 Labels come only from fixed sets: the folder's endpoints (`endpoint=""` for a
-request that names none), status codes, TLS groups, suites and alerts. A caller,
-a path or a param never becomes a label, so no client can grow the series.
+request that names none), status codes, TLS groups, suites and alerts, and the
+callers the keys file names. A path or a param never becomes a label, so no
+client can grow the series.
 
 ## Traces
 
@@ -345,10 +355,11 @@ collector, OTLP over HTTP in protobuf, to `<base>/v1/traces`:
 `--keys keys.txt` names who may call and what. Each line is one caller:
 
 ```text
-# name    key's SHA-256, or `cert`   endpoints it may call
+# name    key's SHA-256, or `cert`   endpoints it may call    options
 reports   3f1c...e9                  finance/*
 ops       a27b...04                  *
 alice     cert                       finance/*,hr/headcount
+partner   9c0d...71                  funds/*,fuel/*           budget=500 rate=60/m timeout=10s scan=2GiB rows=5000
 ```
 
 - **API keys** go in `Authorization: Bearer <key>`. `vent key new <name> --keys
@@ -373,9 +384,38 @@ alice     cert                       finance/*,hr/headcount
 - **Answers:** a caller who is not known gets 401, even for a path that does not
   exist; a known one gets 403 for an endpoint outside its grants; `GET /v1/q`
   lists only the endpoints the caller may call. `/healthz` stays open.
-- **Reload:** `kill -HUP` reloads the keys file with the certificate; a key
-  revoked is refused from the next request. The client CA file is read once, at
-  start: restart vent to change it.
+- **Options** limit a caller, each at most once:
+  - `budget=<credits>`: what it may spend a calendar month (UTC). A request past
+    it gets 429 `budget_exhausted`, with the day it renews and `Retry-After`.
+  - `rate=<n>/<s|m|h|d>`: requests in that time on each vent; past it, 429
+    `rate_limited` with `Retry-After`. A burst of `n` passes, then one request
+    per share of the window.
+  - `timeout=<duration>`: how long one run may take, below `--timeout`; past it,
+    504 `timeout`.
+  - `scan=<size>`: the bytes one run may read from files, stores and URLs; past
+    it the run is stopped and answered 422 `scan_limit`. A run is watched while
+    it goes, so one that finishes first is answered.
+  - `rows=<n>`: the rows one answer holds, below `--max-rows`.
+  - `sql=yes`: it may send its own SQL (see below).
+
+  `vent key new ... --set budget=500` gives options to a new caller, and
+  `vent key set <name> --keys keys.txt --set rate=10/s --set budget=` changes
+  them (`name=` takes one off; `--grant` replaces the grants).
+- **Credits** are what a caller's runs cost: by default 1 a CPU second, 1 a GiB
+  read and 1 a GiB answered (`--credit-weights cpu_s=1,read_gib=1,out_gib=1`).
+  Each answer's `stats.cost` says what its run cost, in those units and in
+  credits. An answer from the response cache costs nothing; every request counts
+  toward `rate`. vent keeps the raw sums by day and works credits out when asked,
+  so new weights re-price the month already spent.
+- **Several vents** behind one proxy share a budget through `--usage-dir DIR`:
+  each writes its callers' days to `DIR/<instance>.json` (`--instance`, its
+  `--listen` address by default) every 2 s and reads the others', so a budget
+  counts every vent's use, a few seconds late at worst. A vent that restarts reads
+  its own file back. Without `--usage-dir` the month lives in memory and a
+  restart forgets it.
+- **Reload:** a changed keys file is read again within a second (and on
+  `kill -HUP`, with the certificate); a key revoked is refused from the next
+  request. The client CA file is read once, at start: restart vent to change it.
 - **Start:** a non-loopback address needs `--keys`, or `--public` to serve every
   endpoint to anyone on purpose.
 - **Audit:** each request's log line names the caller (`who`, `auth`: key or

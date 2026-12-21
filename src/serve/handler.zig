@@ -82,6 +82,7 @@ const live = @import("live.zig");
 const cache = @import("cache.zig");
 const log = @import("log.zig");
 const auth = @import("auth.zig");
+const ledger = @import("ledger.zig");
 const metrics = @import("metrics.zig");
 const proto = @import("../otel/proto.zig");
 const otlp = @import("../otel/otlp.zig");
@@ -118,6 +119,8 @@ pub const Access = struct {
     scan: ?protocol.ScanCache = null,
     /// What the run cost, as its kernel reported it.
     cost: ?protocol.Cost = null,
+    /// The caller's limits from its keys file line.
+    limits: auth.Limits = .{},
     who: []const u8 = "",
     how: []const u8 = "",
     params_mac: ?[32]u8 = null,
@@ -162,6 +165,8 @@ pub const App = struct {
     sample: f64 = 1,
     /// The proxies whose X-Forwarded-For names the client.
     trusted: []const netip.Cidr = &.{},
+    /// What each caller used, and whether it may go on; null counts nothing.
+    ledger: ?*ledger.Ledger = null,
 
     pub fn serve(self: *App, ex: *server.Exchange) void {
         const t0 = clock.ms();
@@ -372,6 +377,7 @@ pub const App = struct {
         };
         acc.who = try a.dupe(u8, caller.name);
         acc.how = @tagName(caller.kind);
+        acc.limits = caller.limits;
         const named = if (acc.index) |i| acc.gen.cat.endpoints[i].name else endpoint;
         if (named) |e| if (!caller.allows(e))
             return .{ .status = 403, .msg = try std.fmt.allocPrint(a, "`{s}` may not call `{s}`", .{ caller.name, e[0..@min(e.len, 128)] }) };
@@ -456,6 +462,18 @@ pub const App = struct {
     /// caller's connection, whose hang-up cancels the run; null runs it to its
     /// end. Every way in (HTTP, MCP) calls an endpoint through here.
     pub fn execute(self: *App, a: std.mem.Allocator, i: usize, given: []params.Given, fmt: routing.Format, watch: ?std.posix.fd_t, id: *const trace.Id, acc: *Access) !Result {
+        const book = if (acc.who.len > 0) self.ledger else null;
+        const today = ledger.dayOf(std.time.timestamp());
+        if (book) |l| if (try gate(a, l, acc, today)) |refused| {
+            l.charge(acc.who, today, .{ .refused = 1 });
+            return refused;
+        };
+        const r = try self.executeRun(a, i, given, fmt, watch, id, acc);
+        if (book) |l| charge(l, acc, today);
+        return r;
+    }
+
+    fn executeRun(self: *App, a: std.mem.Allocator, i: usize, given: []params.Given, fmt: routing.Format, watch: ?std.posix.fd_t, id: *const trace.Id, acc: *Access) !Result {
         const t0 = clock.ms();
         const ep = &acc.gen.cat.endpoints[i];
         acc.endpoint = ep.name;
@@ -498,7 +516,8 @@ pub const App = struct {
         acc.queue_ns = .{ q0n, r0n };
         acc.pid = k.pid();
         var out = Outcome{};
-        const healthy = self.drive(a, watch, k, ep, bound, fmt, &out);
+        const lim = self.runLimits(acc.limits);
+        const healthy = self.drive(a, watch, k, ep.script_json, bound, fmt, lim, &out);
         acc.run_ns = .{ r0n, clock.ns() };
         self.pools.release(acc.gen.pools[i], k, healthy);
 
@@ -507,7 +526,7 @@ pub const App = struct {
             self.logKernel(id, ep.name, "the kernel exited during the run", null);
             return .{ .failure = .{ .status = 502, .code = "kernel_failed", .msg = "the query's kernel stopped; the server log has the trace id" } };
         }
-        if (out.timed_out) return .{ .failure = .{ .status = 504, .code = "timeout", .msg = "the query ran past --timeout and was cancelled" } };
+        if (out.timed_out) return .{ .failure = .{ .status = 504, .code = "timeout", .msg = "the query ran past its time and was cancelled" } };
         if (out.too_large) {
             self.logKernel(id, ep.name, "the result passed --max-response and was cancelled", null);
             return .{ .failure = .{ .status = 500, .code = "result_too_large", .msg = "the result is larger than the server answers; narrow the query" } };
@@ -520,6 +539,7 @@ pub const App = struct {
         acc.scan = st.scan_cache;
         acc.cost = st.cost;
         if (m) |e| if (st.cost) |c| e.cost(c);
+        if (limited(st)) |f| return .{ .failure = try f.say(a, lim) };
         if (m) |e| if (st.scan_cache) |sc| {
             e.scan_hits.add(sc.hits);
             e.scan_misses.add(sc.misses);
@@ -551,6 +571,7 @@ pub const App = struct {
             .written = if (!rt.reads() and out.results == 0) touched else null,
             .name = ep.name,
             .cost = st.cost,
+            .credits = self.creditsOf(st.cost),
         }, .t0 = t0 } };
     }
 
@@ -571,18 +592,41 @@ pub const App = struct {
         exited: bool = false,
     };
 
-    /// Runs `ep` in `k` to its status frame; false when the kernel must not be reused.
-    fn drive(self: *App, a: std.mem.Allocator, watch_fd: ?std.posix.fd_t, k: *kernel.Kernel, ep: *const catalog.Endpoint, bound: []const u8, fmt: routing.Format, out: *Outcome) bool {
+    /// What one run may take: the server's limits, lowered by the caller's.
+    pub const Run = struct {
+        max_rows: u64,
+        timeout_ms: u64,
+        kernel: protocol.RunLimits = .{},
+    };
+
+    pub fn runLimits(self: *const App, l: auth.Limits) Run {
+        const timeout = @min(l.timeout_ms orelse self.cfg.timeout_ms, self.cfg.timeout_ms);
+        return .{
+            .max_rows = @min(l.rows orelse self.cfg.max_rows, self.cfg.max_rows),
+            .timeout_ms = timeout,
+            .kernel = .{ .timeout_ms = if (l.timeout_ms != null) timeout else null, .max_scan_bytes = l.scan },
+        };
+    }
+
+    /// The credits a run's cost comes to, with a ledger.
+    fn creditsOf(self: *const App, cost: ?protocol.Cost) ?f64 {
+        const l = self.ledger orelse return null;
+        const c = cost orelse return null;
+        return l.weights.credits(.{ .cpu_ms = c.cpu_ms, .read_bytes = c.bytes_read orelse 0, .out_bytes = c.bytes_out });
+    }
+
+    /// Runs `script_json` in `k` to its status frame; false when the kernel must not be reused.
+    fn drive(self: *App, a: std.mem.Allocator, watch_fd: ?std.posix.fd_t, k: *kernel.Kernel, script_json: []const u8, bound: []const u8, fmt: routing.Format, lim: Run, out: *Outcome) bool {
         const run_id = k.nextId();
         var aw = std.Io.Writer.Allocating.init(a);
-        protocol.writeRun(&aw.writer, run_id, ep.script_json, bound, self.cfg.max_rows, fmt.kernel()) catch return false;
+        protocol.writeRunLimited(&aw.writer, run_id, script_json, bound, lim.max_rows, fmt.kernel(), lim.kernel) catch return false;
         if (!k.send(aw.written())) {
             out.exited = true;
             return false;
         }
         var idbuf: [24]u8 = undefined;
         const want = std.fmt.bufPrint(&idbuf, "{d}", .{run_id}) catch unreachable;
-        var deadline = clock.ms() + @as(i64, @intCast(self.cfg.timeout_ms));
+        var deadline = clock.ms() + @as(i64, @intCast(lim.timeout_ms));
         var cancelled = false;
         var watch: ?std.posix.fd_t = watch_fd;
         while (true) {
@@ -660,6 +704,8 @@ pub const App = struct {
         name: []const u8 = "",
         /// What the run cost; none for an answer from the cache.
         cost: ?protocol.Cost = null,
+        /// The credits that cost comes to, with a ledger.
+        credits: ?f64 = null,
     };
 
     /// A run's answer: the JSON envelope, or the kernel's bytes as they are in
@@ -695,7 +741,7 @@ pub const App = struct {
         if (r.written) |rows| {
             try w.print("{{\"written\":{{\"rows\":{d}}},\"stats\":{{\"elapsed_ms\":{d}", .{ rows, @max(clock.ms() - t0, 0) });
             if (r.query_ms) |q| try w.print(",\"query_ms\":{d}", .{q});
-            try writeCost(w, r.cost);
+            try writeCost(w, r.cost, r.credits);
             try w.print("}},\"trace_id\":\"{s}\"}}", .{id});
             return aw.written();
         }
@@ -705,7 +751,7 @@ pub const App = struct {
         if (r.query_ms) |q| try w.print(",\"query_ms\":{d}", .{q});
         try w.print(",\"cached\":{}", .{r.age_ms != null});
         if (r.age_ms) |age| try w.print(",\"cache_age_s\":{d}", .{age / 1000});
-        try writeCost(w, r.cost);
+        try writeCost(w, r.cost, r.credits);
         try w.print("}},\"trace_id\":\"{s}\"}}", .{id});
         return aw.written();
     }
@@ -829,11 +875,70 @@ pub const App = struct {
 };
 
 /// A run's cost inside `stats`: `,"cost":{...}`, nothing when none is known.
-fn writeCost(w: *std.Io.Writer, cost: ?protocol.Cost) !void {
+fn writeCost(w: *std.Io.Writer, cost: ?protocol.Cost, credits: ?f64) !void {
     const c = cost orelse return;
     try w.print(",\"cost\":{{\"cpu_ms\":{d},\"bytes_out\":{d}", .{ c.cpu_ms, c.bytes_out });
+    if (credits) |cr| try w.print(",\"credits\":{d:.6}", .{cr});
     if (c.bytes_read) |b| try w.print(",\"bytes_read\":{d}", .{b});
     try w.print(",\"row_groups_read\":{d},\"row_groups_skipped\":{d}}}", .{ c.row_groups_read, c.row_groups_skipped });
+}
+
+/// Whether the caller may run one more request: its rate on this vent, and its
+/// budget for the month on every vent; the refusal when not.
+fn gate(a: std.mem.Allocator, l: *ledger.Ledger, acc: *const Access, today: ledger.Day) !?App.Result {
+    if (acc.limits.rate) |rate| if (l.take(acc.who, rate, clock.ms())) |wait_ms| {
+        const secs = @max(1, (wait_ms + 999) / 1000);
+        return .{ .failure = .{ .status = 429, .code = "rate_limited", .msg = try std.fmt.allocPrint(a, "`{s}` may make {d} requests a {s}; retry in {d}s", .{ acc.who, rate.n, windowName(rate.window_ms), secs }), .extra = try retryAfter(a, secs) } };
+    };
+    if (acc.limits.budget) |budget| {
+        if (l.credits(acc.who, today) >= @as(f64, @floatFromInt(budget))) {
+            var buf: [10]u8 = undefined;
+            const next = ledger.nextMonth(today);
+            const secs: u64 = @intCast(@max(1, @as(i64, next) * std.time.s_per_day - std.time.timestamp()));
+            return .{ .failure = .{ .status = 429, .code = "budget_exhausted", .msg = try std.fmt.allocPrint(a, "`{s}` has spent its {d} credits for this month; the budget renews on {s} (UTC)", .{ acc.who, budget, ledger.isoDay(next, &buf) }), .extra = try retryAfter(a, secs) } };
+        }
+    }
+    return null;
+}
+
+/// Charges the caller what its request used: its run's cost and rows, or only
+/// the request when the cache answered or nothing ran.
+fn charge(l: *ledger.Ledger, acc: *const Access, today: ledger.Day) void {
+    const c = acc.cost orelse protocol.Cost{};
+    l.charge(acc.who, today, .{ .requests = 1, .cpu_ms = c.cpu_ms, .read_bytes = c.bytes_read orelse 0, .out_bytes = c.bytes_out, .rows = acc.rows });
+}
+
+/// The run limit a kernel says stopped a run.
+const Limited = enum {
+    timeout,
+    max_scan_bytes,
+
+    fn say(self: Limited, a: std.mem.Allocator, lim: App.Run) !App.Failure {
+        return switch (self) {
+            .timeout => .{ .status = 504, .code = "timeout", .msg = try std.fmt.allocPrint(a, "the query ran past {d} ms and was cancelled", .{lim.timeout_ms}) },
+            .max_scan_bytes => .{ .status = 422, .code = "scan_limit", .msg = try std.fmt.allocPrint(a, "the query read more than this key may in one run ({d} bytes); narrow it with filters on the columns its tables are sorted by", .{lim.kernel.max_scan_bytes orelse 0}) },
+        };
+    }
+};
+
+fn limited(st: protocol.Status) ?Limited {
+    if (!st.cancelled) return null;
+    return std.meta.stringToEnum(Limited, st.limit orelse return null);
+}
+
+fn windowName(ms: u64) []const u8 {
+    return switch (ms) {
+        1000 => "second",
+        60_000 => "minute",
+        3_600_000 => "hour",
+        else => "day",
+    };
+}
+
+fn retryAfter(a: std.mem.Allocator, secs: u64) ![]const @import("../http/response.zig").Extra {
+    const extra = try a.alloc(@import("../http/response.zig").Extra, 1);
+    extra[0] = .{ .name = "Retry-After", .value = try std.fmt.allocPrint(a, "{d}", .{secs}) };
+    return extra;
 }
 
 /// Whether `grants` cover endpoint `name`; null grants cover every one.

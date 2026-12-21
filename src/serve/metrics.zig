@@ -3,9 +3,11 @@
 //! fixes, not a client: the folder's endpoints (a request that names none counts
 //! under `endpoint=""`; a reload adds the endpoints it brings and keeps the
 //! counters of every other, so no counter restarts), the status codes vent
-//! answers (any other as `code="other"`), and the TLS groups, suites and alerts. A caller, a path or a param value is
-//! never a label, so no client can grow the series and nothing here says who
-//! asked what. Counters are atomics bumped where the thing happens; gauges
+//! answers (any other as `code="other"`), and the TLS groups, suites and alerts. A path or a param value is
+//! never a label, so no client can grow the series. A caller is a label of the
+//! `vent_caller_*` series alone, named as the keys file names it, so the series
+//! grow with the callers the operator adds and say what each one used, never
+//! what it asked: they are what budgets are watched by. Counters are atomics bumped where the thing happens; gauges
 //! (kernels, queues, connections, memory) are read when scraped. A series that
 //! has counted nothing yet is left out.
 
@@ -18,6 +20,7 @@ const kex = @import("../tls/kex.zig");
 const schedule = @import("../tls/schedule.zig");
 const tls = @import("../tls/server.zig");
 const pool = @import("pool.zig");
+const ledger = @import("ledger.zig");
 const exporter = @import("../otel/exporter.zig");
 
 pub const Counter = struct {
@@ -56,7 +59,7 @@ pub const Histogram = struct {
 };
 
 /// The status codes vent answers; any other is counted as `other`.
-const codes = [_]u16{ 200, 400, 401, 403, 404, 405, 408, 413, 414, 415, 417, 431, 499, 500, 501, 502, 503, 504, 505 };
+const codes = [_]u16{ 200, 400, 401, 403, 404, 405, 408, 413, 414, 415, 417, 422, 429, 431, 499, 500, 501, 502, 503, 504, 505 };
 
 fn codeIndex(status: u16) usize {
     return std.mem.indexOfScalar(u16, &codes, status) orelse codes.len;
@@ -113,6 +116,8 @@ pub const Metrics = struct {
     max_kernels: usize = 0,
     conns: ?*const server.Stats = null,
     slots: usize = 0,
+    /// The callers' use and budgets; null writes no `vent_caller_*` series.
+    ledger: ?*ledger.Ledger = null,
 
     pub fn init(gpa: std.mem.Allocator) Metrics {
         return .{ .gpa = gpa, .started_s = std.time.timestamp() };
@@ -249,6 +254,8 @@ pub const Metrics = struct {
         }
         if (self.tls_failed[alerts.len].get() > 0) try w.print("vent_tls_handshake_failures_total{{alert=\"none\"}} {d}\n", .{self.tls_failed[alerts.len].get()});
 
+        if (self.ledger) |l| try writeCallers(w, l);
+
         try head(w, "vent_reloads_total", "counter", "Reloads of the keys file, the TLS certificate and the served folder, by result");
         for (std.enums.values(Reload)) |what| for ([_]bool{ true, false }) |ok| {
             const n = self.reloads.getPtrConst(what)[@intFromBool(ok)].get();
@@ -335,6 +342,62 @@ pub const Metrics = struct {
         }
     }
 };
+
+/// What each caller used on this vent since it started, and each budget with the
+/// credits spent against it this month on every vent (so the month is the same
+/// on each vent: take the max, not the sum, across them).
+fn writeCallers(w: *std.Io.Writer, l: *ledger.Ledger) !void {
+    const series = [_]struct { name: []const u8, kind: []const u8, text: []const u8 }{
+        .{ .name = "vent_caller_requests_total", .kind = "counter", .text = "Requests a caller made that were let through, by caller" },
+        .{ .name = "vent_caller_refused_total", .kind = "counter", .text = "Requests refused for a caller's budget or rate, by caller" },
+        .{ .name = "vent_caller_cpu_seconds_total", .kind = "counter", .text = "CPU time a caller's runs took, by caller" },
+        .{ .name = "vent_caller_read_bytes_total", .kind = "counter", .text = "Bytes a caller's runs read, by caller" },
+        .{ .name = "vent_caller_result_bytes_total", .kind = "counter", .text = "Bytes of the results a caller got, by caller" },
+        .{ .name = "vent_caller_rows_total", .kind = "counter", .text = "Rows a caller got, by caller" },
+    };
+    inline for (series, 0..) |s, j| {
+        try head(w, s.name, s.kind, s.text);
+        const Ctx = struct {
+            w: *std.Io.Writer,
+            fn one(ctx: @This(), caller: []const u8, u: ledger.Usage) anyerror!void {
+                const v: u64 = switch (j) {
+                    0 => u.requests,
+                    1 => u.refused,
+                    2 => u.cpu_ms,
+                    3 => u.read_bytes,
+                    4 => u.out_bytes,
+                    else => u.rows,
+                };
+                if (v == 0) return;
+                try ctx.w.print("{s}{{caller=", .{s.name});
+                try label(ctx.w, caller);
+                if (j == 2) try ctx.w.print("}} {d}.{d:0>3}\n", .{ v / 1000, v % 1000 }) else try ctx.w.print("}} {d}\n", .{v});
+            }
+        };
+        try l.eachSinceStart(Ctx{ .w = w }, Ctx.one);
+    }
+    const today = ledger.dayOf(std.time.timestamp());
+    try head(w, "vent_caller_budget_credits", "gauge", "The credits a caller may spend a calendar month (UTC), by caller");
+    const Budget = struct {
+        w: *std.Io.Writer,
+        fn one(ctx: @This(), caller: []const u8, budget: u64, _: f64) anyerror!void {
+            try ctx.w.writeAll("vent_caller_budget_credits{caller=");
+            try label(ctx.w, caller);
+            try ctx.w.print("}} {d}\n", .{budget});
+        }
+    };
+    try l.eachBudget(today, Budget{ .w = w }, Budget.one);
+    try head(w, "vent_caller_month_credits", "gauge", "The credits a caller with a budget spent this calendar month (UTC) on every vent, by caller");
+    const Spent = struct {
+        w: *std.Io.Writer,
+        fn one(ctx: @This(), caller: []const u8, _: u64, spent: f64) anyerror!void {
+            try ctx.w.writeAll("vent_caller_month_credits{caller=");
+            try label(ctx.w, caller);
+            try ctx.w.print("}} {d:.6}\n", .{spent});
+        }
+    };
+    try l.eachBudget(today, Spent{ .w = w }, Spent.one);
+}
 
 /// vent's version and its process: start time, memory, CPU and open files, its
 /// kernels apart.

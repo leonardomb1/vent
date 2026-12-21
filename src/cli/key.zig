@@ -1,26 +1,24 @@
 //! `vent key`: the keys file's lines, written so no one handles hashes by hand.
 //!
-//!   vent key new <name> --keys FILE --grant GLOB [--grant GLOB ...]
+//!   vent key new <name> --keys FILE --grant GLOB [--grant GLOB ...] [--set K=V ...]
 //!       a new API key, printed once on stdout; FILE keeps only its SHA-256.
-//!       A --grant may also list globs separated by `,`.
+//!       A --grant may also list globs separated by `,`; --set gives an option
+//!       (auth.zig: budget, rate, timeout, scan, rows, sql).
 //!   vent key new <name> --keys FILE --grant GLOB ... --cert
 //!       a client certificate whose common name is <name> (with --tls-client-ca)
+//!   vent key set <name> --keys FILE [--grant GLOB ...] [--set K=V ...]
+//!       changes a caller's grants (--grant replaces them all) or options
+//!       (`K=` takes one off)
 //!   vent key revoke <name> --keys FILE
 //!
-//! FILE is created readable by its owner only when missing; a FILE that is a
-//! symlink is changed where it points. Each change holds a lock on FILE's
-//! directory from the read to the rename, so two `vent key` runs never lose each
-//! other's change, and writes the whole file anew: a temporary file beside it,
-//! under a random name and created exclusively, so nothing planted there is
-//! followed, with FILE's mode and owner, synced, then renamed over it, so a reader
-//! sees the old file or the new one whole. An owner that cannot be kept refuses
-//! the change: the file would be the caller's, which vent may not read. A running
-//! vent takes the change on SIGHUP.
+//! The file is changed as serve/keyfile.zig says: locked, written whole and
+//! renamed into place. A running vent takes the change within a second.
 
 const std = @import("std");
 const auth = @import("../serve/auth.zig");
+const keyfile = @import("../serve/keyfile.zig");
 
-const usage = "usage: vent key new <name> --keys FILE --grant GLOB [--grant GLOB ...] [--cert]\n       vent key revoke <name> --keys FILE\n";
+const usage = "usage: vent key new <name> --keys FILE --grant GLOB [--grant GLOB ...] [--set K=V ...] [--cert]\n       vent key set <name> --keys FILE [--grant GLOB ...] [--set K=V ...]\n       vent key revoke <name> --keys FILE\n";
 
 pub fn run(gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
     if (args.len < 2) {
@@ -35,6 +33,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer
     defer arena.deinit();
     const a = arena.allocator();
     var grants: std.ArrayList([]const u8) = .empty;
+    var sets: std.ArrayList([]const u8) = .empty;
     var i: usize = 2;
     while (i < args.len) : (i += 1) {
         const f = args[i];
@@ -42,7 +41,7 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer
             cert = true;
             continue;
         }
-        if (!std.mem.eql(u8, f, "--keys") and !std.mem.eql(u8, f, "--grant")) {
+        if (!std.mem.eql(u8, f, "--keys") and !std.mem.eql(u8, f, "--grant") and !std.mem.eql(u8, f, "--set")) {
             try err.print("error: unknown option `{s}` for `vent key`\n{s}", .{ f, usage });
             return 2;
         }
@@ -53,6 +52,8 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer
         }
         if (std.mem.eql(u8, f, "--keys")) {
             path = args[i];
+        } else if (std.mem.eql(u8, f, "--set")) {
+            try sets.append(a, args[i]);
         } else {
             var it = std.mem.splitScalar(u8, args[i], ',');
             while (it.next()) |g| try grants.append(a, g);
@@ -66,161 +67,60 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer
         try err.print("error: the name `{s}` takes letters, digits, `.`, `_`, `-` and `@`\n", .{name});
         return 2;
     }
-    const new = std.mem.eql(u8, sub, "new");
-    if (!new and !std.mem.eql(u8, sub, "revoke")) {
-        try err.print("error: `vent key {s}`: the subcommands are new and revoke\n", .{sub});
+    const Sub = enum { new, set, revoke };
+    const which = std.meta.stringToEnum(Sub, sub) orelse {
+        try err.print("error: `vent key {s}`: the subcommands are new, set and revoke\n", .{sub});
         return 2;
-    }
-    const real = std.fs.cwd().realpathAlloc(a, file) catch |e| switch (e) {
-        error.FileNotFound => if (std.posix.fstatat(std.fs.cwd().fd, file, std.posix.AT.SYMLINK_NOFOLLOW)) |_| {
-            try err.print("error: `{s}` is a symlink to a file that does not exist; create it, or point --keys at it\n", .{file});
-            return 1;
-        } else |_| file,
-        else => {
-            try err.print("error: cannot resolve `{s}`: {s}\n", .{ file, @errorName(e) });
-            return 1;
-        },
     };
-    var dir = std.fs.cwd().openDir(std.fs.path.dirname(real) orelse ".", .{ .iterate = true }) catch |e| {
-        try err.print("error: cannot open the directory of `{s}`: {s}\n", .{ file, @errorName(e) });
-        return 1;
-    };
-    defer dir.close();
-    std.posix.flock(dir.fd, std.posix.LOCK.EX) catch |e| {
-        try err.print("error: cannot lock the directory of `{s}`: {s}\n", .{ file, @errorName(e) });
-        return 1;
-    };
-    const at = Place{ .dir = dir, .base = std.fs.path.basename(real), .shown = file };
-    return if (new) add(a, at, name, grants.items, cert, out, err) else revoke(a, at, name, err);
-}
-
-/// The keys file: the directory holding it, locked, and its name there.
-const Place = struct { dir: std.fs.Dir, base: []const u8, shown: []const u8 };
-
-fn existing(a: std.mem.Allocator, at: Place, err: *std.Io.Writer) !?[]const u8 {
-    const text = at.dir.readFileAlloc(a, at.base, 4 << 20) catch |e| switch (e) {
-        error.FileNotFound => return "",
-        else => {
-            try err.print("error: cannot read `{s}`: {s}\n", .{ at.shown, @errorName(e) });
-            return null;
-        },
-    };
-    var why = auth.Refusal{};
-    _ = auth.parse(a, text, at.shown, &why) catch {
-        try err.print("error: {s}\n", .{why.msg});
-        return null;
-    };
-    return text;
-}
-
-fn add(a: std.mem.Allocator, at: Place, name: []const u8, grants: []const []const u8, cert: bool, out: *std.Io.Writer, err: *std.Io.Writer) !u8 {
-    if (grants.len == 0) {
+    if (which == .new and grants.items.len == 0) {
         try err.writeAll("error: a new key needs --grant GLOB, such as `finance/*` or `*`\n");
         return 2;
     }
-    for (grants) |g| if (!auth.validGlob(g)) {
-        try err.print("error: `{s}` is not an endpoint glob (letters, digits, `-`, `_`, `/`, `*`, and `[` `]` of a path param)\n", .{g});
-        return 2;
-    };
-    const text = try existing(a, at, err) orelse return 1;
-    var why = auth.Refusal{};
-    const callers = auth.parse(a, text, at.shown, &why) catch unreachable;
-    for (callers) |c| if (std.mem.eql(u8, c.name, name)) {
-        try err.print("error: `{s}` is already in `{s}`; revoke it first to replace it\n", .{ name, at.shown });
-        return 1;
-    };
+    var why = keyfile.Refusal{};
+    var kf = keyfile.open(a, file, &why) catch |e| return fail(e, &why, err);
+    defer kf.close();
+    const text = kf.read(a, &why) catch |e| return fail(e, &why, err);
     var key: [auth.key_len]u8 = undefined;
     defer std.crypto.secureZero(u8, &key);
-    var line: std.Io.Writer.Allocating = .init(a);
-    try line.writer.writeAll(text);
-    if (text.len > 0 and text[text.len - 1] != '\n') try line.writer.writeByte('\n');
-    if (cert) {
-        try line.writer.print("{s} cert ", .{name});
-    } else {
-        key = auth.newKey();
-        try line.writer.print("{s} {s} ", .{ name, &auth.hashHex(&key) });
-    }
-    for (grants, 0..) |g, j| {
-        if (j > 0) try line.writer.writeByte(',');
-        try line.writer.writeAll(g);
-    }
-    try line.writer.writeByte('\n');
-    if (!try replace(at, line.written(), err)) return 1;
-    if (cert) {
-        try err.print("added the certificate name `{s}` to `{s}`; a running vent takes it on SIGHUP\n", .{ name, at.shown });
-    } else {
-        try out.print("{s}\n", .{&key});
-        try err.print("`{s}` keeps only this key's SHA-256: store the key now, it is not shown again; a running vent takes it on SIGHUP\n", .{at.shown});
-    }
-    return 0;
-}
-
-fn revoke(a: std.mem.Allocator, at: Place, name: []const u8, err: *std.Io.Writer) !u8 {
-    const text = try existing(a, at, err) orelse return 1;
-    var kept: std.Io.Writer.Allocating = .init(a);
-    var found = false;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        var fields = std.mem.tokenizeAny(u8, line, " \t");
-        const first = fields.next() orelse "";
-        if (line.len > 0 and line[0] != '#' and std.mem.eql(u8, first, name)) {
-            found = true;
-            continue;
-        }
-        if (raw.len == 0 and lines.peek() == null) break;
-        try kept.writer.print("{s}\n", .{raw});
-    }
-    if (!found) {
-        try err.print("error: `{s}` is not in `{s}`\n", .{ name, at.shown });
-        return 1;
-    }
-    if (!try replace(at, kept.written(), err)) return 1;
-    try err.print("revoked `{s}` in `{s}`; a running vent drops it on SIGHUP\n", .{ name, at.shown });
-    return 0;
-}
-
-/// Puts `text` in place of the keys file, as the header says; false once the
-/// reason it could not is on `err`, the file left as it was.
-fn replace(at: Place, text: []const u8, err: *std.Io.Writer) !bool {
-    replaceFile(at, text) catch |e| {
-        if (e == error.OwnerNotKept) {
-            try err.print("error: cannot keep the owner of `{s}`: run `vent key` as its owner or as root; nothing was changed\n", .{at.shown});
-        } else try err.print("error: cannot write `{s}`: {s}\n", .{ at.shown, @errorName(e) });
-        return false;
+    const next = switch (which) {
+        .new => blk: {
+            var limits = auth.Limits{};
+            keyfile.apply(&limits, sets.items, &why) catch |e| return fail(e, &why, err);
+            var hash: ?[32]u8 = null;
+            if (!cert) {
+                key = auth.newKey();
+                var h: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(&key, &h, .{});
+                hash = h;
+            }
+            break :blk keyfile.add(a, text, file, .{ .name = name, .hash = hash, .grants = grants.items, .limits = limits }, &why) catch |e| return fail(e, &why, err);
+        },
+        .set => blk: {
+            var c = keyfile.find(a, text, file, name, &why) catch |e| return fail(e, &why, err);
+            if (grants.items.len > 0) c.grants = grants.items;
+            keyfile.apply(&c.limits, sets.items, &why) catch |e| return fail(e, &why, err);
+            break :blk keyfile.change(a, text, file, &c, &why) catch |e| return fail(e, &why, err);
+        },
+        .revoke => keyfile.revoke(a, text, file, name, &why) catch |e| return fail(e, &why, err),
     };
-    return true;
-}
-
-/// Gives `f` the owner `o` (uid, gid). fchown changes both or neither, so one
-/// that fails leaves the file as the caller's, which vent may not read: the
-/// change is refused rather than written.
-fn keepOwner(f: std.fs.File, o: [2]u32) !void {
-    std.posix.fchown(f.handle, o[0], o[1]) catch return error.OwnerNotKept;
-}
-
-fn replaceFile(at: Place, text: []const u8) !void {
-    var mode: std.fs.File.Mode = 0o600;
-    var owner: ?[2]u32 = null;
-    if (std.posix.fstatat(at.dir.fd, at.base, 0)) |st| {
-        mode = st.mode & 0o777;
-        owner = .{ st.uid, st.gid };
-    } else |e| if (e != error.FileNotFound) return e;
-    var rnd: [8]u8 = undefined;
-    std.crypto.random.bytes(&rnd);
-    var name_buf: [std.fs.max_name_bytes]u8 = undefined;
-    const tmp = try std.fmt.bufPrint(&name_buf, ".{s}.{x}.tmp", .{ at.base[0..@min(at.base.len, 200)], &rnd });
-    const f = try at.dir.createFile(tmp, .{ .exclusive = true, .mode = 0o600 });
-    errdefer at.dir.deleteFile(tmp) catch {};
-    {
-        defer f.close();
-        if (owner) |o| try keepOwner(f, o);
-        try f.writeAll(text);
-        try f.chmod(mode);
-        try f.sync();
+    kf.replace(next, &why) catch |e| return fail(e, &why, err);
+    switch (which) {
+        .new => if (cert) {
+            try err.print("added the certificate name `{s}` to `{s}`; a running vent takes it within a second\n", .{ name, file });
+        } else {
+            try out.print("{s}\n", .{&key});
+            try err.print("`{s}` keeps only this key's SHA-256: store the key now, it is not shown again; a running vent takes it within a second\n", .{file});
+        },
+        .set => try err.print("changed `{s}` in `{s}`; a running vent takes it within a second\n", .{ name, file }),
+        .revoke => try err.print("revoked `{s}` in `{s}`; a running vent drops it within a second\n", .{ name, file }),
     }
-    try at.dir.rename(tmp, at.base);
-    std.posix.fsync(at.dir.fd) catch {};
+    return 0;
+}
+
+fn fail(e: anyerror, why: *const keyfile.Refusal, err: *std.Io.Writer) !u8 {
+    if (e != error.Refused) return e;
+    try err.print("error: {s}\n", .{why.msg});
+    return 1;
 }
 
 test "key: new, a duplicate refused, revoke" {
@@ -332,12 +232,21 @@ test "key: a keys file reached by a symlink is changed where it lives" {
     try std.testing.expectEqualStrings("b cert *\n", text);
 }
 
-test "key: an owner that cannot be kept is refused, not dropped" {
-    if (std.os.linux.geteuid() == 0) return error.SkipZigTest;
+test "key: set changes a caller's options and grants, and refuses a bad value" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const f = try tmp.dir.createFile("k", .{});
-    defer f.close();
-    try keepOwner(f, .{ std.os.linux.geteuid(), std.os.linux.getegid() });
-    try std.testing.expectError(error.OwnerNotKept, keepOwner(f, .{ 0, 0 }));
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const dir = try tmp.dir.realpathAlloc(a, ".");
+    const file = try std.fs.path.join(a, &.{ dir, "keys.txt" });
+    var obuf: [256]u8 = undefined;
+    var ebuf: [4096]u8 = undefined;
+    var o = std.Io.Writer.fixed(&obuf);
+    var e = std.Io.Writer.fixed(&ebuf);
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.allocator, &.{ "new", "bob", "--keys", file, "--grant", "funds/*", "--set", "budget=100", "--cert" }, &o, &e));
+    try std.testing.expectEqual(@as(u8, 0), try run(std.testing.allocator, &.{ "set", "bob", "--keys", file, "--set", "rate=10/s", "--set", "budget=", "--grant", "*" }, &o, &e));
+    try std.testing.expectEqualStrings("bob cert * rate=10/s\n", try tmp.dir.readFileAlloc(a, "keys.txt", 1 << 16));
+    try std.testing.expectEqual(@as(u8, 1), try run(std.testing.allocator, &.{ "set", "bob", "--keys", file, "--set", "rows=many" }, &o, &e));
+    try std.testing.expectEqual(@as(u8, 1), try run(std.testing.allocator, &.{ "set", "nobody", "--keys", file, "--set", "rows=5" }, &o, &e));
 }

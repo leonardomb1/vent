@@ -1,7 +1,7 @@
 //! Who may call what: the keys file (`--keys`), one caller per line.
 //!
-//!     <name> <sha256 of its key, hex> <glob>[,<glob>...]
-//!     <name> cert <glob>[,<glob>...]
+//!     <name> <sha256 of its key, hex> <glob>[,<glob>...] [<option>=<value> ...]
+//!     <name> cert <glob>[,<glob>...] [<option>=<value> ...]
 //!
 //! The first form is an API key, sent as `Authorization: Bearer <key>`. vent keeps
 //! only its SHA-256, so the file holds no secret, and a key is random enough (32
@@ -9,20 +9,46 @@
 //! whose common name is <name>, with `--tls-client-ca`. A glob is an endpoint name
 //! in which `*` matches any run of characters, `/` included: `finance/*` is every
 //! endpoint under finance/, `*` every endpoint. A line starting with `#` is a
-//! comment. `vent key new` writes the lines; nothing else need touch the file.
+//! comment. `vent key` and the admin API write the lines; nothing else need
+//! touch the file.
+//!
+//! Options limit a caller, each at most once, in any order:
+//!
+//!     budget=<credits>    credits it may spend a calendar month (UTC), counted
+//!                         from what its runs cost (ledger.zig)
+//!     rate=<n>/<s|m|h|d>  requests it may make in that time, on each vent
+//!     timeout=<duration>  how long one run may take, below --timeout
+//!     scan=<size>         bytes one run may read from files, stores and URLs
+//!     rows=<n>            rows one answer may hold, below --max-rows
+//!     sql=yes             it may send its own SQL to /v1/sql
 //!
 //! A key is checked against every key line in constant time, so the time an
 //! answer takes says nothing about which keys exist.
 
 const std = @import("std");
+const units = @import("../base/units.zig");
 
 pub const Kind = enum { key, cert };
+
+/// Requests a caller may make in `window_ms`.
+pub const Rate = struct { n: u32, window_ms: u64 };
+
+/// What the options of a caller's line limit; null leaves the server's own.
+pub const Limits = struct {
+    budget: ?u64 = null,
+    rate: ?Rate = null,
+    timeout_ms: ?u64 = null,
+    scan: ?u64 = null,
+    rows: ?u64 = null,
+    sql: bool = false,
+};
 
 pub const Caller = struct {
     name: []const u8,
     kind: Kind,
     hash: [32]u8 = [_]u8{0} ** 32,
     grants: []const []const u8,
+    limits: Limits = .{},
 
     /// Whether this caller may call the endpoint `endpoint`.
     pub fn allows(self: *const Caller, endpoint: []const u8) bool {
@@ -95,7 +121,6 @@ pub fn parse(a: std.mem.Allocator, text: []const u8, path: []const u8, why: *Ref
         const name = fields.next().?;
         const secret = fields.next() orelse return refuse(why, "{s}:{d}: a line is `<name> <sha256> <globs>` or `<name> cert <globs>`", .{ path, n });
         const globs = fields.next() orelse return refuse(why, "{s}:{d}: `{s}` grants no endpoint; add globs such as `finance/*`", .{ path, n, clip(name) });
-        if (fields.next() != null) return refuse(why, "{s}:{d}: a line has three fields; separate globs with `,` and no space", .{ path, n });
         if (!validName(name)) return refuse(why, "{s}:{d}: the name `{s}` takes letters, digits, `.`, `_`, `-` and `@`", .{ path, n, clip(name) });
         for (callers.items) |c| if (std.mem.eql(u8, c.name, name)) return refuse(why, "{s}:{d}: `{s}` is listed twice", .{ path, n, clip(name) });
         var c = Caller{ .name = name, .kind = .key, .grants = &.{} };
@@ -112,9 +137,82 @@ pub fn parse(a: std.mem.Allocator, text: []const u8, path: []const u8, why: *Ref
             try gl.append(a, g);
         }
         c.grants = gl.items;
+        var seen: std.EnumSet(Option) = .initEmpty();
+        while (fields.next()) |f| {
+            const eq = std.mem.indexOfScalar(u8, f, '=') orelse return refuse(why, "{s}:{d}: `{s}` is not an option; separate globs with `,` and no space, and give options as name=value ({s})", .{ path, n, clip(f), option_names });
+            const opt = std.meta.stringToEnum(Option, f[0..eq]) orelse return refuse(why, "{s}:{d}: `{s}` is not an option; the options are {s}", .{ path, n, clip(f[0..eq]), option_names });
+            if (seen.contains(opt)) return refuse(why, "{s}:{d}: `{s}` is given twice for `{s}`", .{ path, n, @tagName(opt), clip(name) });
+            seen.insert(opt);
+            setOption(&c.limits, opt, f[eq + 1 ..]) catch return refuse(why, "{s}:{d}: `{s}`: {s}", .{ path, n, clip(f), optionHelp(opt) });
+        }
         try callers.append(a, c);
     }
     return callers.items;
+}
+
+pub const Option = enum { budget, rate, timeout, scan, rows, sql };
+
+const option_names = "budget, rate, timeout, scan, rows and sql";
+
+fn optionHelp(o: Option) []const u8 {
+    return switch (o) {
+        .budget => "budget takes the credits a month, a whole number",
+        .rate => "rate takes requests per time, such as 60/m (s, m, h or d)",
+        .timeout => "timeout takes a duration, such as 30s",
+        .scan => "scan takes a size, such as 10GB",
+        .rows => "rows takes a whole number above 0",
+        .sql => "sql takes yes or no",
+    };
+}
+
+/// Sets option `o` of `l` from its text; error.Bad when the text is not one.
+pub fn setOption(l: *Limits, o: Option, v: []const u8) error{Bad}!void {
+    switch (o) {
+        .budget => l.budget = std.fmt.parseInt(u64, v, 10) catch return error.Bad,
+        .rate => {
+            const slash = std.mem.indexOfScalar(u8, v, '/') orelse return error.Bad;
+            const count = std.fmt.parseInt(u32, v[0..slash], 10) catch return error.Bad;
+            if (count == 0) return error.Bad;
+            const per = v[slash + 1 ..];
+            const window: u64 = if (std.mem.eql(u8, per, "s")) 1000 else if (std.mem.eql(u8, per, "m")) 60_000 else if (std.mem.eql(u8, per, "h")) 3_600_000 else if (std.mem.eql(u8, per, "d")) 86_400_000 else return error.Bad;
+            l.rate = .{ .n = count, .window_ms = window };
+        },
+        .timeout => l.timeout_ms = (units.duration(v) orelse return error.Bad),
+        .scan => l.scan = units.size(v) orelse return error.Bad,
+        .rows => {
+            const r = std.fmt.parseInt(u64, v, 10) catch return error.Bad;
+            if (r == 0) return error.Bad;
+            l.rows = r;
+        },
+        .sql => l.sql = if (std.mem.eql(u8, v, "yes")) true else if (std.mem.eql(u8, v, "no")) false else return error.Bad,
+    }
+    if (l.timeout_ms) |ms| if (ms == 0) return error.Bad;
+}
+
+/// Writes `c` as its keys file line, without the newline, options in a fixed order.
+pub fn writeLine(w: *std.Io.Writer, c: *const Caller) !void {
+    try w.writeAll(c.name);
+    if (c.kind == .cert) try w.writeAll(" cert ") else try w.print(" {s} ", .{&std.fmt.bytesToHex(c.hash, .lower)});
+    for (c.grants, 0..) |g, j| {
+        if (j > 0) try w.writeByte(',');
+        try w.writeAll(g);
+    }
+    try writeOptions(w, c.limits);
+}
+
+/// The options of `l` that differ from the defaults, each with a space before it.
+pub fn writeOptions(w: *std.Io.Writer, l: Limits) !void {
+    if (l.budget) |b| try w.print(" budget={d}", .{b});
+    if (l.rate) |r| try w.print(" rate={d}/{s}", .{ r.n, switch (r.window_ms) {
+        1000 => "s",
+        60_000 => "m",
+        3_600_000 => "h",
+        else => "d",
+    } });
+    if (l.timeout_ms) |ms| if (ms % 1000 == 0) try w.print(" timeout={d}s", .{ms / 1000}) else try w.print(" timeout={d}ms", .{ms});
+    if (l.scan) |s| try w.print(" scan={d}", .{s});
+    if (l.rows) |r| try w.print(" rows={d}", .{r});
+    if (l.sql) try w.writeAll(" sql=yes");
 }
 
 fn clip(s: []const u8) []const u8 {
@@ -213,7 +311,11 @@ test "auth.parse: keys, certs, comments, and refusals with a line number" {
         .{ "ops abc *\n", "keys.txt:1: `ops`'s key hash is not 64 hex digits" },
         .{ "ops cert\n", "keys.txt:1: `ops` grants no endpoint" },
         .{ "a cert x\na cert y\n", "keys.txt:2: `a` is listed twice" },
-        .{ "a cert x y\n", "keys.txt:1: a line has three fields" },
+        .{ "a cert x y\n", "keys.txt:1: `y` is not an option" },
+        .{ "a cert x nope=1\n", "keys.txt:1: `nope` is not an option; the options are" },
+        .{ "a cert x rate=5\n", "keys.txt:1: `rate=5`: rate takes requests per time" },
+        .{ "a cert x budget=9 budget=9\n", "keys.txt:1: `budget` is given twice" },
+        .{ "a cert x timeout=0\n", "keys.txt:1: `timeout=0`: timeout takes a duration" },
         .{ "a cert ../etc\n", "keys.txt:1: `../etc` is not an endpoint glob" },
         .{ "a b\n", "keys.txt:1: `a` grants no endpoint" },
     };
@@ -244,4 +346,26 @@ fn fuzzKeys(_: void, input: []const u8) anyerror!void {
 
 test "fuzz: auth.parse takes a keys file or refuses it, never a bad name" {
     try std.testing.fuzz({}, fuzzKeys, .{ .corpus = &.{ "ops 3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c3f1c *\nalice cert finance/*,hr/x\n# c\n", "a cert x\na cert y\n" } });
+}
+
+test "auth.parse: options limit a caller, and a line written back reads the same" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var why = Refusal{};
+    const line = "bob cert funds/*,sql budget=500 rate=60/m timeout=20s scan=1073741824 rows=500 sql=yes";
+    const callers = try parse(a, line, "keys.txt", &why);
+    const l = callers[0].limits;
+    try std.testing.expectEqual(@as(?u64, 500), l.budget);
+    try std.testing.expectEqual(@as(u32, 60), l.rate.?.n);
+    try std.testing.expectEqual(@as(u64, 60_000), l.rate.?.window_ms);
+    try std.testing.expectEqual(@as(?u64, 20_000), l.timeout_ms);
+    try std.testing.expectEqual(@as(?u64, 1 << 30), l.scan);
+    try std.testing.expect(l.sql);
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeLine(&w, &callers[0]);
+    try std.testing.expectEqualStrings(line, w.buffered());
+    const plain = try parse(a, "ops cert *", "keys.txt", &why);
+    try std.testing.expectEqual(Limits{}, plain[0].limits);
 }

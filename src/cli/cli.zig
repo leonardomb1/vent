@@ -12,7 +12,10 @@
 //! every endpoint is meant for anyone. SIGHUP reloads the certificate, the key
 //! and the keys file from the same paths: a renewed certificate or a new key is
 //! served without a restart, and a file that no longer loads keeps the one in use
-//! (the log says why). SIGHUP also reopens `--log-file`, and reloads the folder
+//! (the log says why). A keys file that changes (`vent key`, the admin API) is
+//! reloaded within a second without a signal. With keys, what each caller uses is
+//! counted for its budget (serve/ledger.zig), across the vents that share
+//! `--usage-dir`. SIGHUP also reopens `--log-file`, and reloads the folder
 //! (as `--watch` does when a file in it changes): the new files are served once
 //! basalt accepts every one, the requests already in finish on the old, and a
 //! folder basalt refuses leaves the last good one served (serve/live.zig).
@@ -41,6 +44,7 @@ const tls = @import("../tls/server.zig");
 const identity = @import("../tls/identity.zig");
 const peer = @import("../tls/peer.zig");
 const auth = @import("../serve/auth.zig");
+const ledger = @import("../serve/ledger.zig");
 const key_cmd = @import("key.zig");
 const cdc_cmd = @import("cdc.zig");
 const metrics = @import("../serve/metrics.zig");
@@ -484,6 +488,36 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
         gpa.free(body_dir);
     }
 
+    const weights = if (opts.credit_weights) |cw| ledger.Weights.parse(cw) orelse {
+        try err.print("error: --credit-weights `{s}`: give cpu_s=, read_gib= and out_gib= with numbers from 0, such as cpu_s=1,read_gib=1,out_gib=1\n", .{cw});
+        return 2;
+    } else ledger.Weights{};
+    var inst_buf: [64]u8 = undefined;
+    const inst = opts.instance orelse instanceOf(opts.listen, &inst_buf);
+    if (!ledger.validInstance(inst)) {
+        try err.print("error: --instance `{s}` takes letters, digits, `.`, `_` and `-`\n", .{inst});
+        return 2;
+    }
+    if (opts.usage_dir != null and keys == null) {
+        try err.writeAll("error: --usage-dir keeps what callers used, and callers come from --keys: give it too\n");
+        return 2;
+    }
+    if (opts.usage_dir) |d| std.fs.cwd().makePath(d) catch |e| {
+        try err.print("error: cannot make the usage folder `{s}`: {s}\n", .{ d, @errorName(e) });
+        return 1;
+    };
+    var book = ledger.Ledger.init(gpa, opts.usage_dir, inst, weights) catch |e| {
+        try err.print("error: cannot read the usage folder `{s}`: {s}\n", .{ opts.usage_dir orelse "", @errorName(e) });
+        return 1;
+    };
+    defer book.deinit();
+    defer book.flush(ledger.dayOf(std.time.timestamp()));
+    if (keys) |k| {
+        book.setBudgets(k);
+        mets.ledger = &book;
+    }
+    var keys_stamp = if (opts.keys) |path| stampOf(path) else null;
+
     var app = handler.App{
         .gpa = gpa,
         .live = &lv,
@@ -498,6 +532,7 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
         .tracer = if (tracer) |*t| t else null,
         .sample = opts.otlp_sample orelse 1,
         .trusted = opts.trusted_proxy.slice(),
+        .ledger = if (keys != null) &book else null,
     };
     const listener = server.Listener.open(addr) catch |e| {
         try err.print("error: cannot listen on {s}: {s}\n", .{ opts.listen, @errorName(e) });
@@ -576,8 +611,10 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
             lg.reopen();
             if (https) mets.reload(.tls, reload(gpa, &opts, &tls_cfg, &idents, &lg));
             if (opts.keys != null) {
+                keys_stamp = stampOf(opts.keys.?);
                 if (reloadKeys(gpa, opts.keys.?, &app, &lg)) |k| {
                     keys = k;
+                    book.setBudgets(k);
                     mets.reload(.keys, true);
                 } else mets.reload(.keys, false);
             }
@@ -596,7 +633,19 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
         if (now - last_reap >= 1000) {
             pools.reap(now);
             last_reap = now;
+            if (opts.keys) |path| {
+                const seen = stampOf(path);
+                if (!std.meta.eql(seen, keys_stamp)) {
+                    keys_stamp = seen;
+                    if (reloadKeys(gpa, path, &app, &lg)) |k| {
+                        keys = k;
+                        book.setBudgets(k);
+                        mets.reload(.keys, true);
+                    } else mets.reload(.keys, false);
+                }
+            }
         }
+        if (keys != null) book.tick(now);
     }
     var stopping = lg.line(gpa, .info);
     _ = stopping.str("msg", "stopping: finishing the requests in flight");
@@ -735,6 +784,21 @@ fn retire(gpa: std.mem.Allocator, idents: *std.ArrayList(Held), cfg: *tls.Config
         }
         i += 1;
     }
+}
+
+/// What tells a changed keys file apart: its inode, size and modification
+/// time, through a symlink; null when it cannot be read.
+fn stampOf(path: []const u8) ?[3]i128 {
+    const st = std.fs.cwd().statFile(path) catch return null;
+    return .{ @intCast(st.inode), @intCast(st.size), st.mtime };
+}
+
+/// The instance name a --listen address gives: its characters an instance name
+/// may hold, the rest as `_`.
+fn instanceOf(listen: []const u8, buf: *[64]u8) []const u8 {
+    const n = @min(listen.len, buf.len);
+    for (listen[0..n], buf[0..n]) |c, *o| o.* = if (std.ascii.isAlphanumeric(c) or c == '.' or c == '-') c else '_';
+    return buf[0..n];
 }
 
 fn loadKeys(gpa: std.mem.Allocator, path: []const u8, why: *auth.Refusal) !*auth.Keys {

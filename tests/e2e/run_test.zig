@@ -36,6 +36,8 @@ const Opts = struct {
     root: ?[]const u8 = null,
     /// Where request bodies of rows are written; none when empty.
     body_dir: []const u8 = "",
+    /// What callers used and may still use; none counts nothing.
+    ledger: ?*vent.ledger.Ledger = null,
 };
 
 const Harness = struct {
@@ -91,7 +93,9 @@ const Harness = struct {
             .metrics = &h.metrics,
             .tracer = opts.tracer,
             .trusted = opts.trusted,
+            .ledger = opts.ledger,
         };
+        h.metrics.ledger = opts.ledger;
         h.ident = null;
         if (opts.tls) {
             var why = vent.tls_identity.Refusal{};
@@ -774,6 +778,87 @@ test "e2e: API keys: who calls, what each may call, and what the log keeps" {
     try std.testing.expect(std.mem.indexOf(u8, logged, &fin) == null);
     try std.testing.expect(std.mem.indexOf(u8, logged, &ops) == null);
     try std.testing.expect(std.mem.indexOf(u8, logged, "1995-01-01") == null);
+}
+
+test "e2e: a caller's limits: its rate, its month's budget, its rows and the bytes one run may read" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const fast = vent.auth.newKey();
+    const thin = vent.auth.newKey();
+    const tiny = vent.auth.newKey();
+    const text = try std.fmt.allocPrint(a, "fast {s} * rate=2/m\nthin {s} * budget=1 rows=1\ntiny {s} * timeout=300ms\n", .{ vent.auth.hashHex(&fast), vent.auth.hashHex(&thin), vent.auth.hashHex(&tiny) });
+    var why = vent.auth.Refusal{};
+    var keys = vent.auth.Keys{ .arena = .init(std.testing.allocator), .callers = &.{} };
+    defer keys.deinit();
+    keys.callers = try vent.auth.parse(keys.arena.allocator(), text, "keys.txt", &why);
+    var book = try vent.ledger.Ledger.init(std.testing.allocator, null, "t", .{ .out_gib = 1e12 });
+    defer book.deinit();
+    book.setBudgets(&keys);
+    const h = try Harness.start(std.testing.allocator, .{ .keys = &keys, .ledger = &book });
+    defer h.stop();
+    const q = "/v1/q/finance/revenue?desde=1995-01-01";
+
+    try std.testing.expectEqual(@as(u16, 200), (try withAuth(h, a, q, &fast)).status);
+    try std.testing.expectEqual(@as(u16, 200), (try withAuth(h, a, q, &fast)).status);
+    const slowed = try withAuth(h, a, q, &fast);
+    try std.testing.expectEqual(@as(u16, 429), slowed.status);
+    try std.testing.expectEqualStrings("rate_limited", try slowed.code(a));
+    try std.testing.expect(std.mem.indexOf(u8, slowed.head, "Retry-After: ") != null);
+
+    const first = try withAuth(h, a, q, &thin);
+    try std.testing.expectEqual(@as(u16, 200), first.status);
+    try std.testing.expectEqualStrings("{\"l_shipmode\":\"AIR\",\"revenue\":\"290.00\",\"n\":2}", try first.rows());
+    try std.testing.expect(std.mem.indexOf(u8, first.body, "\"truncated\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first.body, "\"credits\":") != null);
+    const spent = try withAuth(h, a, q, &thin);
+    try std.testing.expectEqual(@as(u16, 429), spent.status);
+    try std.testing.expectEqualStrings("budget_exhausted", try spent.code(a));
+
+    const cut = try withAuth(h, a, "/v1/q/slow", &tiny);
+    try std.testing.expectEqual(@as(u16, 504), cut.status);
+    try std.testing.expectEqualStrings("timeout", try cut.code(a));
+
+    const m = try scrape(h, a);
+    try std.testing.expect(has(m, "vent_caller_requests_total{caller=\"fast\"} 2"));
+    try std.testing.expect(has(m, "vent_caller_refused_total{caller=\"fast\"} 1"));
+    try std.testing.expect(has(m, "vent_caller_refused_total{caller=\"thin\"} 1"));
+    try std.testing.expect(has(m, "vent_caller_budget_credits{caller=\"thin\"} 1"));
+    try std.testing.expect(std.mem.indexOf(u8, m, "\nvent_caller_month_credits{caller=\"thin\"} ") != null);
+    try std.testing.expect(has(m, "vent_requests_total{endpoint=\"finance/revenue\",code=\"429\"} 2"));
+}
+
+test "e2e: a run that reads past its caller's scan limit is stopped and answered 422" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile("big.csv", .{});
+        defer f.close();
+        var buf: [4096]u8 = undefined;
+        var w = f.writer(&buf);
+        try w.interface.writeAll("n\n");
+        for (0..200_000) |i| try w.interface.print("{d}\n", .{i});
+        try w.interface.flush();
+    }
+    try tmp.dir.writeFile(.{ .sub_path = "reads.sql", .data = "SELECT count(*) AS n FROM range(3000000000) a WHERE a.range % 7 = (SELECT count(*) % 7 FROM 'big.csv');\n" });
+    const root = try tmp.dir.realpathAlloc(a, ".");
+    const tiny = vent.auth.newKey();
+    const text = try std.fmt.allocPrint(a, "tiny {s} * scan=64KiB\n", .{vent.auth.hashHex(&tiny)});
+    var why = vent.auth.Refusal{};
+    var keys = vent.auth.Keys{ .arena = .init(std.testing.allocator), .callers = &.{} };
+    defer keys.deinit();
+    keys.callers = try vent.auth.parse(keys.arena.allocator(), text, "keys.txt", &why);
+    var book = try vent.ledger.Ledger.init(std.testing.allocator, null, "t", .{});
+    defer book.deinit();
+    const h = try Harness.start(std.testing.allocator, .{ .keys = &keys, .ledger = &book, .root = root });
+    defer h.stop();
+    const r = try withAuth(h, a, "/v1/q/reads", &tiny);
+    try std.testing.expectEqual(@as(u16, 422), r.status);
+    try std.testing.expectEqualStrings("scan_limit", try r.code(a));
+    try std.testing.expect(book.month("tiny", vent.ledger.dayOf(std.time.timestamp())).read_bytes > 64 << 10);
 }
 
 fn scrape(h: *Harness, a: std.mem.Allocator) ![]const u8 {
