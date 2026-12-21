@@ -2037,6 +2037,9 @@ test "e2e: the few MCP tools: find, describe, run and sql, compact answers cut a
     try std.testing.expect(std.mem.indexOf(u8, try tool(h, a, &fin, "run", "{\"name\":\"finance/revenue\"}"), ", desde date (required).") != null);
     try std.testing.expect(std.mem.indexOf(u8, try tool(h, a, &fin, "run", "{\"name\":\"finance/revenue\",\"limit\":0}"), "`limit` is a whole number") != null);
 
+    try std.testing.expect(std.mem.indexOf(u8, try tool(h, a, &analyst, "run", "{\"name\":\"sql\"}"), "`sql` is a tool of its own") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try tool(h, a, &analyst, "run", "{\"name\":\"lineitem\"}"), "`lineitem` is a table") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try tool(h, a, &fin, "run", "{\"name\":\"sql\"}"), "no endpoint `sql`") != null);
     const q = try tool(h, a, &analyst, "sql", "{\"sql\":\"SELECT l_orderkey AS k FROM lineitem ORDER BY 1\",\"limit\":2}");
     try std.testing.expect(std.mem.indexOf(u8, q, "\"rows\":[[1],[2]],\"truncated\":true") != null);
     const denied = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"sql\",\"arguments\":{\"sql\":\"SELECT 1\"}}}");

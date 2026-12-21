@@ -1050,7 +1050,7 @@ pub const App = struct {
                 if (std.mem.eql(u8, e.key_ptr.*, k)) break;
             } else return badArgs(try std.fmt.allocPrint(a, "`run` takes name, params and limit; `{s}` goes inside `params`", .{e.key_ptr.*[0..@min(e.key_ptr.len, 64)]}));
             const m = try v.endpoint(a, which.string) orelse
-                return .{ .failed = .{ .status = 404, .code = "not_found", .msg = try std.fmt.allocPrint(a, "no endpoint `{s}`; `find` searches them", .{which.string[0..@min(which.string.len, 128)]}) } };
+                return .{ .failed = .{ .status = 404, .code = "not_found", .msg = try agent.noEndpoint(a, v, which.string) } };
             const inner = args.get("params") orelse std.json.Value{ .null = {} };
             if (inner != .object and inner != .null) return badArgs("`params` is an object of param: value");
             const limit = limitOf(args) orelse return badArgs(bad_limit);

@@ -59,7 +59,7 @@ pub fn writeTools(w: *std.Io.Writer, v: View, with_sql: bool) !void {
     };
     const read_hints = "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}";
     try w.writeAll("{\"name\":\"find\",\"title\":\"Find data\",\"description\":\"Searches this server's endpoints (ready-made queries)");
-    if (with_sql) try w.writeAll(" and SQL tables");
+    if (with_sql) try w.writeAll(" and SQL tables (query those with the tool `sql`)");
     try w.writeAll(" by words, best match first. Without words it lists every name. Start here.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"words\":{\"type\":\"string\",\"description\":\"What to look for, such as `fund quotes`.\"}},\"additionalProperties\":false}," ++ read_hints);
     try w.writeAll(",{\"name\":\"describe\",\"title\":\"Describe\",\"description\":\"What endpoints take (params, types, defaults)");
     if (with_sql) try w.writeAll(" and what tables hold (columns, types)");
@@ -101,7 +101,9 @@ const Found = struct {
 };
 
 /// What `find` answers: with no words every name, else the endpoints and tables
-/// the words match, each with its doc.
+/// the words match, each with its doc, those far below the best match left out.
+/// It says how a table is read, as a client may show an agent only the tools new
+/// to it.
 pub fn writeFind(w: *std.Io.Writer, a: std.mem.Allocator, v: View, words: []const u8) !void {
     const stems = try stemsOf(a, words);
     var eps: std.ArrayList(Found) = .empty;
@@ -114,21 +116,28 @@ pub fn writeFind(w: *std.Io.Writer, a: std.mem.Allocator, v: View, words: []cons
     var tables: std.ArrayList(Found) = .empty;
     for (v.tables) |t|
         try tables.append(a, .{ .name = t.name, .doc = t.doc, .score = score(stems, t.name, 3) + score(stems, t.doc orelse "", 2) + score(stems, t.columns orelse "", 1) });
+    var best: u32 = 0;
+    for (eps.items) |f| best = @max(best, f.score);
+    for (tables.items) |f| best = @max(best, f.score);
+    const least: ?u32 = if (stems.len == 0) null else @max(1, (best + 1) / 2);
     try w.writeAll("{\"endpoints\":");
-    var hits = try writeFound(w, eps.items, stems.len == 0);
+    var hits = try writeFound(w, eps.items, least);
     if (v.tables.len > 0) {
         try w.writeAll(",\"tables\":");
-        hits += try writeFound(w, tables.items, stems.len == 0);
+        const n = try writeFound(w, tables.items, least);
+        if (n > 0) try w.writeAll(",\"note\":\"`run` runs an endpoint; query a table with the tool `sql`\"");
+        hits += n;
     }
     if (hits == 0) try w.writeAll(",\"note\":\"nothing matches; `find` without words lists every name\"");
     try w.writeByte('}');
 }
 
-/// Writes `all`'s names, or its best matches with their docs; how many matched.
-fn writeFound(w: *std.Io.Writer, all: []Found, names_only: bool) !usize {
+/// Writes `all`'s names, or the matches scored `least` or more, best first, with
+/// their docs; how many it wrote.
+fn writeFound(w: *std.Io.Writer, all: []Found, least: ?u32) !usize {
     try w.writeByte('[');
     var n: usize = 0;
-    if (names_only) {
+    if (least == null) {
         for (all, 0..) |f, i| {
             if (i > 0) try w.writeByte(',');
             try json.string(w, f.name);
@@ -138,7 +147,7 @@ fn writeFound(w: *std.Io.Writer, all: []Found, names_only: bool) !usize {
     }
     std.mem.sort(Found, all, {}, Found.better);
     for (all) |f| {
-        if (f.score == 0 or n == max_found) break;
+        if (f.score < least.? or n == max_found) break;
         if (n > 0) try w.writeByte(',');
         try w.writeAll("{\"name\":");
         try json.string(w, f.name);
@@ -176,10 +185,21 @@ fn wordByte(c: u8) bool {
 
 fn score(stems: []const []const u8, text: []const u8, weight: u32) u32 {
     var n: u32 = 0;
-    for (stems) |s| if (std.ascii.indexOfIgnoreCase(text, s) != null) {
+    for (stems) |s| if (startsWord(text, s)) {
         n += weight;
     };
     return n;
+}
+
+/// Whether a word of `text` starts with `stem`, case ignored: `rate` is in
+/// `exchange rate`, not in `generated`.
+fn startsWord(text: []const u8, stem: []const u8) bool {
+    var from: usize = 0;
+    while (std.ascii.indexOfIgnoreCasePos(text, from, stem)) |at| {
+        if (at == 0 or !wordByte(text[at - 1])) return true;
+        from = at + 1;
+    }
+    return false;
 }
 
 /// What `describe` answers for `names`: `[{...},...]`, one entry an endpoint or
@@ -254,6 +274,17 @@ fn writeDoc(w: *std.Io.Writer, doc: ?[]const u8) !void {
     const d = doc orelse return;
     try w.writeAll(",\"doc\":");
     try json.string(w, d);
+}
+
+/// Why `run` has no endpoint `name`: a table and the tool `sql` say how they are called.
+pub fn noEndpoint(a: std.mem.Allocator, v: View, name: []const u8) ![]const u8 {
+    const shown = name[0..@min(name.len, 128)];
+    if (v.tables.len > 0) {
+        if (std.ascii.eqlIgnoreCase(name, mcp.sql_tool)) return "`sql` is a tool of its own, not an endpoint: call the tool `sql` with {\"sql\":\"SELECT ...\"}";
+        for (v.tables) |t| if (std.ascii.eqlIgnoreCase(t.name, name))
+            return std.fmt.allocPrint(a, "`{s}` is a table, not an endpoint: query it with the tool `sql`", .{t.name});
+    }
+    return std.fmt.allocPrint(a, "no endpoint `{s}`; `find` searches them", .{shown});
 }
 
 /// `ep`'s params in one line, to end an error about them with.
@@ -419,13 +450,20 @@ test "agent.writeFind: words match names, docs and columns, best first, plurals 
     const v = View{ .cat = &cat, .grants = null, .tables = &tables };
     var aw = std.Io.Writer.Allocating.init(a);
     try writeFind(&aw.writer, a, v, "FUND quote");
-    try std.testing.expectEqualStrings("{\"endpoints\":[{\"name\":\"funds/[cnpj]/quotes\",\"doc\":\"A fund's daily quotes.\"},{\"name\":\"funds/top\",\"doc\":\"The largest funds.\"}],\"tables\":[{\"name\":\"fund_quotes\",\"doc\":\"Quotes.\"}]}", aw.written());
+    try std.testing.expectEqualStrings("{\"endpoints\":[{\"name\":\"funds/[cnpj]/quotes\",\"doc\":\"A fund's daily quotes.\"},{\"name\":\"funds/top\",\"doc\":\"The largest funds.\"}],\"tables\":[{\"name\":\"fund_quotes\",\"doc\":\"Quotes.\"}],\"note\":\"`run` runs an endpoint; query a table with the tool `sql`\"}", aw.written());
     aw.clearRetainingCapacity();
     try writeFind(&aw.writer, a, v, "company");
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "companies/search") != null);
     aw.clearRetainingCapacity();
     try writeFind(&aw.writer, a, .{ .cat = &cat, .grants = &.{"companies/*"} }, "");
     try std.testing.expectEqualStrings("{\"endpoints\":[\"companies/search\"]}", aw.written());
+    aw.clearRetainingCapacity();
+    try writeFind(&aw.writer, a, v, "daily quotes of a fund by cnpj");
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "funds/[cnpj]/quotes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "funds/top") == null);
+    aw.clearRetainingCapacity();
+    try writeFind(&aw.writer, a, v, "uotes");
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "nothing matches") != null);
     aw.clearRetainingCapacity();
     try writeFind(&aw.writer, a, v, "zebra");
     try std.testing.expect(std.mem.indexOf(u8, aw.written(), "nothing matches") != null);
