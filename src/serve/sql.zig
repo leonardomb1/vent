@@ -21,6 +21,7 @@ const clock = @import("../base/clock.zig");
 const kernel = @import("../kernel/kernel.zig");
 const protocol = @import("../kernel/protocol.zig");
 const pool = @import("pool.zig");
+const dialect = @import("dialect.zig");
 
 pub const Kind = enum { view, function, let };
 
@@ -43,6 +44,8 @@ pub const Sql = struct {
     listing: []const u8,
     /// The MCP tool's description: what it does and the tables, in prose.
     describe: []const u8,
+    /// The functions a request may call, for the MCP `syntax` tool.
+    functions: []const dialect.Function,
 
     pub fn deinit(self: *Sql) void {
         self.arena.deinit();
@@ -118,7 +121,7 @@ fn refuse(why: *Refusal, comptime fmt: []const u8, args: anytype) error{Refused}
 /// Opens the sandboxed pool for the prelude at `path` in `pools` and learns its
 /// tables, asking a kernel for each view's columns within `timeout_ms`.
 pub fn open(gpa: std.mem.Allocator, pools: *pool.Pools, path: []const u8, timeout_ms: u64, why: *Refusal) !Sql {
-    var s = Sql{ .arena = .init(gpa), .pool = undefined, .hash = 0, .tables = &.{}, .listing = "", .describe = "" };
+    var s = Sql{ .arena = .init(gpa), .pool = undefined, .hash = 0, .tables = &.{}, .listing = "", .describe = "", .functions = &.{} };
     errdefer s.deinit();
     const a = s.arena.allocator();
     const real = std.fs.cwd().realpathAlloc(a, path) catch |e| return refuse(why, "cannot find the SQL prelude `{s}`: {s}", .{ path, @errorName(e) });
@@ -141,6 +144,10 @@ pub fn open(gpa: std.mem.Allocator, pools: *pool.Pools, path: []const u8, timeou
         if (got.err) |m| return refuse(why, "the SQL prelude's table `{s}` cannot be read: {s}", .{ t.name, m[0..@min(m.len, 600)] });
         t.columns = got.rows;
     }
+    s.functions = dialect.functions(a, k, timeout_ms) catch |e| {
+        healthy = false;
+        return refuse(why, "the sandboxed kernel did not tell its functions: {s}", .{@errorName(e)});
+    };
     s.listing = try writeListing(a, s.tables);
     s.describe = try writeDescribe(a, s.tables);
     return s;

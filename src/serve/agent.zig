@@ -1,10 +1,10 @@
 //! What vent's MCP server shows an AI agent: few tools and compact answers, as
 //! both take room in the agent's context.
 //!
-//! With `few` tools (the default) there are four, however many endpoints and
+//! With `few` tools (the default) there are five, however many endpoints and
 //! tables there are: `find` searches them by words, `describe` gives an
-//! endpoint's params or a table's columns, `run` calls an endpoint and `sql` runs
-//! the agent's own query. With `each`, every endpoint is a tool of its own
+//! endpoint's params or a table's columns, `run` calls an endpoint, `sql` runs
+//! the agent's own query and `syntax` says what that query may use (dialect.zig). With `each`, every endpoint is a tool of its own
 //! (mcp.zig), its params typed in the tool's schema: for a small folder.
 //!
 //! Rows are answered as `{"columns":[...],"types":[...],"rows":[[...],...]}`: a
@@ -20,8 +20,9 @@ const catalog = @import("catalog.zig");
 const mcp = @import("mcp.zig");
 const protocol = @import("../kernel/protocol.zig");
 const sql = @import("sql.zig");
+const dialect = @import("dialect.zig");
 
-/// The tools the MCP server offers: the four above, or one per endpoint.
+/// The tools the MCP server offers: the five above, or one per endpoint.
 pub const Tools = enum { few, each };
 
 pub const default_rows = 100;
@@ -48,7 +49,7 @@ pub const View = struct {
     }
 };
 
-/// The four tools, `sql` only for a caller that may send it. `run` is marked
+/// The tools, `sql` and `syntax` only for a caller that may send SQL. `run` is marked
 /// read-only when every endpoint the caller sees is.
 pub fn writeTools(w: *std.Io.Writer, v: View, with_sql: bool) !void {
     var reads = true;
@@ -57,7 +58,6 @@ pub fn writeTools(w: *std.Io.Writer, v: View, with_sql: bool) !void {
         reads = reads and ep.route.reads();
         if (ep.route.method) |m| destroys = destroys or m == .DELETE;
     };
-    const read_hints = "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}";
     try w.writeAll("{\"name\":\"find\",\"title\":\"Find data\",\"description\":\"Searches this server's endpoints (ready-made queries)");
     if (with_sql) try w.writeAll(" and SQL tables (query those with the tool `sql`)");
     try w.writeAll(" by words, best match first. Without words it lists every name. Start here.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"words\":{\"type\":\"string\",\"description\":\"What to look for, such as `fund quotes`.\"}},\"additionalProperties\":false}," ++ read_hints);
@@ -67,12 +67,72 @@ pub fn writeTools(w: *std.Io.Writer, v: View, with_sql: bool) !void {
     try w.print(",{{\"name\":\"run\",\"title\":\"Run an endpoint\",\"description\":\"Runs an endpoint with its params and answers its rows.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"name\":{{\"type\":\"string\",\"description\":\"The endpoint, as `find` gives it.\"}},\"params\":{s},\"limit\":{s}}},\"required\":[\"name\"],\"additionalProperties\":false}},\"annotations\":{{\"readOnlyHint\":{},\"destructiveHint\":{},\"idempotentHint\":{},\"openWorldHint\":false}}}}", .{ params_schema, limit_schema, reads, destroys, reads });
     if (with_sql) {
         try w.writeByte(',');
-        try writeSqlTool(w, "Runs one read-only SQL query (basalt's dialect, close to DuckDB's: CTEs, joins, GROUP BY, window functions; CAST(x AS t), not x::t) over this server's tables. `find` names them, `describe` gives their columns. Aggregate in the query rather than fetching rows.");
+        try writeSqlTool(w, "Runs one read-only SQL query (basalt's dialect, close to DuckDB's: CTEs, joins, GROUP BY, window functions; CAST(x AS t), not x::t) over this server's tables. `find` names them, `describe` gives their columns, `syntax` the functions and what is particular to this dialect. Aggregate in the query rather than fetching rows.");
+        try w.writeByte(',');
+        try writeSyntaxTool(w);
     }
 }
 
+const read_hints = "\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}";
 const params_schema = "{\"type\":\"object\",\"description\":\"Values by param name.\",\"additionalProperties\":{\"type\":[\"string\",\"number\",\"boolean\"]}}";
 const limit_schema = std.fmt.comptimePrint("{{\"type\":\"integer\",\"minimum\":1,\"description\":\"The most rows to answer; {d} when not given.\"}}", .{default_rows});
+
+/// The name of the tool that says what the `sql` tool's query may use.
+pub const syntax_tool = "syntax";
+
+pub fn writeSyntaxTool(w: *std.Io.Writer) !void {
+    try w.writeAll("{\"name\":\"" ++ syntax_tool ++ "\",\"title\":\"SQL syntax\",\"description\":\"What a `sql` query may use: every function, and a guide to the dialect with examples that run. With words, only the functions and topics they match, each function with its arguments and what it does.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"words\":{\"type\":\"string\",\"description\":\"What to look for, such as `date difference`, `median` or `regexp`.\"}},\"additionalProperties\":false}," ++ read_hints);
+}
+
+/// What `syntax` answers: with no words the guide and every function's name by
+/// kind, else the functions and topics the words match, best first.
+pub fn writeSyntax(w: *std.Io.Writer, a: std.mem.Allocator, functions: []const dialect.Function, words: []const u8) !void {
+    const stems = try stemsOf(a, words);
+    if (stems.len == 0) {
+        try w.writeAll("{\"guide\":[");
+        for (dialect.guide, 0..) |g, i| {
+            if (i > 0) try w.writeByte(',');
+            try writeTopic(w, g);
+        }
+        try w.writeAll("],\"functions\":{");
+        for ([_][]const u8{ "scalar", "aggregate", "window", "table" }, 0..) |kind, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.print("\"{s}\":[", .{kind});
+            var n: usize = 0;
+            for (functions) |f| if (std.mem.eql(u8, f.kind, kind)) {
+                if (n > 0) try w.writeByte(',');
+                try json.string(w, f.name);
+                n += 1;
+            };
+            try w.writeByte(']');
+        }
+        return w.writeAll("},\"note\":\"`syntax` with words gives a function's arguments and what it does\"}");
+    }
+    var fns: std.ArrayList(Found) = .empty;
+    for (functions) |f| {
+        const known = if (f.aliases.len == 0) "" else try std.fmt.allocPrint(a, " Also {s}.", .{try std.mem.join(a, ", ", f.aliases)});
+        try fns.append(a, .{ .name = f.signature, .doc = try std.fmt.allocPrint(a, "{s}{s}{s}{s}", .{ if (std.mem.eql(u8, f.kind, "scalar")) "" else f.kind, if (std.mem.eql(u8, f.kind, "scalar")) "" else ": ", f.doc, known }), .fields = f.name });
+    }
+    var topics: std.ArrayList(Found) = .empty;
+    for (dialect.guide) |g| try topics.append(a, .{ .name = g.topic, .doc = try std.fmt.allocPrint(a, "{s} Example: {s}", .{ g.how, g.example }), .fields = "" });
+    const best = rank(stems, &.{ fns.items, topics.items });
+    try w.writeAll("{\"functions\":");
+    var hits = try writeFound(w, fns.items, cutoff(fns.items, best));
+    try w.writeAll(",\"guide\":");
+    hits += try writeFound(w, topics.items, cutoff(topics.items, best));
+    if (hits == 0) try w.writeAll(",\"note\":\"nothing matches; `syntax` without words gives everything\"");
+    try w.writeByte('}');
+}
+
+fn writeTopic(w: *std.Io.Writer, g: dialect.Topic) !void {
+    try w.writeAll("{\"topic\":");
+    try json.string(w, g.topic);
+    try w.writeAll(",\"how\":");
+    try json.string(w, g.how);
+    try w.writeAll(",\"example\":");
+    try json.string(w, g.example);
+    try w.writeByte('}');
+}
 
 /// The `sql` tool, described by `what`.
 pub fn writeSqlTool(w: *std.Io.Writer, what: []const u8) !void {
@@ -123,19 +183,7 @@ pub fn writeFind(w: *std.Io.Writer, a: std.mem.Allocator, v: View, words: []cons
     }
     var tables: std.ArrayList(Found) = .empty;
     for (v.tables) |t| try tables.append(a, .{ .name = t.name, .doc = t.doc, .fields = t.columns orelse "" });
-    const all = eps.items.len + tables.items.len;
-    for (stems) |s| {
-        var with: usize = 0;
-        for ([_][]Found{ eps.items, tables.items }) |list| for (list) |f| {
-            with += @intFromBool(f.worth(s) > 0);
-        };
-        if (with == 0) continue;
-        const rarity: u32 = 1 + std.math.log2_int(usize, all / with);
-        for ([_][]Found{ eps.items, tables.items }) |list| for (list) |*f| {
-            f.score += rarity * f.worth(s);
-        };
-    }
-    const best = @max(top(eps.items), top(tables.items));
+    const best = rank(stems, &.{ eps.items, tables.items });
     try w.writeAll("{\"endpoints\":");
     var hits = try writeFound(w, eps.items, if (stems.len == 0) null else cutoff(eps.items, best));
     if (v.tables.len > 0) {
@@ -146,6 +194,27 @@ pub fn writeFind(w: *std.Io.Writer, a: std.mem.Allocator, v: View, words: []cons
     }
     if (hits == 0) try w.writeAll(",\"note\":\"nothing matches; `find` without words lists every name\"");
     try w.writeByte('}');
+}
+
+/// Scores every entry of `lists` by the words it holds, a word few hold counting
+/// for more; the best score of all.
+fn rank(stems: []const []const u8, lists: []const []Found) u32 {
+    var all: usize = 0;
+    for (lists) |list| all += list.len;
+    for (stems) |s| {
+        var with: usize = 0;
+        for (lists) |list| for (list) |f| {
+            with += @intFromBool(f.worth(s) > 0);
+        };
+        if (with == 0) continue;
+        const rarity: u32 = 1 + std.math.log2_int(usize, all / with);
+        for (lists) |list| for (list) |*f| {
+            f.score += rarity * f.worth(s);
+        };
+    }
+    var best: u32 = 0;
+    for (lists) |list| best = @max(best, top(list));
+    return best;
 }
 
 fn top(all: []const Found) u32 {

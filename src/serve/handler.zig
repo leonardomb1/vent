@@ -978,6 +978,8 @@ pub const App = struct {
                     if (self.sqlFor(acc)) |s| {
                         if (n > 0) try w.writeByte(',');
                         try agent.writeSqlTool(w, s.describe);
+                        try w.writeByte(',');
+                        try agent.writeSyntaxTool(w);
                     }
                 },
             }
@@ -1017,6 +1019,13 @@ pub const App = struct {
     fn mcpCall(self: *App, a: std.mem.Allocator, name: []const u8, args: Args, grants: ?[]const []const u8, id: *const trace.Id, acc: *Access) !Said {
         const v = self.agentView(acc, grants);
         if (std.mem.eql(u8, name, mcp.sql_tool) and self.sqlFor(acc) != null) return self.mcpSql(a, args, id, acc);
+        if (std.mem.eql(u8, name, agent.syntax_tool)) if (self.sqlFor(acc)) |s| {
+            const words = args.get("words") orelse std.json.Value{ .string = "" };
+            if (words != .string) return badArgs("`words` is a string, such as `date difference`");
+            var out = std.Io.Writer.Allocating.init(a);
+            try agent.writeSyntax(&out.writer, a, s.functions, words.string);
+            return .{ .rows = out.written() };
+        };
         if (self.mcp_tools == .each) {
             const i = try mcp.findTool(a, v.cat, name) orelse return .no_tool;
             if (!v.shows(&v.cat.endpoints[i])) return .no_tool;

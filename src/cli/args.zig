@@ -144,7 +144,7 @@ pub const specs = [_]Spec{
     .{ .flag = "--tls-client-ca", .field = "tls_client_ca", .kind = .text, .what = "the PEM CAs a client certificate must reach (mutual TLS); needs --keys" },
     .{ .flag = "--keys", .field = "keys", .kind = .text, .what = "the keys file: who may call which endpoints (see `vent key`)" },
     .{ .flag = "--public", .field = "public", .kind = .switch_, .what = "nothing: it serves every endpoint to anyone, on purpose, without --keys" },
-    .{ .flag = "--mcp-tools", .field = "mcp_tools", .kind = .tools, .what = "few (find, describe, run and sql, whatever the folder's size) or each (a tool per endpoint, for a small folder)" },
+    .{ .flag = "--mcp-tools", .field = "mcp_tools", .kind = .tools, .what = "few (find, describe, run, sql and syntax, whatever the folder's size) or each (a tool per endpoint, for a small folder)" },
     .{ .flag = "--sql-prelude", .field = "sql_prelude", .kind = .text, .what = "a basalt prelude whose tables callers may query with their own SQL at /v1/sql, in sandboxed kernels (basalt 0.19 or newer)" },
     .{ .flag = "--admin-listen", .field = "admin_listen", .kind = .text, .what = "an address and port for the admin API (callers and their use, in plain HTTP), such as 127.0.0.1:9465; needs --keys, and --admin-token-file off loopback" },
     .{ .flag = "--admin-token-file", .field = "admin_token_file", .kind = .text, .what = "a file holding the bearer token the admin API takes, read at start" },

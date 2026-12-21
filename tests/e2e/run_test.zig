@@ -2012,8 +2012,8 @@ test "e2e: the few MCP tools: find, describe, run and sql, compact answers cut a
     const listed = try mcpPost(h, a, &analyst, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
     const lv = try std.json.parseFromSliceLeaky(std.json.Value, a, listed.body, .{});
     const tools = lv.object.get("result").?.object.get("tools").?.array.items;
-    try std.testing.expectEqual(@as(usize, 4), tools.len);
-    for (tools, [_][]const u8{ "find", "describe", "run", "sql" }) |got, want| try std.testing.expectEqualStrings(want, got.object.get("name").?.string);
+    try std.testing.expectEqual(@as(usize, 5), tools.len);
+    for (tools, [_][]const u8{ "find", "describe", "run", "sql", "syntax" }) |got, want| try std.testing.expectEqualStrings(want, got.object.get("name").?.string);
     const fewer = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
     const fv = try std.json.parseFromSliceLeaky(std.json.Value, a, fewer.body, .{});
     try std.testing.expectEqual(@as(usize, 3), fv.object.get("result").?.object.get("tools").?.array.items.len);
@@ -2042,6 +2042,26 @@ test "e2e: the few MCP tools: find, describe, run and sql, compact answers cut a
     try std.testing.expect(std.mem.indexOf(u8, try tool(h, a, &fin, "run", "{\"name\":\"sql\"}"), "no endpoint `sql`") != null);
     const q = try tool(h, a, &analyst, "sql", "{\"sql\":\"SELECT l_orderkey AS k FROM lineitem ORDER BY 1\",\"limit\":2}");
     try std.testing.expect(std.mem.indexOf(u8, q, "\"rows\":[[1],[2]],\"truncated\":true") != null);
+    const all = try tool(h, a, &analyst, "syntax", "{}");
+    try std.testing.expect(std.mem.indexOf(u8, all, "\"date_diff\"") != null and std.mem.indexOf(u8, all, "\"median\"") != null);
+    for ([_][]const u8{ "\"read_bytes\"", "\"table_history\"", "\"lines\"" }) |f| try std.testing.expect(std.mem.indexOf(u8, all, f) == null);
+    const some = try tool(h, a, &analyst, "syntax", "{\"words\":\"date difference\"}");
+    try std.testing.expect(std.mem.indexOf(u8, some, "\"name\":\"date_diff(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, some, "\"name\":\"abs(") == null);
+    for (vent.dialect.guide) |g| {
+        var args = std.Io.Writer.Allocating.init(a);
+        try args.writer.writeAll("{\"sql\":");
+        try vent.json.string(&args.writer, g.example);
+        try args.writer.writeAll(if (std.mem.indexOf(u8, g.example, "$uf") != null) ",\"params\":{\"uf\":\"SP\"}}" else "}");
+        const ran = try tool(h, a, &analyst, "sql", args.written());
+        if (std.mem.indexOf(u8, ran, "\"rows\":[[") == null) {
+            std.debug.print("the guide's example on {s} fails: {s}\n", .{ g.topic, ran });
+            return error.TestGuideExample;
+        }
+    }
+    const kept = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"syntax\",\"arguments\":{}}}");
+    try std.testing.expect(std.mem.indexOf(u8, kept.body, "\"code\":-32602") != null);
+
     const denied = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"sql\",\"arguments\":{\"sql\":\"SELECT 1\"}}}");
     try std.testing.expect(std.mem.indexOf(u8, denied.body, "\"code\":-32602") != null);
 }
