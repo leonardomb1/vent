@@ -47,11 +47,19 @@ pub const Head = struct {
     id: ?[]const u8 = null,
 };
 
+/// One column of a result, its type as DESCRIBE names it.
+pub const Column = struct {
+    name: []const u8 = "",
+    type: []const u8 = "",
+};
+
 pub const Result = struct {
     statement: u64 = 0,
     kind: []const u8 = "",
     rows: u64 = 0,
     truncated: bool = false,
+    /// The result's columns in order; null from a basalt that does not tell them.
+    columns: ?[]const Column = null,
 };
 
 /// What a kernel started with `--scan-cache` reports on each run: `hits` and
@@ -109,8 +117,10 @@ pub fn kindOf(arena: std.mem.Allocator, line: []const u8) !Kind {
     return .other;
 }
 
+/// Reads a header line, its strings copied into `arena`: `line` points into the
+/// kernel's buffer, which the next frame, or the next request, writes over.
 pub fn parse(comptime T: type, arena: std.mem.Allocator, line: []const u8) !T {
-    return std.json.parseFromSliceLeaky(T, arena, line, opts);
+    return std.json.parseFromSliceLeaky(T, arena, line, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
 }
 
 /// A `run` request: `script_json` is the script already as a JSON string, and
@@ -219,4 +229,18 @@ test "protocol: a status carries its cost and the limit that stopped it, and a r
     var w = std.Io.Writer.fixed(&buf);
     try writeRunLimited(&w, 5, "\"SELECT 1;\"", "{}", 10, "json", .{ .timeout_ms = 900, .max_scan_bytes = 1 << 30 });
     try std.testing.expectEqualStrings("{\"op\":\"run\",\"id\":\"5\",\"format\":\"json\",\"max_rows\":10,\"timeout_ms\":900,\"max_scan_bytes\":1073741824,\"params\":{},\"script\":\"SELECT 1;\"}\n", w.buffered());
+}
+
+test "protocol.parse: what it read stays when the kernel's buffer is written over" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    var line = "{\"type\":\"result\",\"kind\":\"select\",\"rows\":0,\"columns\":[{\"name\":\"d\",\"type\":\"decimal(10,2)\"}]}".*;
+    const r = try parse(Result, ar.allocator(), &line);
+    var bad = "{\"type\":\"status\",\"ok\":false,\"error\":{\"msg\":\"unknown column\"}}".*;
+    const s = try parse(Status, ar.allocator(), &bad);
+    @memset(&line, 'x');
+    @memset(&bad, 'x');
+    try std.testing.expectEqualStrings("d", r.columns.?[0].name);
+    try std.testing.expectEqualStrings("decimal(10,2)", r.columns.?[0].type);
+    try std.testing.expectEqualStrings("unknown column", s.@"error".?.msg);
 }

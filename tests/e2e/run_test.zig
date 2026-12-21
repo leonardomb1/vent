@@ -40,6 +40,7 @@ const Opts = struct {
     ledger: ?*vent.ledger.Ledger = null,
     /// A prelude to serve /v1/sql with; none serves no SQL.
     sql_prelude: ?[]const u8 = null,
+    mcp_tools: vent.agent.Tools = .few,
 };
 
 const Harness = struct {
@@ -98,6 +99,7 @@ const Harness = struct {
             .trusted = opts.trusted,
             .ledger = opts.ledger,
             .sql_open = opts.keys == null,
+            .mcp_tools = opts.mcp_tools,
         };
         h.metrics.ledger = opts.ledger;
         h.sql = null;
@@ -1709,13 +1711,24 @@ test "e2e: -- @http path params: a template whose param the file lacks, or two t
     try std.testing.expect(lacks and same);
 }
 
+/// The text a tool call answered.
+fn toolText(a: std.mem.Allocator, r: Reply) ![]const u8 {
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, r.body, .{});
+    return v.object.get("result").?.object.get("content").?.array.items[0].object.get("text").?.string;
+}
+
+/// Calls the MCP tool `name` with `args` (a JSON object) and gives its text.
+fn tool(h: *Harness, a: std.mem.Allocator, key: ?[]const u8, name: []const u8, args: []const u8) ![]const u8 {
+    return toolText(a, try mcpPost(h, a, key, try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"{s}\",\"arguments\":{s}}}}}", .{ name, args })));
+}
+
 /// One MCP message POSTed to /mcp, with the key when given.
 fn mcpPost(h: *Harness, a: std.mem.Allocator, key: ?[]const u8, body: []const u8) !Reply {
     const auth_line = if (key) |k| try std.fmt.allocPrint(a, "Authorization: Bearer {s}\r\n", .{k}) else "";
     return h.call(a, "POST", "/mcp", try std.fmt.allocPrint(a, "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n{s}", .{auth_line}), body);
 }
 
-test "e2e: MCP over HTTP: initialize, the tools a key may see and call, answers and errors as vent gives them" {
+test "e2e: MCP over HTTP with a tool an endpoint: initialize, the tools a key may see and call, answers and errors" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const a = ar.allocator();
@@ -1726,7 +1739,7 @@ test "e2e: MCP over HTTP: initialize, the tools a key may see and call, answers 
     var keys = vent.auth.Keys{ .arena = .init(std.testing.allocator), .callers = &.{} };
     defer keys.deinit();
     keys.callers = try vent.auth.parse(keys.arena.allocator(), text, "keys.txt", &why);
-    const h = try Harness.start(std.testing.allocator, .{ .keys = &keys });
+    const h = try Harness.start(std.testing.allocator, .{ .keys = &keys, .mcp_tools = .each });
     defer h.stop();
 
     const anon = try mcpPost(h, a, null, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
@@ -1760,14 +1773,17 @@ test "e2e: MCP over HTTP: initialize, the tools a key may see and call, answers 
     const cv = try std.json.parseFromSliceLeaky(std.json.Value, a, call.body, .{});
     const res = cv.object.get("result").?.object;
     try std.testing.expect(!res.get("isError").?.bool);
-    const rows = res.get("structuredContent").?.object.get("rows").?.array.items;
-    try std.testing.expectEqualStrings("200.00", rows[0].object.get("revenue").?.string);
-    try std.testing.expect(std.mem.indexOf(u8, res.get("content").?.array.items[0].object.get("text").?.string, "\"l_shipmode\":\"AIR\"") != null);
+    try std.testing.expect(res.get("structuredContent") == null);
+    const said = try toolText(a, call);
+    try std.testing.expect(std.mem.startsWith(u8, said, "{\"columns\":[\"l_shipmode\",\"revenue\",\"n\"],"));
+    try std.testing.expect(std.mem.endsWith(u8, said, "\"rows\":[[\"AIR\",\"200.00\",1]]}"));
 
     const missing = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"finance.revenue\",\"arguments\":{}}}");
     const mv = try std.json.parseFromSliceLeaky(std.json.Value, a, missing.body, .{});
     try std.testing.expect(mv.object.get("result").?.object.get("isError").?.bool);
-    try std.testing.expectEqualStrings("bad_param", mv.object.get("result").?.object.get("structuredContent").?.object.get("error").?.object.get("code").?.string);
+    const told = try toolText(a, missing);
+    try std.testing.expect(std.mem.indexOf(u8, told, "\"code\":\"bad_param\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, told, "Its params: ate date (default '1995-12-31'), desde date (required).") != null);
 
     const denied = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"hello\",\"arguments\":{}}}");
     const dv = try std.json.parseFromSliceLeaky(std.json.Value, a, denied.body, .{});
@@ -1789,7 +1805,7 @@ test "e2e: MCP over stdio: one message a line, replies on their own lines, notif
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2099-01-01\"}}\n" ++
         "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n" ++
         "\n" ++
-        "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"tools/call\",\"params\":{\"name\":\"hello\",\"arguments\":{}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":{\"name\":\"hello\"}}}\n" ++
         "not json\n" ++
         "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}";
     var in: std.Io.Reader = .fixed(input);
@@ -1968,10 +1984,81 @@ test "e2e: /v1/sql and the MCP sql tool serve only callers whose keys line says 
     try std.testing.expect(std.mem.indexOf(u8, plain_tools.body, "\"name\":\"sql\"") == null);
     const tools = try h.raw(a, try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ &analyst, list.len, list }));
     try std.testing.expect(std.mem.indexOf(u8, tools.body, "\"name\":\"sql\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, tools.body, "lineitem: Order lines, one row a line. Columns: l_orderkey") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tools.body, "\"name\":\"find\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tools.body, "l_orderkey") == null);
     const call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"sql\",\"arguments\":{\"sql\":\"SELECT max(l_orderkey) AS k FROM lineitem WHERE l_shipmode = $m\",\"params\":{\"m\":\"AIR\"}}}}";
     const called = try h.raw(a, try std.fmt.allocPrint(a, "POST /mcp HTTP/1.1\r\nHost: t\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ &analyst, call.len, call }));
     try std.testing.expectEqual(@as(u16, 200), called.status);
-    try std.testing.expect(std.mem.indexOf(u8, called.body, "\"structuredContent\":{\"rows\":[{\"k\":8}]") != null);
+    try std.testing.expect(std.mem.endsWith(u8, try toolText(a, called), "\"rows\":[[8]]}"));
     try std.testing.expect(std.mem.indexOf(u8, called.body, "\"isError\":false") != null);
+}
+
+test "e2e: the few MCP tools: find, describe, run and sql, compact answers cut at their limit, only what a key may see" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fin = vent.auth.newKey();
+    const analyst = vent.auth.newKey();
+    const text = try std.fmt.allocPrint(a, "fin {s} finance/*\nanalyst {s} * sql=yes\n", .{ vent.auth.hashHex(&fin), vent.auth.hashHex(&analyst) });
+    var why = vent.auth.Refusal{};
+    var keys = vent.auth.Keys{ .arena = .init(std.testing.allocator), .callers = &.{} };
+    defer keys.deinit();
+    keys.callers = try vent.auth.parse(keys.arena.allocator(), text, "keys.txt", &why);
+    const h = try Harness.start(std.testing.allocator, .{ .keys = &keys, .sql_prelude = try sqlPrelude(a, tmp.dir), .cache_ttl_ms = 60_000 });
+    defer h.stop();
+
+    const listed = try mcpPost(h, a, &analyst, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
+    const lv = try std.json.parseFromSliceLeaky(std.json.Value, a, listed.body, .{});
+    const tools = lv.object.get("result").?.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), tools.len);
+    for (tools, [_][]const u8{ "find", "describe", "run", "sql" }) |got, want| try std.testing.expectEqualStrings(want, got.object.get("name").?.string);
+    const fewer = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}");
+    const fv = try std.json.parseFromSliceLeaky(std.json.Value, a, fewer.body, .{});
+    try std.testing.expectEqual(@as(usize, 3), fv.object.get("result").?.object.get("tools").?.array.items.len);
+
+    try std.testing.expectEqualStrings("{\"endpoints\":[\"finance/revenue\"]}", try tool(h, a, &fin, "find", "{}"));
+    const found = try tool(h, a, &analyst, "find", "{\"words\":\"order line\"}");
+    try std.testing.expect(std.mem.indexOf(u8, found, "{\"name\":\"lineitem\",\"doc\":\"Order lines, one row a line.\"}") != null);
+    const described = try tool(h, a, &analyst, "describe", "{\"names\":[\"finance/revenue\",\"lineitem\"]}");
+    try std.testing.expect(std.mem.indexOf(u8, described, "{\"name\":\"desde\",\"type\":\"date\",\"required\":true,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, described, "\"columns\":{\"l_orderkey\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try tool(h, a, &fin, "describe", "{\"names\":[\"hello\",\"lineitem\"]}"), "\"endpoint\"") == null);
+
+    const one = "{\"name\":\"finance/revenue\",\"params\":{\"desde\":\"1995-01-01\"},\"limit\":1}";
+    const cut = try tool(h, a, &fin, "run", one);
+    try std.testing.expect(std.mem.indexOf(u8, cut, "\"rows\":[[\"AIR\",\"290.00\",2]],\"truncated\":true,\"note\":\"cut at 1 rows") != null);
+    const whole = try tool(h, a, &fin, "run", "{\"name\":\"finance/revenue\",\"params\":{\"desde\":\"1995-01-01\"}}");
+    try std.testing.expect(std.mem.endsWith(u8, whole, "[\"TRUCK\",\"10.00\",1]]}"));
+    try std.testing.expectEqualStrings(cut, try tool(h, a, &fin, "run", one));
+    try std.testing.expect(std.mem.indexOf(u8, try tool(h, a, &fin, "run", "{\"name\":\"hello\"}"), "\"code\":\"not_found\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try tool(h, a, &fin, "run", "{\"name\":\"finance/revenue\",\"desde\":\"1995-01-01\"}"), "`desde` goes inside `params`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try tool(h, a, &fin, "run", "{\"name\":\"finance/revenue\"}"), ", desde date (required).") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try tool(h, a, &fin, "run", "{\"name\":\"finance/revenue\",\"limit\":0}"), "`limit` is a whole number") != null);
+
+    const q = try tool(h, a, &analyst, "sql", "{\"sql\":\"SELECT l_orderkey AS k FROM lineitem ORDER BY 1\",\"limit\":2}");
+    try std.testing.expect(std.mem.indexOf(u8, q, "\"rows\":[[1],[2]],\"truncated\":true") != null);
+    const denied = try mcpPost(h, a, &fin, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"sql\",\"arguments\":{\"sql\":\"SELECT 1\"}}}");
+    try std.testing.expect(std.mem.indexOf(u8, denied.body, "\"code\":-32602") != null);
+}
+
+test "e2e: an answer cut for one caller's row limit is never served to another from the cache" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    const thin = vent.auth.newKey();
+    const full = vent.auth.newKey();
+    const text = try std.fmt.allocPrint(a, "thin {s} * rows=1\nfull {s} *\n", .{ vent.auth.hashHex(&thin), vent.auth.hashHex(&full) });
+    var why = vent.auth.Refusal{};
+    var keys = vent.auth.Keys{ .arena = .init(std.testing.allocator), .callers = &.{} };
+    defer keys.deinit();
+    keys.callers = try vent.auth.parse(keys.arena.allocator(), text, "keys.txt", &why);
+    const h = try Harness.start(std.testing.allocator, .{ .keys = &keys, .cache_ttl_ms = 60_000 });
+    defer h.stop();
+    const q = "/v1/q/finance/revenue?desde=1995-01-01";
+    for (0..2) |_| {
+        try std.testing.expectEqualStrings("{\"l_shipmode\":\"AIR\",\"revenue\":\"290.00\",\"n\":2}", try (try withAuth(h, a, q, &thin)).rows());
+        try std.testing.expectEqualStrings(revenue_1995, try (try withAuth(h, a, q, &full)).rows());
+    }
 }

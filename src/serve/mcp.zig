@@ -1,6 +1,7 @@
-//! vent as a Model Context Protocol server: each endpoint is a tool an MCP client
-//! (an AI assistant) may call, its input schema the endpoint's params and its
-//! description the file's opening comment. Messages are JSON-RPC 2.0, one
+//! vent as a Model Context Protocol server: the endpoints for an MCP client (an
+//! AI assistant) to call, through the few tools of agent.zig or, with
+//! `--mcp-tools each`, each a tool of its own, its input schema the endpoint's
+//! params and its description the file's opening comment. Messages are JSON-RPC 2.0, one
 //! request per message; vent keeps no session, so `tools/list` and `tools/call`
 //! answer with or without an `initialize` before them, which every protocol
 //! version from 2025-03-26 to 2026-07-28 accepts. Two transports carry them:
@@ -11,9 +12,9 @@
 //! A tool's name is its endpoint's with `/` as `.` and a path param `[id]` as
 //! `by_id` (`orders/[id]` is `orders.by_id`), as tool names take letters,
 //! digits, `_`, `-` and `.`. An endpoint whose body is rows is no tool: a client
-//! has no file to send. A tool answers vent's JSON answer, as text and as
-//! structured content; a failed call answers `isError` with vent's error, which
-//! says what to change.
+//! has no file to send. A tool answers JSON text, once: as structured content too
+//! it would take twice the room in the client's context. A failed call answers
+//! `isError` with vent's error, which says what to change.
 
 const std = @import("std");
 const json = @import("../base/json.zig");
@@ -91,14 +92,14 @@ pub fn writeResultHead(w: *std.Io.Writer, id: ?[]const u8) !void {
 
 /// What `initialize` answers: the version, that vent has tools and no list
 /// changes to announce, who it is and how to use it.
-pub fn writeInitialize(w: *std.Io.Writer, id: ?[]const u8, version: []const u8, server_version: []const u8) !void {
+pub fn writeInitialize(w: *std.Io.Writer, id: ?[]const u8, version: []const u8, server_version: []const u8, instructions: []const u8) !void {
     try writeResultHead(w, id);
     try w.writeAll("{\"protocolVersion\":");
     try json.string(w, version);
     try w.writeAll(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"vent\",\"title\":\"vent\",\"version\":");
     try json.string(w, server_version);
     try w.writeAll("},\"instructions\":");
-    try json.string(w, "Each tool runs one of this server's SQL endpoints over its data and answers its rows as JSON: {\"rows\":[...],\"stats\":{...}}. A tool's arguments are its endpoint's params; decimals come back as text, so no digit is lost. An error says what to change.");
+    try json.string(w, instructions);
     try w.writeAll("}}");
 }
 
@@ -183,13 +184,6 @@ pub fn writeTool(w: *std.Io.Writer, a: std.mem.Allocator, ep: *const catalog.End
 /// The name of the tool that runs a caller's own SQL (`/v1/sql`).
 pub const sql_tool = "sql";
 
-/// The `sql` tool: `describe` is what it does and the tables it reads.
-pub fn writeSqlTool(w: *std.Io.Writer, describe: []const u8) !void {
-    try w.print("{{\"name\":\"{s}\",\"title\":\"SQL\",\"description\":", .{sql_tool});
-    try json.string(w, describe);
-    try w.writeAll(",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"sql\":{\"type\":\"string\",\"description\":\"One read-only query over the tables listed; values as $name.\"},\"params\":{\"type\":\"object\",\"description\":\"The values the query reads as $name: strings, numbers or bools.\",\"additionalProperties\":{\"type\":[\"string\",\"number\",\"boolean\"]}}},\"required\":[\"sql\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false,\"idempotentHint\":true,\"openWorldHint\":false}}");
-}
-
 /// The endpoint index a tool name calls, among `cat`'s offered endpoints.
 pub fn findTool(a: std.mem.Allocator, cat: *const catalog.Catalog, name: []const u8) !?usize {
     for (cat.endpoints, 0..) |*ep, i| {
@@ -199,15 +193,12 @@ pub fn findTool(a: std.mem.Allocator, cat: *const catalog.Catalog, name: []const
     return null;
 }
 
-/// A tool's result: vent's answer as text and as structured content, or its
-/// error with `isError`.
+/// A tool's result: its JSON as text, or vent's error with `isError`.
 pub fn writeToolResult(w: *std.Io.Writer, id: ?[]const u8, answer_json: []const u8, failed: bool) !void {
     try writeResultHead(w, id);
     try w.writeAll("{\"content\":[{\"type\":\"text\",\"text\":");
     try json.string(w, answer_json);
-    try w.writeAll("}],\"structuredContent\":");
-    try w.writeAll(answer_json);
-    try w.print(",\"isError\":{}}}}}", .{failed});
+    try w.print("}}],\"isError\":{}}}}}", .{failed});
 }
 
 test "mcp.parse: requests, notifications, and what is refused" {

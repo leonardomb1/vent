@@ -3,8 +3,9 @@
 //! unless a TTL is set, since a hit may hold rows up to a TTL old. The key is the
 //! endpoint's name, the version of its file (catalog.zig's hash, so a reload that
 //! changes the file never answers with the old file's rows, and one that does not
-//! keeps them) and its bound params (params.zig keeps their text canonical);
-//! what is kept is the rows' JSON, their count and whether they were cut, so each
+//! keeps them), the most rows the caller may have, so an answer cut for one is
+//! never another's, and its bound params (params.zig keeps their text canonical);
+//! what is kept is the rows' JSON, their columns, their count and whether they were cut, so each
 //! hit is still answered with its own trace id and stats. An entry larger than an
 //! eighth of the cache is not kept, so one big answer cannot flush the rest.
 
@@ -12,6 +13,8 @@ const std = @import("std");
 
 pub const Hit = struct {
     rows_json: []const u8,
+    /// The columns as agent.zig writes them; "" when the kernel told none.
+    schema: []const u8,
     rows: u64,
     truncated: bool,
     age_ms: u64,
@@ -21,12 +24,13 @@ const Entry = struct {
     node: std.DoublyLinkedList.Node = .{},
     key: []u8,
     rows_json: []u8,
+    schema: []u8,
     rows: u64,
     truncated: bool,
     at_ms: i64,
 
     fn size(self: *const Entry) usize {
-        return self.key.len + self.rows_json.len + @sizeOf(Entry);
+        return self.key.len + self.rows_json.len + self.schema.len + @sizeOf(Entry);
     }
 };
 
@@ -68,28 +72,17 @@ pub const Cache = struct {
         self.lru.remove(&e.node);
         self.lru.prepend(&e.node);
         self.hits += 1;
-        return .{ .rows_json = try arena.dupe(u8, e.rows_json), .rows = e.rows, .truncated = e.truncated, .age_ms = age };
+        return .{ .rows_json = try arena.dupe(u8, e.rows_json), .schema = try arena.dupe(u8, e.schema), .rows = e.rows, .truncated = e.truncated, .age_ms = age };
     }
 
     /// Keeps the rows answered for `key`; a failed allocation only skips it.
-    pub fn put(self: *Cache, key: []const u8, rows_json: []const u8, rows: u64, truncated: bool, now_ms: i64) void {
-        const need = key.len + rows_json.len + @sizeOf(Entry);
+    pub fn put(self: *Cache, key: []const u8, rows_json: []const u8, schema: []const u8, rows: u64, truncated: bool, now_ms: i64) void {
+        const need = key.len + rows_json.len + schema.len + @sizeOf(Entry);
         if (need > self.max_bytes / 8) return;
-        const e = self.gpa.create(Entry) catch return;
-        e.* = .{
-            .key = self.gpa.dupe(u8, key) catch {
-                self.gpa.destroy(e);
-                return;
-            },
-            .rows_json = self.gpa.dupe(u8, rows_json) catch {
-                self.gpa.free(e.key);
-                self.gpa.destroy(e);
-                return;
-            },
-            .rows = rows,
-            .truncated = truncated,
-            .at_ms = now_ms,
-        };
+        const e = self.copy(key, rows_json, schema) catch return;
+        e.rows = rows;
+        e.truncated = truncated;
+        e.at_ms = now_ms;
         self.mu.lock();
         defer self.mu.unlock();
         if (self.map.get(key)) |old| self.drop(old);
@@ -105,6 +98,17 @@ pub const Cache = struct {
         self.used += need;
     }
 
+    fn copy(self: *Cache, key: []const u8, rows_json: []const u8, schema: []const u8) !*Entry {
+        const e = try self.gpa.create(Entry);
+        errdefer self.gpa.destroy(e);
+        const k = try self.gpa.dupe(u8, key);
+        errdefer self.gpa.free(k);
+        const r = try self.gpa.dupe(u8, rows_json);
+        errdefer self.gpa.free(r);
+        e.* = .{ .key = k, .rows_json = r, .schema = try self.gpa.dupe(u8, schema), .rows = 0, .truncated = false, .at_ms = 0 };
+        return e;
+    }
+
     fn drop(self: *Cache, e: *Entry) void {
         _ = self.map.remove(e.key);
         self.lru.remove(&e.node);
@@ -115,6 +119,7 @@ pub const Cache = struct {
     fn free(self: *Cache, e: *Entry) void {
         self.gpa.free(e.key);
         self.gpa.free(e.rows_json);
+        self.gpa.free(e.schema);
         self.gpa.destroy(e);
     }
 };
@@ -124,7 +129,7 @@ test "cache: a hit within the TTL, a miss after it" {
     defer c.deinit();
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
-    c.put("a\x00{}", "{\"v\":1}", 1, false, 0);
+    c.put("a\x00{}", "{\"v\":1}", "", 1, false, 0);
     const h = (try c.get(ar.allocator(), "a\x00{}", 500)).?;
     try std.testing.expectEqualStrings("{\"v\":1}", h.rows_json);
     try std.testing.expectEqual(@as(u64, 500), h.age_ms);
@@ -139,9 +144,9 @@ test "cache: the least recently used goes first when full" {
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
     const rows = "x" ** 100;
-    for ("abcdefgh") |k| c.put(&.{k}, rows, 1, false, 0);
+    for ("abcdefgh") |k| c.put(&.{k}, rows, "", 1, false, 0);
     _ = try c.get(ar.allocator(), "a", 1);
-    c.put("i", rows, 1, false, 2);
+    c.put("i", rows, "", 1, false, 2);
     try std.testing.expect((try c.get(ar.allocator(), "b", 3)) == null);
     try std.testing.expect((try c.get(ar.allocator(), "a", 3)) != null);
     try std.testing.expect((try c.get(ar.allocator(), "i", 3)) != null);
@@ -152,6 +157,6 @@ test "cache: an entry over an eighth of the cache is not kept" {
     defer c.deinit();
     var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer ar.deinit();
-    c.put("big", "y" ** 2000, 1, false, 0);
+    c.put("big", "y" ** 2000, "", 1, false, 0);
     try std.testing.expect((try c.get(ar.allocator(), "big", 1)) == null);
 }

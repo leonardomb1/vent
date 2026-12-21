@@ -231,6 +231,13 @@ pub fn validGlob(s: []const u8) bool {
     return true;
 }
 
+/// Whether `grants` cover endpoint `name`; null grants cover every one.
+pub fn granted(grants: ?[]const []const u8, name: []const u8) bool {
+    const gs = grants orelse return true;
+    for (gs) |g| if (glob(g, name)) return true;
+    return false;
+}
+
 /// Whether `pattern` matches `name`, `*` standing for any run of characters.
 pub fn glob(pattern: []const u8, name: []const u8) bool {
     var p: usize = 0;

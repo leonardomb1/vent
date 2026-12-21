@@ -7,6 +7,7 @@ const std = @import("std");
 const units = @import("../base/units.zig");
 const ip = @import("../base/ip.zig");
 const pool = @import("../serve/pool.zig");
+const agent = @import("../serve/agent.zig");
 const log = @import("../serve/log.zig");
 
 pub const Http = struct {
@@ -41,6 +42,7 @@ pub const Http = struct {
     keys: ?[]const u8 = null,
     public: bool = false,
     sql_prelude: ?[]const u8 = null,
+    mcp_tools: agent.Tools = .few,
     admin_listen: ?[]const u8 = null,
     admin_token_file: ?[]const u8 = null,
     usage_dir: ?[]const u8 = null,
@@ -96,7 +98,7 @@ pub const Trusted = struct {
 pub const default_log_max_size = 100 << 20;
 pub const default_log_keep = 5;
 
-const Kind = enum { text, count, duration, size, isolation, level, switch_, ratio, cidrs };
+const Kind = enum { text, count, duration, size, isolation, level, switch_, ratio, cidrs, tools };
 
 const Spec = struct { flag: []const u8, field: []const u8, kind: Kind, what: []const u8 };
 
@@ -142,6 +144,7 @@ pub const specs = [_]Spec{
     .{ .flag = "--tls-client-ca", .field = "tls_client_ca", .kind = .text, .what = "the PEM CAs a client certificate must reach (mutual TLS); needs --keys" },
     .{ .flag = "--keys", .field = "keys", .kind = .text, .what = "the keys file: who may call which endpoints (see `vent key`)" },
     .{ .flag = "--public", .field = "public", .kind = .switch_, .what = "nothing: it serves every endpoint to anyone, on purpose, without --keys" },
+    .{ .flag = "--mcp-tools", .field = "mcp_tools", .kind = .tools, .what = "few (find, describe, run and sql, whatever the folder's size) or each (a tool per endpoint, for a small folder)" },
     .{ .flag = "--sql-prelude", .field = "sql_prelude", .kind = .text, .what = "a basalt prelude whose tables callers may query with their own SQL at /v1/sql, in sandboxed kernels (basalt 0.19 or newer)" },
     .{ .flag = "--admin-listen", .field = "admin_listen", .kind = .text, .what = "an address and port for the admin API (callers and their use, in plain HTTP), such as 127.0.0.1:9465; needs --keys, and --admin-token-file off loopback" },
     .{ .flag = "--admin-token-file", .field = "admin_token_file", .kind = .text, .what = "a file holding the bearer token the admin API takes, read at start" },
@@ -232,6 +235,7 @@ fn set(comptime S: type, out: *S, spec: Spec, value: []const u8) bool {
                 .size => if (T == usize or T == ?usize) if (units.size(value)) |n| @as(?T, @as(usize, @intCast(n))) else null else null,
                 .isolation => if (T == pool.Isolation) std.meta.stringToEnum(pool.Isolation, value) else null,
                 .level => if (T == log.Level) std.meta.stringToEnum(log.Level, value) else null,
+                .tools => if (T == agent.Tools) std.meta.stringToEnum(agent.Tools, value) else null,
                 .switch_ => if (T == bool) true else null,
                 .ratio => if (T == ?f64) ratioOf(value) else null,
                 .cidrs => if (T == Trusted) withCidrs(@field(out, f.name), value) else null,
