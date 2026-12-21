@@ -116,6 +116,8 @@ pub const Access = struct {
     cached: bool = false,
     pid: i64 = 0,
     scan: ?protocol.ScanCache = null,
+    /// What the run cost, as its kernel reported it.
+    cost: ?protocol.Cost = null,
     who: []const u8 = "",
     how: []const u8 = "",
     params_mac: ?[32]u8 = null,
@@ -195,6 +197,10 @@ pub const App = struct {
         if (acc.endpoint.len > 0) _ = l.str("endpoint", acc.endpoint).int("rows", acc.rows).flag("cached", acc.cached);
         if (acc.pid != 0) _ = l.int("kernel_pid", @intCast(acc.pid));
         if (acc.scan) |s| _ = l.int("scan_hits", s.hits).int("scan_misses", s.misses).int("scan_bytes", s.bytes);
+        if (acc.cost) |c| {
+            _ = l.int("cpu_ms", @intCast(c.cpu_ms)).int("bytes_out", @intCast(c.bytes_out));
+            if (c.bytes_read) |b| _ = l.int("bytes_read", @intCast(b));
+        }
         if (ex.tlsInfo()) |t| _ = l.str("tls_group", t.group).str("tls_suite", t.suite);
         if (acc.who.len > 0) _ = l.str("who", acc.who).str("auth", acc.how);
         if (acc.params_mac) |m| _ = l.str("params_hmac", &m);
@@ -512,6 +518,8 @@ pub const App = struct {
         }
         const st = out.status orelse return .{ .failure = .{ .status = 502, .code = "kernel_failed", .msg = "the query's kernel gave no status" } };
         acc.scan = st.scan_cache;
+        acc.cost = st.cost;
+        if (m) |e| if (st.cost) |c| e.cost(c);
         if (m) |e| if (st.scan_cache) |sc| {
             e.scan_hits.add(sc.hits);
             e.scan_misses.add(sc.misses);
@@ -542,6 +550,7 @@ pub const App = struct {
             .query_ms = st.elapsed_ms,
             .written = if (!rt.reads() and out.results == 0) touched else null,
             .name = ep.name,
+            .cost = st.cost,
         }, .t0 = t0 } };
     }
 
@@ -649,6 +658,8 @@ pub const App = struct {
         written: ?u64 = null,
         /// The endpoint's name, a downloaded file's name.
         name: []const u8 = "",
+        /// What the run cost; none for an answer from the cache.
+        cost: ?protocol.Cost = null,
     };
 
     /// A run's answer: the JSON envelope, or the kernel's bytes as they are in
@@ -684,6 +695,7 @@ pub const App = struct {
         if (r.written) |rows| {
             try w.print("{{\"written\":{{\"rows\":{d}}},\"stats\":{{\"elapsed_ms\":{d}", .{ rows, @max(clock.ms() - t0, 0) });
             if (r.query_ms) |q| try w.print(",\"query_ms\":{d}", .{q});
+            try writeCost(w, r.cost);
             try w.print("}},\"trace_id\":\"{s}\"}}", .{id});
             return aw.written();
         }
@@ -693,6 +705,7 @@ pub const App = struct {
         if (r.query_ms) |q| try w.print(",\"query_ms\":{d}", .{q});
         try w.print(",\"cached\":{}", .{r.age_ms != null});
         if (r.age_ms) |age| try w.print(",\"cache_age_s\":{d}", .{age / 1000});
+        try writeCost(w, r.cost);
         try w.print("}},\"trace_id\":\"{s}\"}}", .{id});
         return aw.written();
     }
@@ -814,6 +827,14 @@ pub const App = struct {
         l.done();
     }
 };
+
+/// A run's cost inside `stats`: `,"cost":{...}`, nothing when none is known.
+fn writeCost(w: *std.Io.Writer, cost: ?protocol.Cost) !void {
+    const c = cost orelse return;
+    try w.print(",\"cost\":{{\"cpu_ms\":{d},\"bytes_out\":{d}", .{ c.cpu_ms, c.bytes_out });
+    if (c.bytes_read) |b| try w.print(",\"bytes_read\":{d}", .{b});
+    try w.print(",\"row_groups_read\":{d},\"row_groups_skipped\":{d}}}", .{ c.row_groups_read, c.row_groups_skipped });
+}
 
 /// Whether `grants` cover endpoint `name`; null grants cover every one.
 fn grantedTo(grants: ?[]const []const u8, name: []const u8) bool {

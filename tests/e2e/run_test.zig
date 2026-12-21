@@ -245,6 +245,7 @@ test "e2e: the revenue endpoint answers the hand-computed rows, GET and POST ali
     const narrow = try h.get(a, "/v1/q/finance/revenue?desde=1995-06-01&ate=1995-06-30");
     try std.testing.expectEqualStrings("{\"l_shipmode\":\"AIR\",\"revenue\":\"200.00\",\"n\":1}", try narrow.rows());
     try std.testing.expect(std.mem.indexOf(u8, g.head, "Cache-Control: no-store") != null);
+    try std.testing.expect(std.mem.indexOf(u8, g.body, "\"cost\":{\"cpu_ms\":") != null);
 }
 
 test "e2e: params are checked before a kernel sees them" {
@@ -816,6 +817,8 @@ test "e2e: /metrics counts requests by endpoint and code, latency, caches and ke
     try std.testing.expect(has(m, "vent_kernels{endpoint=\"hello\",state=\"idle\"} 1"));
     try std.testing.expect(has(m, "vent_kernels_started_total{endpoint=\"hello\"} 1"));
     try std.testing.expect(has(m, "vent_kernels_limit 4"));
+    try std.testing.expect(std.mem.indexOf(u8, m, "\nvent_result_bytes_total{endpoint=\"hello\"} ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, m, "\nvent_kernel_cpu_seconds_total{endpoint=\"finance/revenue\"} ") != null);
     try std.testing.expect(has(m, "vent_connections_accepted_total 6"));
     try std.testing.expect(std.mem.indexOf(u8, m, "vent_kernels_resident_memory_bytes 0\n") == null);
     try std.testing.expect(std.mem.indexOf(u8, m, "1995") == null);

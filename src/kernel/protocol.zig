@@ -64,10 +64,25 @@ pub const ScanCache = struct {
     entries: u64 = 0,
 };
 
+/// What a run cost (basalt 0.19 and newer): its CPU time, the bytes it read from
+/// files, stores and URLs, the bytes of its results, and its Parquet row groups.
+/// `bytes_read` is left out where the platform cannot tell it.
+pub const Cost = struct {
+    cpu_ms: u64 = 0,
+    bytes_read: ?u64 = null,
+    bytes_out: u64 = 0,
+    row_groups_read: u64 = 0,
+    row_groups_skipped: u64 = 0,
+};
+
 pub const Status = struct {
     id: ?[]const u8 = null,
     ok: bool = false,
     cancelled: bool = false,
+    /// The run limit that cancelled it (`timeout`, `max_scan_bytes`), none for a
+    /// frontend's cancel.
+    limit: ?[]const u8 = null,
+    cost: ?Cost = null,
     truncated: bool = false,
     elapsed_ms: ?u64 = null,
     rows_read: ?u64 = null,
@@ -101,7 +116,24 @@ pub fn parse(comptime T: type, arena: std.mem.Allocator, line: []const u8) !T {
 /// A `run` request: `script_json` is the script already as a JSON string, and
 /// `params_json` the params object.
 pub fn writeRun(w: *std.Io.Writer, id: u64, script_json: []const u8, params_json: []const u8, max_rows: u64, format: []const u8) !void {
-    try w.print("{{\"op\":\"run\",\"id\":\"{d}\",\"format\":\"{s}\",\"max_rows\":{d},\"params\":{s},\"script\":{s}}}\n", .{ id, format, max_rows, params_json, script_json });
+    try writeRunLimited(w, id, script_json, params_json, max_rows, format, .{});
+}
+
+/// The limits a run request may carry beyond its rows (basalt 0.19 and newer);
+/// null leaves the kernel's own.
+pub const RunLimits = struct {
+    timeout_ms: ?u64 = null,
+    max_scan_bytes: ?u64 = null,
+    op_memory: ?u64 = null,
+};
+
+/// `writeRun`, with the run cut off by `limits`.
+pub fn writeRunLimited(w: *std.Io.Writer, id: u64, script_json: []const u8, params_json: []const u8, max_rows: u64, format: []const u8, limits: RunLimits) !void {
+    try w.print("{{\"op\":\"run\",\"id\":\"{d}\",\"format\":\"{s}\",\"max_rows\":{d}", .{ id, format, max_rows });
+    if (limits.timeout_ms) |t| try w.print(",\"timeout_ms\":{d}", .{t});
+    if (limits.max_scan_bytes) |b| try w.print(",\"max_scan_bytes\":{d}", .{b});
+    if (limits.op_memory) |m| try w.print(",\"op_memory\":{d}", .{m});
+    try w.print(",\"params\":{s},\"script\":{s}}}\n", .{ params_json, script_json });
 }
 
 /// A `run` of a whole script with no params, in the kernel's own format and row
@@ -170,4 +202,21 @@ test "protocol: a hover with a null type and a default" {
     try std.testing.expectEqualStrings("ate", s.hover.?.name.?);
     try std.testing.expect(s.hover.?.doc == null);
     try std.testing.expectEqualStrings("'1999-01-01'", s.hover.?.default.?);
+}
+
+test "protocol: a status carries its cost and the limit that stopped it, and a run request its limits" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const line = "{\"type\":\"status\",\"id\":\"3\",\"ok\":false,\"cancelled\":true,\"limit\":\"max_scan_bytes\",\"cost\":{\"cpu_ms\":14,\"bytes_read\":2256,\"bytes_out\":7,\"row_groups_read\":1,\"row_groups_skipped\":2}}";
+    const s = try parse(Status, ar.allocator(), line);
+    try std.testing.expectEqualStrings("max_scan_bytes", s.limit.?);
+    try std.testing.expectEqual(@as(u64, 14), s.cost.?.cpu_ms);
+    try std.testing.expectEqual(@as(?u64, 2256), s.cost.?.bytes_read);
+    try std.testing.expectEqual(@as(u64, 2), s.cost.?.row_groups_skipped);
+    const old = try parse(Status, ar.allocator(), "{\"type\":\"status\",\"id\":\"4\",\"ok\":true}");
+    try std.testing.expect(old.cost == null and old.limit == null);
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeRunLimited(&w, 5, "\"SELECT 1;\"", "{}", 10, "json", .{ .timeout_ms = 900, .max_scan_bytes = 1 << 30 });
+    try std.testing.expectEqualStrings("{\"op\":\"run\",\"id\":\"5\",\"format\":\"json\",\"max_rows\":10,\"timeout_ms\":900,\"max_scan_bytes\":1073741824,\"params\":{},\"script\":\"SELECT 1;\"}\n", w.buffered());
 }

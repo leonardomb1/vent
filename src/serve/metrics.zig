@@ -10,6 +10,7 @@
 //! has counted nothing yet is left out.
 
 const std = @import("std");
+const protocol = @import("../kernel/protocol.zig");
 const build_options = @import("build_options");
 const server = @import("../http/server.zig");
 const request = @import("../http/request.zig");
@@ -70,6 +71,16 @@ pub const PerEndpoint = struct {
     cache_misses: Counter = .{},
     scan_hits: Counter = .{},
     scan_misses: Counter = .{},
+    cpu_ms: Counter = .{},
+    read_bytes: Counter = .{},
+    out_bytes: Counter = .{},
+
+    /// Counts what one run cost.
+    pub fn cost(self: *PerEndpoint, c: protocol.Cost) void {
+        self.cpu_ms.add(c.cpu_ms);
+        self.read_bytes.add(c.bytes_read orelse 0);
+        self.out_bytes.add(c.bytes_out);
+    }
 };
 
 pub const Reload = enum { keys, tls, folder };
@@ -186,6 +197,9 @@ pub const Metrics = struct {
         try self.sums(w, "vent_cache_misses_total", "Requests the response cache did not hold, by endpoint", .cache_misses);
         try self.sums(w, "vent_scan_cache_hits_total", "File reads the kernels' scan cache served, by endpoint", .scan_hits);
         try self.sums(w, "vent_scan_cache_misses_total", "File reads the kernels' scan cache did not hold, by endpoint", .scan_misses);
+        try self.seconds(w, "vent_kernel_cpu_seconds_total", "CPU time the kernels spent on runs, by endpoint", .cpu_ms);
+        try self.sums(w, "vent_read_bytes_total", "Bytes runs read from files, stores and URLs, by endpoint", .read_bytes);
+        try self.sums(w, "vent_result_bytes_total", "Bytes of the results runs gave, by endpoint", .out_bytes);
 
         if (self.pools) |pools| {
             try head(w, "vent_kernels", "gauge", "Kernels alive, by endpoint and whether a request holds them");
@@ -263,6 +277,18 @@ pub const Metrics = struct {
             try w.print("{s}{{endpoint=", .{name});
             try label(w, self.nameOf(i));
             try w.print("}} {d}\n", .{n});
+        }
+    }
+
+    /// `sums` of a millisecond counter, written in seconds.
+    fn seconds(self: *Metrics, w: *std.Io.Writer, name: []const u8, text: []const u8, comptime field: std.meta.FieldEnum(PerEndpoint)) !void {
+        try head(w, name, "counter", text);
+        for (0..self.eps.items.len + 1) |i| {
+            const n = @field(self.at(i), @tagName(field)).get();
+            if (n == 0) continue;
+            try w.print("{s}{{endpoint=", .{name});
+            try label(w, self.nameOf(i));
+            try w.print("}} {d}.{d:0>3}\n", .{ n / 1000, n % 1000 });
         }
     }
 
