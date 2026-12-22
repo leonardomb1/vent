@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BASALT_VERSION: v0.19.1
+  BASALT_VERSION: v0.19.3
 
 jobs:
   # Each binary is built on a runner of its architecture so it can be run there.
@@ -37,7 +37,7 @@ jobs:
           - arch: x86_64
             runner: ubuntu-latest
             basalt: basalt-x86_64-linux-baseline
-            basalt_sha256: 1a0e2f369cb15fc3542d7c06cccdaabc69d6124deded2fff4a42a1f935c99169
+            basalt_sha256: 64c9b47f31b788990352bcc25e464058c2bc66ad72713a11bbbcaa0edb8f0c07
             builds: |
               vent-x86_64-linux x86_64-linux-musl x86_64_v3+aes+pclmul
               vent-x86_64-linux-baseline x86_64-linux-musl baseline
@@ -45,7 +45,7 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
             basalt: basalt-aarch64-linux
-            basalt_sha256: f8309500fabcc9992275e243304cf18617d259e1d301c06d1c276d8a741e0bdf
+            basalt_sha256: d5f24eb4fcefb21b2f8fb329502c276e5ecf3e380e1026eae6c47cf888a61bed
             builds: |
               vent-aarch64-linux aarch64-linux-musl baseline
     steps:
