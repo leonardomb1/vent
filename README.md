@@ -277,7 +277,7 @@ curl -H "Authorization: Bearer $KEY" https://api.example.com/v1/sql \
 - **Values** come as `params` (strings, numbers, bools), read as `$name`; the
   query string's params are strings. A request is one query: more than one
   result answers 400 `one_query`.
-- **Answers:** as an endpoint's, in JSON, NDJSON, CSV, TSV or Arrow by Accept,
+- **Answers:** as an endpoint's, in every format `returns=` takes, by Accept,
   cached by the query, its params and the prelude, with `stats.cost`.
 - **Errors:** a refusal is 400 `sql_refused` with basalt's reason and the tables
   served; a query that fails is 400 `sql_failed` with basalt's message, any file

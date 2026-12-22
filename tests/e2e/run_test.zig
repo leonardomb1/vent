@@ -1925,6 +1925,14 @@ test "e2e: /v1/sql runs a caller's own query over the prelude's tables, and noth
     const got = try h.get(a, "/v1/sql?q=SELECT%20count(*)%20AS%20n%20FROM%20lineitem%20WHERE%20l_shipmode%20%3D%20$m&m=AIR");
     try std.testing.expectEqual(@as(u16, 200), got.status);
     try std.testing.expectEqualStrings("{\"n\":3}", try got.rows());
+    const pq = try h.call(a, "GET", "/v1/sql?q=SELECT%20*%20FROM%20lineitem", "Accept: application/vnd.apache.parquet\r\n", "");
+    try std.testing.expectEqual(@as(u16, 200), pq.status);
+    try std.testing.expect(std.mem.startsWith(u8, pq.body, "PAR1") and std.mem.endsWith(u8, pq.body, "PAR1"));
+    try std.testing.expect(pq.hasLine("Content-Disposition: attachment; filename=\"sql.parquet\""));
+    const xl = try h.call(a, "GET", "/v1/sql?q=SELECT%20*%20FROM%20lineitem", "Accept: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\r\n", "");
+    try std.testing.expectEqual(@as(u16, 200), xl.status);
+    try std.testing.expect(std.mem.startsWith(u8, xl.body, "PK\x03\x04"));
+    try std.testing.expect(xl.hasLine("Content-Disposition: attachment; filename=\"sql.xlsx\""));
 
     const file = try h.get(a, "/v1/sql?q=SELECT%20*%20FROM%20'%2Fetc%2Fpasswd'");
     try std.testing.expectEqual(@as(u16, 400), file.status);
@@ -1951,7 +1959,7 @@ test "e2e: /v1/sql runs a caller's own query over the prelude's tables, and noth
     try std.testing.expect(std.mem.indexOf(u8, tables.body, "\"name\":\"lineitem\",\"kind\":\"view\",\"doc\":\"Order lines, one row a line.\",\"columns\":[{\"column\":\"l_orderkey\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, tables.body, "lineitem.csv") == null);
     const m = try scrape(h, a);
-    try std.testing.expect(has(m, "vent_requests_total{endpoint=\"sql\",code=\"200\"} 3"));
+    try std.testing.expect(has(m, "vent_requests_total{endpoint=\"sql\",code=\"200\"} 5"));
 }
 
 test "e2e: /v1/sql and the MCP sql tool serve only callers whose keys line says sql=yes" {

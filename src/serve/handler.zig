@@ -774,7 +774,7 @@ pub const App = struct {
     }
 
     /// The formats `/v1/sql` answers in, JSON first.
-    const sql_formats = [_]routing.Format{ .json, .ndjson, .csv, .tsv, .arrow };
+    const sql_formats = [_]routing.Format{ .json, .ndjson, .csv, .tsv, .arrow, .parquet, .xlsx };
 
     /// `/v1/sql` and `/v1/sql/tables`: the caller proves who it is as for an
     /// endpoint, and needs `sql=yes` on its keys line.
@@ -798,7 +798,7 @@ pub const App = struct {
             .bad => |b| return self.failWith(a, ex, id, b.status, b.code, b.msg, if (b.allow) |v| &.{.{ .name = "Allow", .value = v }} else &.{}),
         };
         const fmt = routing.pick(&sql_formats, head.header("accept")) orelse
-            return self.fail(a, ex, id, 406, "not_acceptable", "/v1/sql answers application/json, application/x-ndjson, text/csv, text/tab-separated-values or application/vnd.apache.arrow.stream");
+            return self.fail(a, ex, id, 406, "not_acceptable", "/v1/sql answers application/json, application/x-ndjson, text/csv, text/tab-separated-values, application/vnd.apache.arrow.stream, application/vnd.apache.parquet or application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
         switch (try self.executeSql(a, asked.sql, asked.params, fmt, ex.fd(), id, acc)) {
             .answer => |r| return self.answer(a, ex, id, r.answer, r.t0),
             .failure => |f| return self.failWith(a, ex, id, f.status, f.code, f.msg, f.extra),
