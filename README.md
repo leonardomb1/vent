@@ -314,9 +314,13 @@ people     mask phone = 'hidden'
 - **Who asks** is `$caller_<attribute>` in the prelude and the rules, and
   `$caller_name`. An attribute the key does not have is NULL, which meets no
   condition, so its caller sees no row, and vent's log says what it lacks.
+- **Several values** go in one attribute, `attr.state=SP,MG`:
+  `$caller_state_list` is the list of them, for `IN`, in the prelude and the
+  rules alike, and `only` and `exempt` match any one. `$caller_state` is then the
+  text as it stands, `SP,MG`, which equals no one state.
 
 ```sql
-CREATE FUNCTION sees_state(s) AS $s = $caller_state;
+CREATE FUNCTION sees_state(s) AS $s IN $caller_state_list;
 CREATE FUNCTION hide_cpf(v)   AS '***' || right($v, 2);
 ```
 
@@ -508,7 +512,7 @@ partner   9c0d...71                  funds/*,fuel/*           budget=500 rate=60
     one that is not. The time an answer takes can still hint at it.
 - **Attributes** say who a caller is, for rules on what it may see:
   `attr.role=analyst attr.state=SP`, up to 32 of them. A name takes lower-case
-  letters, digits and `_`; a value takes no spaces. Callers with the same
+  letters, digits and `_`, and does not end in `_list`; a value takes no spaces. Callers with the same
   attributes are of one profile: the response cache keeps each profile's answers
   apart, so one is never answered with rows another was given. What they decide is
   in the [SQL rules](#who-sees-what); by themselves attributes hide nothing. A vent older than them refuses a keys file that has

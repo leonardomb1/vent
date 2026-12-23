@@ -2161,10 +2161,12 @@ test "e2e: SQL rules: each profile its rows, masks and tables, and no way round 
         \\CREATE VIEW payroll AS SELECT * FROM 'pay.csv';
         \\CREATE VIEW last_pay AS SELECT max(total) AS total FROM payroll;
         \\CREATE VIEW mine AS SELECT $caller_name AS who FROM RANGE(1);
+        \\CREATE FUNCTION in_states(s) AS $s IN $caller_state_list;
+        \\CREATE VIEW areas AS SELECT id, state FROM 'people.csv';
         \\CREATE VIEW anyone AS SELECT * FROM 'open.csv';
         \\
     });
-    try tmp.dir.writeFile(.{ .sub_path = "rules", .data = "exempt role=admin\npeople rows sees_state(state)\npeople mask cpf = hide(cpf)\npeople mask phone = 'hidden'\npayroll only role=hr,finance\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "rules", .data = "exempt role=admin\npeople rows sees_state(state)\npeople mask cpf = hide(cpf)\npeople mask phone = 'hidden'\npayroll only role=hr,finance\nareas rows in_states(state)\n" });
     try tmp.dir.writeFile(.{ .sub_path = "q/raw.sql", .data = "SELECT id FROM '../people.csv' ORDER BY id;\n" });
     try tmp.dir.writeFile(.{ .sub_path = "q/fine.sql", .data = "SELECT n FROM '../open.csv';\n" });
     const Who = struct { name: []const u8, options: []const u8, key: [vent.auth.key_len]u8 = undefined };
@@ -2173,6 +2175,7 @@ test "e2e: SQL rules: each profile its rows, masks and tables, and no way round 
         .{ .name = "rui", .options = "attr.role=hr attr.state=RJ" },
         .{ .name = "root", .options = "attr.role=admin" },
         .{ .name = "none", .options = "" },
+        .{ .name = "bia", .options = "attr.role=analyst,hr attr.state=SP,MG" },
     };
     var text: std.ArrayList(u8) = .empty;
     for (&who) |*w| {
@@ -2217,6 +2220,11 @@ test "e2e: SQL rules: each profile its rows, masks and tables, and no way round 
         .{ .key = ana, .sql = "SELECT CAST(pay AS INT) AS n FROM people ORDER BY n DESC LIMIT 1", .rows = "{\"n\":300}" },
         .{ .key = rui, .sql = "SELECT total FROM last_pay", .rows = "{\"total\":20}" },
         .{ .key = ana, .sql = "SELECT who FROM mine", .rows = "{\"who\":\"ana\"}" },
+        .{ .key = &who[4].key, .sql = "SELECT state, count(*) AS n FROM areas GROUP BY state ORDER BY state", .rows = "{\"state\":\"MG\",\"n\":1},{\"state\":\"SP\",\"n\":2}" },
+        .{ .key = &who[4].key, .sql = "SELECT count(*) AS n FROM people", .rows = "{\"n\":0}" },
+        .{ .key = &who[4].key, .sql = "SELECT total FROM last_pay", .rows = "{\"total\":20}" },
+        .{ .key = ana, .sql = "SELECT count(*) AS n FROM areas", .rows = "{\"n\":2}" },
+        .{ .key = none, .sql = "SELECT count(*) AS n FROM areas", .rows = "{\"n\":0}" },
         .{ .key = none, .sql = "SELECT n FROM anyone", .rows = "{\"n\":7}" },
     }) |c| {
         const r = try sqlAs(h, a, c.key, c.sql);

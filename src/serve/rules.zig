@@ -15,6 +15,9 @@
 //!
 //! In the prelude and the rules, `$caller_<attribute>` is the caller's attribute and
 //! `$caller_name` its name; one it does not have is NULL, which meets no condition.
+//! An attribute may hold several values, `state=SP,MG`: `$caller_<attribute>_list` is
+//! the list of them, for `IN`, written out as text so basalt skips what no value
+//! meets, and `only` and `exempt` match any one.
 //!
 //! vent decides and basalt enforces: `generate` writes a profile's own prelude, the
 //! attributes as LETs, which no request can bind or declare again, and each ruled
@@ -47,7 +50,8 @@ const Match = struct {
 
     fn meets(self: Match, attrs: []const auth.Attr) bool {
         for (attrs) |t| if (std.mem.eql(u8, t.name, self.attr)) {
-            for (self.values) |v| if (std.mem.eql(u8, v, t.value)) return true;
+            var it = std.mem.splitScalar(u8, t.value, ',');
+            while (it.next()) |have| for (self.values) |v| if (std.mem.eql(u8, v, have)) return true;
         };
         return false;
     }
@@ -76,12 +80,26 @@ const Stmt = struct {
 };
 
 /// The caller a prelude is written for.
-pub const Who = struct { name: ?[]const u8 = null, attrs: []const auth.Attr = &.{} };
+pub const Who = struct {
+    name: ?[]const u8 = null,
+    attrs: []const auth.Attr = &.{},
+
+    /// Its attribute `attr`, or its name.
+    fn of(self: Who, attr: []const u8) ?[]const u8 {
+        if (std.mem.eql(u8, attr, "name")) return self.name;
+        for (self.attrs) |t| if (std.mem.eql(u8, t.name, attr)) return t.value;
+        return null;
+    }
+};
 
 /// A view's columns, in order.
 pub const Columns = struct { table: []const u8, names: []const []const u8 };
 
 pub const caller_prefix = "$caller_";
+
+/// What ends a `$caller_<attribute>` that stands for all its values; no attribute's
+/// name ends so (auth.zig).
+const list_suffix = auth.list_suffix;
 
 pub const Rules = struct {
     arena: std.heap.ArenaAllocator,
@@ -152,9 +170,11 @@ pub const Rules = struct {
         self.reads = reads.items;
         var sources: std.ArrayList([]const u8) = .empty;
         for (self.ruled) |r| {
-            const before = sources.items.len;
-            for (self.stmts) |*st| if (st.kind != .other and std.ascii.eqlIgnoreCase(st.name, r.name)) try self.sourcesOf(a, &sources, st, 0);
-            if (sources.items.len == before) return refuse(why, "{s}: cannot tell what `{s}` reads from its declaration, so vent could not keep endpoints that read it from the callers it is ruled for; name its file or table in a FROM", .{ path, clip(r.name) });
+            var found = false;
+            for (self.stmts) |*st| if (st.kind != .other and std.ascii.eqlIgnoreCase(st.name, r.name)) {
+                if (try self.sourcesOf(a, &sources, st, 0)) found = true;
+            };
+            if (!found) return refuse(why, "{s}: cannot tell what `{s}` reads from its declaration, so vent could not keep endpoints that read it from the callers it is ruled for; name its file or table in a FROM", .{ path, clip(r.name) });
         }
         self.sources = sources.items;
         return self;
@@ -228,17 +248,15 @@ pub const Rules = struct {
         const w = &aw.writer;
         for (self.reads) |r| {
             try w.print("LET {s}{s} = ", .{ caller_prefix[1..], r });
-            const value: ?[]const u8 = if (std.mem.eql(u8, r, "name")) who.name else for (who.attrs) |t| {
-                if (std.mem.eql(u8, t.name, r)) break t.value;
-            } else null;
-            if (value) |v| try quote(w, v) else try w.writeAll("CAST(NULL AS STRING)");
+            if (who.of(r)) |v| try quote(w, v) else try w.writeAll("CAST(NULL AS STRING)");
             try w.writeAll(";\n");
         }
         for (self.stmts) |*st| {
             if (st.name.len > 0 and listed(hidden.items, st.name)) continue;
             const r = if (st.kind == .view and !free) self.ruleOf(st.name) else null;
             if (r == null or !r.?.shapes()) {
-                try w.print("{s};\n", .{st.text});
+                try fill(w, st.text, who);
+                try w.writeAll(";\n");
                 continue;
             }
             const query = st.text[afterAs(st).?..];
@@ -253,18 +271,33 @@ pub const Rules = struct {
                 for (names, 0..) |c, i| {
                     if (i > 0) try w.writeAll(", ");
                     for (masks) |m| {
-                        if (std.ascii.eqlIgnoreCase(m.column, c)) break try w.print("({s}) AS ", .{m.expr});
+                        if (std.ascii.eqlIgnoreCase(m.column, c)) {
+                            try w.writeByte('(');
+                            try fill(w, m.expr, who);
+                            try w.writeAll(") AS ");
+                            break;
+                        }
                     }
                     try w.writeByte('"');
                     for (c) |ch| try w.writeAll(if (ch == '"') "\"\"" else &.{ch});
                     try w.writeByte('"');
                 }
             } else {
-                for (masks, 0..) |m, i| try w.print("{s}({s}) AS {s}", .{ if (i == 0) "* REPLACE (" else ", ", m.expr, m.column });
+                for (masks, 0..) |m, i| {
+                    try w.writeAll(if (i == 0) "* REPLACE ((" else ", (");
+                    try fill(w, m.expr, who);
+                    try w.print(") AS {s}", .{m.column});
+                }
                 try w.writeByte(')');
             }
-            try w.print(" FROM (\n{s}\n) AS {s}", .{ query, st.name });
-            for (r.?.rows.items, 0..) |c, i| try w.print("{s}({s})", .{ if (i == 0) " WHERE " else " AND ", c });
+            try w.writeAll(" FROM (\n");
+            try fill(w, query, who);
+            try w.print("\n) AS {s}", .{st.name});
+            for (r.?.rows.items, 0..) |c, i| {
+                try w.writeAll(if (i == 0) " WHERE (" else " AND (");
+                try fill(w, c, who);
+                try w.writeByte(')');
+            }
             try w.writeAll(";\n");
         }
         return .{ .text = aw.written(), .hidden = hidden.items };
@@ -299,22 +332,30 @@ pub const Rules = struct {
     }
 
     /// What `st` reads: each path as text that a query reading it holds, each
-    /// connection's table, and those of the declared tables it reads itself.
-    fn sourcesOf(self: *const Rules, a: std.mem.Allocator, out: *std.ArrayList([]const u8), st: *const Stmt, depth: usize) !void {
-        if (depth > 16) return;
+    /// connection's table, and those of the declared tables it reads itself. Whether
+    /// it reads any.
+    fn sourcesOf(self: *const Rules, a: std.mem.Allocator, out: *std.ArrayList([]const u8), st: *const Stmt, depth: usize) !bool {
+        if (depth > 16) return false;
+        var found = false;
         var lx = Lexer{ .s = st.text, .i = st.after_name };
         while (lx.next()) |t| switch (t.kind) {
-            .string => if (std.mem.indexOf(u8, t.text, "://") != null) if (stem(t.text[1 .. t.text.len - 1])) |s| try addOnce(a, out, s),
+            .string => if (std.mem.indexOf(u8, t.text, "://") != null) if (stem(t.text[1 .. t.text.len - 1])) |s| {
+                try addOnce(a, out, s);
+                found = true;
+            },
             .name => {
                 if (self.declared(t.text)) |d| {
-                    if (d != st) try self.sourcesOf(a, out, d, depth + 1);
+                    if (d != st and try self.sourcesOf(a, out, d, depth + 1)) found = true;
                     continue;
                 }
                 if (!std.ascii.eqlIgnoreCase(t.text, "from") and !std.ascii.eqlIgnoreCase(t.text, "join")) continue;
                 var look = lx;
                 const first = look.next() orelse continue;
                 if (first.kind == .string) {
-                    if (stem(first.text[1 .. first.text.len - 1])) |s| try addOnce(a, out, s);
+                    if (stem(first.text[1 .. first.text.len - 1])) |s| {
+                        try addOnce(a, out, s);
+                        found = true;
+                    }
                     continue;
                 }
                 if (first.kind != .name or self.declared(first.text) != null) continue;
@@ -322,7 +363,10 @@ pub const Rules = struct {
                 const in_call = look;
                 if (look.next()) |p| if (p.kind == .mark and p.text[0] == '(') {
                     const arg = look.next() orelse continue;
-                    if (arg.kind == .string) if (stem(arg.text[1 .. arg.text.len - 1])) |s| try addOnce(a, out, s);
+                    if (arg.kind == .string) if (stem(arg.text[1 .. arg.text.len - 1])) |s| {
+                        try addOnce(a, out, s);
+                        found = true;
+                    };
                     continue;
                 };
                 look = in_call;
@@ -333,10 +377,14 @@ pub const Rules = struct {
                     if (part.kind != .name) break;
                 }
                 const start = first.at;
-                if (std.mem.indexOfScalar(u8, st.text[start..end], '.')) |_| try addOnce(a, out, st.text[start..end]);
+                if (std.mem.indexOfScalar(u8, st.text[start..end], '.')) |_| {
+                    try addOnce(a, out, st.text[start..end]);
+                    found = true;
+                }
             },
             .mark => {},
         };
+        return found;
     }
 };
 
@@ -382,9 +430,39 @@ fn readsOf(a: std.mem.Allocator, out: *std.ArrayList([]const u8), text: []const 
         var end = at + caller_prefix.len;
         while (end < text.len and wordy(text[end])) end += 1;
         i = end;
-        const name = text[at + caller_prefix.len .. end];
+        const named = text[at + caller_prefix.len .. end];
+        const name = if (std.mem.endsWith(u8, named, list_suffix)) named[0 .. named.len - list_suffix.len] else named;
         if (name.len > 0) try addOnce(a, out, try a.dupe(u8, name));
     }
+}
+
+/// Writes the SQL `text` with each `$caller_<attribute>_list` as the list of the
+/// caller's values; strings and comments are left as they are.
+fn fill(w: *std.Io.Writer, text: []const u8, who: Who) !void {
+    var lx = Lexer{ .s = text };
+    var from: usize = 0;
+    while (lx.next()) |t| {
+        if (t.kind != .mark or t.text[0] != '$') continue;
+        const n = lx.next() orelse break;
+        if (n.kind != .name or n.at != t.at + 1) continue;
+        if (!std.mem.startsWith(u8, n.text, caller_prefix[1..]) or !std.mem.endsWith(u8, n.text, list_suffix)) continue;
+        if (n.text.len <= caller_prefix.len - 1 + list_suffix.len) continue;
+        try w.writeAll(text[from..t.at]);
+        from = lx.i;
+        try w.writeByte('(');
+        var some = false;
+        if (who.of(n.text[caller_prefix.len - 1 .. n.text.len - list_suffix.len])) |v| {
+            var it = std.mem.tokenizeScalar(u8, v, ',');
+            while (it.next()) |one| {
+                if (some) try w.writeAll(", ");
+                try quote(w, one);
+                some = true;
+            }
+        }
+        if (!some) try w.writeAll("CAST(NULL AS STRING)");
+        try w.writeByte(')');
+    }
+    try w.writeAll(text[from..]);
 }
 
 /// Writes `v` as a SQL string. A `$` is written on its own, so nothing in it reads
@@ -605,6 +683,34 @@ test "rules.generate: rows and masks wrap the view, `only` takes the table and w
     try std.testing.expect(listed(seen.tables, "cities") and !listed(seen.tables, "people"));
 }
 
+test "rules.generate: a list of values is written out where the SQL asks for it, and any one matches" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var why = Refusal{};
+    const pre = "CREATE FUNCTION sees(s) AS $s IN $caller_state_list; -- $caller_state_list\nCREATE VIEW v AS SELECT '$caller_state_list' AS t, * FROM 'v.csv';\nCREATE VIEW w AS SELECT * FROM 'w.csv'";
+    var r = try Rules.parse(std.testing.allocator, pre, "exempt role=admin\nv rows sees(s) AND x in $caller_state_list\nw only role=hr\n", "r", &why);
+    defer r.deinit();
+    const Case = struct { []const u8, []const u8, []const u8, usize };
+    for ([_]Case{
+        .{ "SP,MG", "sales,hr", "('SP', 'MG')", 0 },
+        .{ "S'P,,$x,", "sales", "('S''P', '$' || 'x')", 1 },
+        .{ ",", "it", "(CAST(NULL AS STRING))", 1 },
+    }) |c| {
+        const who = attrs2(c[1], c[0]);
+        const got = try r.generate(a, .{ .attrs = &who }, &.{});
+        try std.testing.expect(std.mem.indexOf(u8, got.text, try std.fmt.allocPrint(a, "AS $s IN {s};", .{c[2]})) != null);
+        try std.testing.expect(std.mem.indexOf(u8, got.text, try std.fmt.allocPrint(a, "WHERE (sees(s) AND x in {s})", .{c[2]})) != null);
+        try std.testing.expect(std.mem.indexOf(u8, got.text, "SELECT '$caller_state_list' AS t") != null);
+        try std.testing.expectEqual(c[3], got.hidden.len);
+    }
+    const nobody = try r.generate(a, .{}, &.{});
+    try std.testing.expect(std.mem.indexOf(u8, nobody.text, "$s IN (CAST(NULL AS STRING));") != null);
+    try std.testing.expectEqualStrings("state", (try r.lacks(a, &.{}))[0]);
+    const both = attrs2("sales,admin", "SP");
+    try std.testing.expect(r.exempt(&both));
+}
+
 test "rules.blocks: an endpoint that reads what a ruled table reads is kept from callers not exempt" {
     var why = Refusal{};
     var r = try Rules.parse(std.testing.allocator, test_prelude, "exempt role=admin\npeople rows sees_state(uf)\nsalaries only role=hr\ncities only role=hr\n", "r", &why);
@@ -653,6 +759,9 @@ test "rules.parse: the refusals name the line and what is wrong" {
             return error.TestWrongRefusal;
         }
     }
+    var same = try Rules.parse(std.testing.allocator, "CREATE VIEW v AS SELECT * FROM 'a.csv'; CREATE VIEW w AS SELECT * FROM 'a.csv'; CREATE VIEW x AS SELECT * FROM v", "v rows a\nw rows a\nx rows a", "r", &why);
+    try std.testing.expectEqual(@as(usize, 1), same.sources.len);
+    same.deinit();
     try std.testing.expectError(error.Refused, Rules.parse(std.testing.allocator, "CREATE VIEW v AS SELECT 1 AS a;", "v rows a = 1", "r", &why));
     try std.testing.expect(std.mem.startsWith(u8, why.msg, "r: cannot tell what `v` reads"));
 }

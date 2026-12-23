@@ -208,10 +208,13 @@ pub const option_names = "budget, rate, timeout, scan, rows, sql, cost and attr.
 
 pub const attr_prefix = "attr.";
 
-pub const attr_help = "an attribute is attr.<name>=<value>: the name lower-case letters, digits and `_`, not starting with a digit, and not `name`, which is the caller's own; the value up to 256 bytes with no space or control character; at most 32 of them";
+/// What `$caller_<attribute>_list` ends in (rules.zig), so no attribute's name may.
+pub const list_suffix = "_list";
+
+pub const attr_help = "an attribute is attr.<name>=<value>: the name lower-case letters, digits and `_`, not starting with a digit, not ending in `_list`, and not `name`, which is the caller's own; the value up to 256 bytes with no space or control character; at most 32 of them";
 
 pub fn validAttr(t: Attr) bool {
-    if (std.mem.eql(u8, t.name, "name")) return false;
+    if (std.mem.eql(u8, t.name, "name") or std.mem.endsWith(u8, t.name, list_suffix)) return false;
     if (t.name.len == 0 or t.name.len > 64 or std.ascii.isDigit(t.name[0])) return false;
     for (t.name) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '_')) return false;
     if (t.value.len == 0 or t.value.len > 256 or !std.unicode.utf8ValidateSlice(t.value)) return false;
@@ -497,6 +500,6 @@ test "auth.parse: attributes make a profile, whatever their order" {
     try writeLine(&w, &callers[1]);
     try std.testing.expectEqualStrings("b cert * sql=yes attr.role=analyst attr.state=SP", w.buffered());
     try std.testing.expect(!std.mem.eql(u8, &profileOf(&.{ .{ .name = "a", .value = "1" }, .{ .name = "b", .value = "2" } }, null), &profileOf(&.{.{ .name = "a", .value = "1b=2" }}, null)));
-    const bad = [_][]const u8{ "attr.=x", "attr.Role=x", "attr.1a=x", "attr.a-b=x", "attr.role=", "attr.role=a\x07b", "attr.role=\xff", "attr.role=a attr.role=b" };
+    const bad = [_][]const u8{ "attr.=x", "attr.Role=x", "attr.1a=x", "attr.a-b=x", "attr.a_list=x", "attr.name=x", "attr.role=", "attr.role=a\x07b", "attr.role=\xff", "attr.role=a attr.role=b" };
     for (bad) |b| try std.testing.expectError(error.Refused, parse(a, try std.fmt.allocPrint(a, "z cert * {s}\n", .{b}), "keys.txt", &why));
 }
