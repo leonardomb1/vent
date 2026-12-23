@@ -12,7 +12,8 @@
 //! the prelude loads: one basalt refuses stops vent before it serves. The listing
 //! is `GET /v1/sql/tables`, and the description of the MCP `sql` tool.
 //!
-//! A changed prelude is served after a restart: the kernels hold it from their
+//! With a rules file each profile of callers has a prelude and kernels of its own
+//! (`Served`). A changed prelude is served after a restart: the kernels hold it from their
 //! start, and basalt confines a sandboxed kernel to the files it named then.
 
 const std = @import("std");
@@ -22,6 +23,9 @@ const kernel = @import("../kernel/kernel.zig");
 const protocol = @import("../kernel/protocol.zig");
 const pool = @import("pool.zig");
 const dialect = @import("dialect.zig");
+const auth = @import("auth.zig");
+const log = @import("log.zig");
+const rules_mod = @import("rules.zig");
 
 pub const Kind = enum { view, function, let };
 
@@ -118,9 +122,134 @@ fn refuse(why: *Refusal, comptime fmt: []const u8, args: anytype) error{Refused}
     return error.Refused;
 }
 
-/// Opens the sandboxed pool for the prelude at `path` in `pools` and learns its
-/// tables, asking a kernel for each view's columns within `timeout_ms`.
-pub fn open(gpa: std.mem.Allocator, pools: *pool.Pools, path: []const u8, timeout_ms: u64, why: *Refusal) !Sql {
+/// The SQL served: the prelude's tables, and with rules (rules.zig) what each
+/// profile sees of them, its own prelude and kernels, opened when a caller of the
+/// profile first asks.
+pub const Served = struct {
+    gpa: std.mem.Allocator,
+    pools: *pool.Pools,
+    timeout_ms: u64,
+    base: Sql,
+    rules: ?rules_mod.Rules = null,
+    /// The views' columns, in `base`'s arena.
+    columns: []const rules_mod.Columns = &.{},
+    /// The prelude's folder, where its kernels run, and the private one that holds
+    /// the preludes vent writes.
+    dir: []const u8 = "",
+    folder: []const u8 = "",
+    log: ?*log.Log = null,
+    mu: std.Thread.Mutex = .{},
+    profiles: std.AutoHashMapUnmanaged(auth.Profile, *Sql) = .empty,
+
+    /// The most profiles served at once: each keeps its prelude and kernels.
+    const max_profiles = 1024;
+
+    /// Opens the prelude at `path`; with `rules_path`, under its rules, the preludes
+    /// written for them kept in `folder`.
+    pub fn open(gpa: std.mem.Allocator, pools: *pool.Pools, path: []const u8, rules_path: ?[]const u8, folder: []const u8, timeout_ms: u64, lg: ?*log.Log, why: *Refusal) !Served {
+        const rp = rules_path orelse return .{ .gpa = gpa, .pools = pools, .timeout_ms = timeout_ms, .base = try openSql(gpa, pools, path, null, timeout_ms, why), .log = lg };
+        var ar = std.heap.ArenaAllocator.init(gpa);
+        defer ar.deinit();
+        const a = ar.allocator();
+        const prelude = std.fs.cwd().readFileAlloc(a, path, 4 << 20) catch |e| return refuse(why, "cannot read the SQL prelude `{s}`: {s}", .{ path, @errorName(e) });
+        const text = std.fs.cwd().readFileAlloc(a, rp, 4 << 20) catch |e| return refuse(why, "cannot read the SQL rules `{s}`: {s}", .{ rp, @errorName(e) });
+        var rw = rules_mod.Refusal{};
+        var rs = rules_mod.Rules.parse(gpa, prelude, text, rp, &rw) catch |e| return if (e == error.Refused) refuse(why, "{s}", .{rw.msg}) else e;
+        errdefer rs.deinit();
+        const file = try write(a, folder, "check", (try rs.generate(a, .{}, null)).text);
+        var base = openSql(gpa, pools, path, file, timeout_ms, why) catch |e| {
+            if (e != error.Refused) return e;
+            var said: Refusal = undefined;
+            said = why.*;
+            said.msg = said.buf[0..why.msg.len];
+            return refuse(why, "with the rules of `{s}`: {s}", .{ rp, said.msg[0..@min(said.msg.len, 900)] });
+        };
+        errdefer base.deinit();
+        const ba = base.arena.allocator();
+        const real = try std.fs.cwd().realpathAlloc(ba, path);
+        const columns = try ba.alloc(rules_mod.Columns, base.tables.len);
+        for (base.tables, columns) |t, *c| c.* = .{ .table = t.name, .names = try namesOf(ba, t.columns orelse "[]") };
+        if (lg) |l| {
+            const seen = try rs.open(a);
+            var ln = l.line(gpa, .info);
+            _ = ln.str("msg", "SQL rules loaded").str("rules", rp).int("ruled_tables", rs.ruled.len).int("open_tables", seen.tables.len).str("open", try std.mem.join(a, ",", seen.tables));
+            ln.done();
+            if (seen.beside.len > 0) {
+                var w = l.line(gpa, .warn);
+                _ = w.str("msg", "tables with no rule read what a ruled table reads: every caller sees them").str("tables", try std.mem.join(a, ",", seen.beside));
+                w.done();
+            }
+        }
+        return .{ .gpa = gpa, .pools = pools, .timeout_ms = timeout_ms, .base = base, .rules = rs, .columns = columns, .dir = std.fs.path.dirname(real) orelse ".", .folder = try ba.dupe(u8, folder), .log = lg };
+    }
+
+    pub fn deinit(self: *Served) void {
+        var it = self.profiles.valueIterator();
+        while (it.next()) |s| {
+            s.*.deinit();
+            self.gpa.destroy(s.*);
+        }
+        self.profiles.deinit(self.gpa);
+        if (self.rules) |*r| r.deinit();
+        self.base.deinit();
+    }
+
+    /// What the caller `who`, of profile `profile`, is served.
+    pub fn of(self: *Served, profile: auth.Profile, who: rules_mod.Who) !*Sql {
+        const rs = if (self.rules) |*r| r else return &self.base;
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.profiles.get(profile)) |s| return s;
+        if (self.profiles.count() >= max_profiles) return error.TooManyProfiles;
+        const s = try self.gpa.create(Sql);
+        errdefer self.gpa.destroy(s);
+        s.* = .{ .arena = .init(self.gpa), .pool = undefined, .hash = 0, .tables = &.{}, .listing = "", .describe = "", .functions = self.base.functions };
+        errdefer s.deinit();
+        const a = s.arena.allocator();
+        const got = try rs.generate(a, who, self.columns);
+        s.hash = std.hash.Wyhash.hash(0, got.text);
+        var tables: std.ArrayList(Table) = .empty;
+        next: for (self.base.tables) |t| {
+            for (got.hidden) |h| if (std.ascii.eqlIgnoreCase(h, t.name)) continue :next;
+            try tables.append(a, t);
+        }
+        s.tables = tables.items;
+        s.listing = try writeListing(a, s.tables);
+        s.describe = try writeDescribe(a, s.tables);
+        const file = try write(a, self.folder, &std.fmt.bytesToHex(profile, .lower), got.text);
+        s.pool = try self.pools.openSandbox(self.dir, file);
+        try self.profiles.put(self.gpa, profile, s);
+        const missing = try rs.lacks(a, who.attrs);
+        if (missing.len > 0 and !rs.exempt(who.attrs)) if (self.log) |l| {
+            var ln = l.line(self.gpa, .warn);
+            _ = ln.str("msg", "a caller lacks attributes the SQL rules read: they are NULL to it, which meets no condition").str("caller", who.name orelse "").str("attributes", try std.mem.join(a, ",", missing));
+            ln.done();
+        };
+        return s;
+    }
+
+    /// The column names in `json_columns`, a view's as `Table.columns` holds them.
+    fn namesOf(a: std.mem.Allocator, json_columns: []const u8) ![]const []const u8 {
+        const cols = try std.json.parseFromSliceLeaky([]const struct { column: []const u8 }, a, json_columns, .{ .ignore_unknown_fields = true });
+        const out = try a.alloc([]const u8, cols.len);
+        for (cols, out) |c, *o| o.* = c.column;
+        return out;
+    }
+
+    /// Writes `text` as `<folder>/sql-<name>.sql`, for vent's user alone.
+    fn write(a: std.mem.Allocator, folder: []const u8, name: []const u8, text: []const u8) ![]const u8 {
+        const path = try std.fmt.allocPrint(a, "{s}/sql-{s}.sql", .{ folder, name });
+        const f = try std.fs.cwd().createFile(path, .{ .mode = 0o600 });
+        defer f.close();
+        try f.writeAll(text);
+        return std.fs.cwd().realpathAlloc(a, path);
+    }
+};
+
+/// Opens the sandboxed pool for the prelude at `path` in `pools`, its kernels given
+/// the file `written` in its place when there is one, and learns its tables, asking a
+/// kernel for each view's columns within `timeout_ms`.
+fn openSql(gpa: std.mem.Allocator, pools: *pool.Pools, path: []const u8, written: ?[]const u8, timeout_ms: u64, why: *Refusal) !Sql {
     var s = Sql{ .arena = .init(gpa), .pool = undefined, .hash = 0, .tables = &.{}, .listing = "", .describe = "", .functions = &.{} };
     errdefer s.deinit();
     const a = s.arena.allocator();
@@ -129,7 +258,7 @@ pub fn open(gpa: std.mem.Allocator, pools: *pool.Pools, path: []const u8, timeou
     s.hash = std.hash.Wyhash.hash(0, text);
     s.tables = try tablesOf(a, text);
     if (s.tables.len == 0) return refuse(why, "the SQL prelude `{s}` declares no table: give it CREATE VIEW <name> AS SELECT ...", .{path});
-    s.pool = try pools.openSandbox(std.fs.path.dirname(real) orelse ".", real);
+    s.pool = try pools.openSandbox(std.fs.path.dirname(real) orelse ".", written orelse real);
     const k = pools.acquire(s.pool, clock.ms() + @as(i64, @intCast(timeout_ms))) catch |e| return refuse(why, "cannot start a sandboxed kernel: {s}", .{@errorName(e)});
     var healthy = true;
     defer pools.release(s.pool, k, healthy);

@@ -170,6 +170,8 @@ fn mcpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer)
         .{ opts.metrics_listen != null, "--metrics-listen" },
         .{ opts.otlp_endpoint != null, "--otlp-endpoint" },
         .{ opts.public, "--public" },
+        .{ opts.sql_prelude != null, "--sql-prelude" },
+        .{ opts.sql_rules != null, "--sql-rules" },
         .{ !std.mem.eql(u8, opts.listen, (args_mod.Http{}).listen), "--listen" },
     };
     for (network) |n| if (n[0]) {
@@ -556,10 +558,14 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
     }
     var keys_stamp = if (opts.keys) |path| stampOf(path) else null;
 
-    var sql_served: ?sql.Sql = null;
+    if (opts.sql_rules != null and opts.sql_prelude == null) {
+        try err.writeAll("error: --sql-rules rules the tables of --sql-prelude: give it too\n");
+        return 2;
+    }
+    var sql_served: ?sql.Served = null;
     if (opts.sql_prelude) |path| {
         var why = sql.Refusal{};
-        sql_served = sql.open(gpa, &pools, path, opts.timeout_ms, &why) catch |e| {
+        sql_served = sql.Served.open(gpa, &pools, path, opts.sql_rules, body_dir, opts.timeout_ms, &lg, &why) catch |e| {
             if (e == error.Refused) try err.print("error: {s}\n", .{why.msg}) else try err.print("error: cannot open the SQL prelude: {s}\n", .{@errorName(e)});
             return 1;
         };
@@ -664,7 +670,8 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
     if (opts.max_connections == null and max_conns < default_max_connections) _ = started.str("note", "max_connections lowered to fit the open-file limit");
     if (opts.metrics_listen) |m| _ = started.str("metrics", m);
     if (opts.admin_listen) |m| _ = started.str("admin", m).flag("admin_token", admin_token != null);
-    if (sql_served) |s| _ = started.str("sql_prelude", opts.sql_prelude.?).int("sql_tables", s.tables.len);
+    if (sql_served) |s| _ = started.str("sql_prelude", opts.sql_prelude.?).int("sql_tables", s.base.tables.len);
+    if (opts.sql_rules) |r| _ = started.str("sql_rules", r);
     if (opts.usage_dir) |d| _ = started.str("usage_dir", d).str("instance", inst);
     if (opts.otlp_endpoint) |u| _ = started.str("otlp_endpoint", u).str("service_instance_id", &instance_hex);
     if (opts.log_file) |f| _ = started.str("log_file", f);

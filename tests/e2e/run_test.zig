@@ -40,6 +40,8 @@ const Opts = struct {
     ledger: ?*vent.ledger.Ledger = null,
     /// A prelude to serve /v1/sql with; none serves no SQL.
     sql_prelude: ?[]const u8 = null,
+    /// The rules on its tables; they need `body_dir`.
+    sql_rules: ?[]const u8 = null,
     mcp_tools: vent.agent.Tools = .few,
 };
 
@@ -56,7 +58,7 @@ const Harness = struct {
     port: u16,
     ident: ?vent.tls_identity.Identity = null,
     tls_cfg: vent.tls_server.Config = undefined,
-    sql: ?vent.sql.Sql = null,
+    sql: ?vent.sql.Served = null,
 
     fn start(gpa: std.mem.Allocator, opts: Opts) !*Harness {
         const h = try gpa.create(Harness);
@@ -105,7 +107,7 @@ const Harness = struct {
         h.sql = null;
         if (opts.sql_prelude) |pre| {
             var why = vent.sql.Refusal{};
-            h.sql = vent.sql.open(gpa, &h.pools, pre, 20_000, &why) catch |e| {
+            h.sql = vent.sql.Served.open(gpa, &h.pools, pre, opts.sql_rules, opts.body_dir, 20_000, &h.log, &why) catch |e| {
                 std.debug.print("sql prelude refused: {s}\n", .{why.msg});
                 return e;
             };
@@ -2131,4 +2133,154 @@ test "e2e: an answer cached for one profile is never another's, and a caller wit
         try std.testing.expectEqual(w.cost, std.mem.indexOf(u8, r.body, "\"cost\":") != null);
         try std.testing.expect(w.cost or std.mem.indexOf(u8, r.body, "row_groups") == null);
     };
+}
+
+fn sqlAs(h: *Harness, a: std.mem.Allocator, key: ?[]const u8, text: []const u8) !Reply {
+    const body = try std.fmt.allocPrint(a, "{f}", .{std.json.fmt(.{ .sql = text }, .{})});
+    return h.call(a, "POST", "/v1/sql", if (key) |k| try std.fmt.allocPrint(a, "Authorization: Bearer {s}\r\nContent-Type: application/json\r\n", .{k}) else "Content-Type: application/json\r\n", body);
+}
+
+test "e2e: SQL rules: each profile its rows, masks and tables, and no way round them" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makePath("q/_lib");
+    try tmp.dir.makeDir("made");
+    try tmp.dir.writeFile(.{ .sub_path = "people.csv", .data = "id,state,cpf,pay,phone\n1,SP,11122233344,100,911\n2,RJ,55566677788,secret,922\n3,SP,99900011122,300,933\n4,MG,12312312312,secret,944\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "pay.csv", .data = "year,total\n2025,10\n2026,20\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "open.csv", .data = "n\n7\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "prelude.sql", .data = 
+        \\CREATE FUNCTION sees_state(s) AS $s = $caller_state;
+        \\CREATE FUNCTION hide(v) AS '***' || right($v, 2);
+        \\-- Everyone.
+        \\CREATE VIEW people AS SELECT id, state, CAST(cpf AS STRING) AS cpf, CAST(pay AS STRING) AS pay, CAST(phone AS STRING) AS phone FROM 'people.csv'; -- all; of them
+        \\CREATE VIEW by_state AS SELECT state, count(*) AS n FROM people GROUP BY state;
+        \\-- Pay.
+        \\CREATE VIEW payroll AS SELECT * FROM 'pay.csv';
+        \\CREATE VIEW last_pay AS SELECT max(total) AS total FROM payroll;
+        \\CREATE VIEW mine AS SELECT $caller_name AS who FROM RANGE(1);
+        \\CREATE VIEW anyone AS SELECT * FROM 'open.csv';
+        \\
+    });
+    try tmp.dir.writeFile(.{ .sub_path = "rules", .data = "exempt role=admin\npeople rows sees_state(state)\npeople mask cpf = hide(cpf)\npeople mask phone = 'hidden'\npayroll only role=hr,finance\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "q/raw.sql", .data = "SELECT id FROM '../people.csv' ORDER BY id;\n" });
+    try tmp.dir.writeFile(.{ .sub_path = "q/fine.sql", .data = "SELECT n FROM '../open.csv';\n" });
+    const Who = struct { name: []const u8, options: []const u8, key: [vent.auth.key_len]u8 = undefined };
+    var who = [_]Who{
+        .{ .name = "ana", .options = "attr.role=analyst attr.state=SP" },
+        .{ .name = "rui", .options = "attr.role=hr attr.state=RJ" },
+        .{ .name = "root", .options = "attr.role=admin" },
+        .{ .name = "none", .options = "" },
+    };
+    var text: std.ArrayList(u8) = .empty;
+    for (&who) |*w| {
+        w.key = vent.auth.newKey();
+        try text.appendSlice(a, try std.fmt.allocPrint(a, "{s} {s} * sql=yes {s}\n", .{ w.name, vent.auth.hashHex(&w.key), w.options }));
+    }
+    var why = vent.auth.Refusal{};
+    var keys = vent.auth.Keys{ .arena = .init(std.testing.allocator), .callers = &.{} };
+    defer keys.deinit();
+    keys.callers = try vent.auth.parse(keys.arena.allocator(), text.items, "keys.txt", &why);
+    const h = try Harness.start(std.testing.allocator, .{
+        .keys = &keys,
+        .root = try tmp.dir.realpathAlloc(a, "q"),
+        .cache_ttl_ms = 60_000,
+        .body_dir = try tmp.dir.realpathAlloc(a, "made"),
+        .sql_prelude = try tmp.dir.realpathAlloc(a, "prelude.sql"),
+        .sql_rules = try tmp.dir.realpathAlloc(a, "rules"),
+    });
+    defer h.stop();
+    const ana = &who[0].key;
+    const rui = &who[1].key;
+    const root = &who[2].key;
+    const none = &who[3].key;
+    const Case = struct { key: []const u8, sql: []const u8, rows: []const u8 };
+    const all = "SELECT id, cpf FROM people ORDER BY id";
+    for ([_]Case{
+        .{ .key = ana, .sql = all, .rows = "{\"id\":1,\"cpf\":\"***44\"},{\"id\":3,\"cpf\":\"***22\"}" },
+        .{ .key = rui, .sql = all, .rows = "{\"id\":2,\"cpf\":\"***88\"}" },
+        .{ .key = root, .sql = "SELECT id, cpf FROM people WHERE id = 2", .rows = "{\"id\":2,\"cpf\":\"55566677788\"}" },
+        .{ .key = ana, .sql = "SELECT phone FROM people WHERE id = 1", .rows = "{\"phone\":\"hidden\"}" },
+        .{ .key = ana, .sql = "SELECT count(*) AS n FROM people WHERE phone = '911'", .rows = "{\"n\":0}" },
+        .{ .key = ana, .sql = "SELECT * FROM people WHERE id = 1", .rows = "{\"id\":1,\"state\":\"SP\",\"cpf\":\"***44\",\"pay\":\"100\",\"phone\":\"hidden\"}" },
+        .{ .key = root, .sql = "SELECT phone FROM people WHERE id = 1", .rows = "{\"phone\":\"911\"}" },
+        .{ .key = none, .sql = "SELECT count(*) AS n FROM people", .rows = "{\"n\":0}" },
+        .{ .key = ana, .sql = "SELECT state, n FROM by_state", .rows = "{\"state\":\"SP\",\"n\":2}" },
+        .{ .key = ana, .sql = "SELECT count(*) AS n FROM people WHERE cpf = '11122233344'", .rows = "{\"n\":0}" },
+        .{ .key = ana, .sql = "SELECT count(*) AS n FROM people WHERE cpf = '***44'", .rows = "{\"n\":1}" },
+        .{ .key = ana, .sql = "SELECT count(*) AS n FROM people WHERE state = 'RJ' OR true", .rows = "{\"n\":2}" },
+        .{ .key = ana, .sql = "SELECT sum(CAST(pay AS INT)) AS n FROM people", .rows = "{\"n\":400}" },
+        .{ .key = ana, .sql = "SELECT count(*) AS n FROM people WHERE CAST(pay AS INT) > 0", .rows = "{\"n\":2}" },
+        .{ .key = ana, .sql = "SELECT max(a.id) AS n FROM people a JOIN people b ON CAST(a.pay AS INT) = CAST(b.pay AS INT)", .rows = "{\"n\":3}" },
+        .{ .key = ana, .sql = "SELECT CAST(pay AS INT) AS n FROM people ORDER BY n DESC LIMIT 1", .rows = "{\"n\":300}" },
+        .{ .key = rui, .sql = "SELECT total FROM last_pay", .rows = "{\"total\":20}" },
+        .{ .key = ana, .sql = "SELECT who FROM mine", .rows = "{\"who\":\"ana\"}" },
+        .{ .key = none, .sql = "SELECT n FROM anyone", .rows = "{\"n\":7}" },
+    }) |c| {
+        const r = try sqlAs(h, a, c.key, c.sql);
+        if (r.status != 200) std.debug.print("{s}: {s}\n", .{ c.sql, r.body });
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expectEqualStrings(c.rows, try r.rows());
+    }
+    for ([_][]const u8{
+        "SELECT * FROM payroll",
+        "SELECT * FROM last_pay",
+        "SELECT * FROM 'people.csv'",
+        "SELECT * FROM 'pay.csv'",
+        "LET caller_state = 'RJ'; SELECT * FROM people",
+        "CREATE OR REPLACE FUNCTION sees_state(s) AS true; SELECT * FROM people",
+        "CREATE OR REPLACE VIEW people AS SELECT * FROM 'people.csv'; SELECT * FROM people",
+    }) |q| {
+        const r = try sqlAs(h, a, ana, q);
+        try std.testing.expectEqual(@as(u16, 400), r.status);
+        for ([_][]const u8{ "secret", "RJ,", "55566677788" }) |leak| try std.testing.expect(std.mem.indexOf(u8, r.body, leak) == null);
+    }
+    const gone = try sqlAs(h, a, ana, "SELECT * FROM payroll");
+    const never = try sqlAs(h, a, ana, "SELECT * FROM paynull");
+    const cut = std.mem.indexOf(u8, gone.body, "trace_id").?;
+    try std.testing.expectEqualStrings(try std.mem.replaceOwned(u8, a, never.body[0..cut], "paynull", "payroll"), gone.body[0..cut]);
+    const forged = try h.call(a, "POST", "/v1/sql", try std.fmt.allocPrint(a, "Authorization: Bearer {s}\r\nContent-Type: application/json\r\n", .{ana}), "{\"sql\":\"SELECT count(*) AS n FROM people\",\"params\":{\"caller_state\":\"RJ\",\"caller_role\":\"admin\"}}");
+    try std.testing.expectEqual(@as(u16, 400), forged.status);
+
+    const listed = try withAuth(h, a, "/v1/sql/tables", ana);
+    try std.testing.expect(std.mem.indexOf(u8, listed.body, "\"people\"") != null and std.mem.indexOf(u8, listed.body, "Everyone.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, listed.body, "pay.") == null and std.mem.indexOf(u8, listed.body, "payroll") == null and std.mem.indexOf(u8, listed.body, "last_pay") == null);
+    try std.testing.expect(std.mem.indexOf(u8, (try withAuth(h, a, "/v1/sql/tables", rui)).body, "payroll") != null);
+    const find = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"find\",\"arguments\":{\"query\":\"pay payroll people raw fine\"}}}";
+    const found = try mcpPost(h, a, ana, find);
+    try std.testing.expect(std.mem.indexOf(u8, found.body, "payroll") == null and std.mem.indexOf(u8, found.body, "raw") == null);
+    try std.testing.expect(std.mem.indexOf(u8, (try mcpPost(h, a, rui, find)).body, "payroll") != null);
+
+    try std.testing.expectEqual(@as(u16, 403), (try withAuth(h, a, "/v1/q/raw", ana)).status);
+    try std.testing.expectEqual(@as(u16, 403), (try withAuth(h, a, "/v1/q/raw", none)).status);
+    try std.testing.expectEqual(@as(u16, 200), (try withAuth(h, a, "/v1/q/raw", root)).status);
+    try std.testing.expectEqual(@as(u16, 200), (try withAuth(h, a, "/v1/q/fine", ana)).status);
+    const eps = try withAuth(h, a, "/v1/q", ana);
+    try std.testing.expect(std.mem.indexOf(u8, eps.body, "\"raw\"") == null and std.mem.indexOf(u8, eps.body, "\"fine\"") != null);
+    const call_raw = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"run\",\"arguments\":{\"endpoint\":\"raw\"}}}";
+    try std.testing.expect(std.mem.indexOf(u8, (try mcpPost(h, a, ana, call_raw)).body, "\"isError\":true") != null);
+}
+
+test "e2e: SQL rules hold for callers without keys, and rules basalt refuses stop the start" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.makeDir("made");
+    const made = try tmp.dir.realpathAlloc(a, "made");
+    const pre = try sqlPrelude(a, tmp.dir);
+    try tmp.dir.writeFile(.{ .sub_path = "rules", .data = "lineitem rows l_shipmode = $caller_mode\n" });
+    const h = try Harness.start(std.testing.allocator, .{ .sql_prelude = pre, .sql_rules = try tmp.dir.realpathAlloc(a, "rules"), .body_dir = made });
+    defer h.stop();
+    try std.testing.expectEqualStrings("{\"n\":0}", try (try sqlAs(h, a, null, "SELECT count(*) AS n FROM lineitem")).rows());
+    try std.testing.expectEqual(@as(u16, 403), (try h.get(a, "/v1/q/finance/revenue?desde=1995-01-01")).status);
+    for ([_][]const u8{ "lineitem mask nope = 1\n", "lineitem rows nope = 1\n", "lineitem rows no_such_function(l_shipmode)\n" }) |bad| {
+        try tmp.dir.writeFile(.{ .sub_path = "bad", .data = bad });
+        var why = vent.sql.Refusal{};
+        try std.testing.expectError(error.Refused, vent.sql.Served.open(std.testing.allocator, &h.pools, pre, try tmp.dir.realpathAlloc(a, "bad"), made, 20_000, null, &why));
+        try std.testing.expect(std.mem.indexOf(u8, why.msg, "with the rules of") != null);
+    }
 }

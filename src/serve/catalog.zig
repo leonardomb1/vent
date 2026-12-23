@@ -49,6 +49,9 @@ pub const Endpoint = struct {
     dir: []const u8,
     /// The file's text, already a JSON string for `run` requests.
     script_json: []const u8,
+    /// The file's text, and every module's joined, for rules.zig to look into.
+    text: []const u8 = "",
+    modules: []const u8 = "",
     params: []const Param,
     /// Its text and every module's, hashed: equal across loads while neither changed.
     hash: u64 = 0,
@@ -256,6 +259,8 @@ pub const File = struct {
     dir: []const u8,
     text: []const u8,
     hash: u64,
+    /// Every module's text, joined.
+    modules: []const u8 = "",
 
     /// The path without `.sql`: the endpoint's or feed's name.
     pub fn name(self: File) []const u8 {
@@ -295,10 +300,14 @@ pub fn scan(a: std.mem.Allocator, gpa: std.mem.Allocator, root_abs: []const u8, 
     std.mem.sort([]const u8, rels.items, {}, lessStr);
     std.mem.sort([]const u8, modules.items, {}, lessStr);
     var mh = std.hash.Wyhash.init(0);
+    var joined: std.ArrayList(u8) = .empty;
     for (modules.items) |rel| {
         mh.update(rel);
         mh.update("\x00");
-        mh.update(root.readFileAlloc(a, rel, max_file) catch "\x00unreadable");
+        const text = root.readFileAlloc(a, rel, max_file) catch "\x00unreadable";
+        mh.update(text);
+        try joined.appendSlice(a, text);
+        try joined.append(a, '\n');
         mh.update("\x00");
     }
     const modules_hash = mh.final();
@@ -309,7 +318,7 @@ pub fn scan(a: std.mem.Allocator, gpa: std.mem.Allocator, root_abs: []const u8, 
             continue;
         };
         const path = try std.fs.path.join(a, &.{ root_abs, rel });
-        try files.append(a, .{ .rel = rel, .path = path, .dir = std.fs.path.dirname(path) orelse root_abs, .text = text, .hash = std.hash.Wyhash.hash(modules_hash, text) });
+        try files.append(a, .{ .rel = rel, .path = path, .dir = std.fs.path.dirname(path) orelse root_abs, .text = text, .hash = std.hash.Wyhash.hash(modules_hash, text), .modules = joined.items });
     }
     return files.items;
 }
@@ -432,6 +441,8 @@ fn probeFile(a: std.mem.Allocator, probe: *kernel.Kernel, f: File, problems: *st
         .script_json = try json.allocString(a, text),
         .params = params.items,
         .hash = f.hash,
+        .text = f.text,
+        .modules = f.modules,
         .route = rt,
         .template = template,
         .doc = try leadingComment(a, text),

@@ -64,15 +64,20 @@ pub const Profile = [32]u8;
 
 pub const no_profile: Profile = @splat(0);
 
-/// The profile of `attrs`, which are sorted by name.
-pub fn profileOf(attrs: []const Attr) Profile {
-    if (attrs.len == 0) return no_profile;
+/// The profile of `attrs`, which are sorted by name, and of the caller's `name` when
+/// what it is answered depends on it.
+pub fn profileOf(attrs: []const Attr, name: ?[]const u8) Profile {
+    if (attrs.len == 0 and name == null) return no_profile;
     var h = std.crypto.hash.sha2.Sha256.init(.{});
     for (attrs) |t| {
         h.update(t.name);
         h.update("=");
         h.update(t.value);
         h.update("\x00");
+    }
+    if (name) |n| {
+        h.update("name=");
+        h.update(n);
     }
     return h.finalResult();
 }
@@ -203,9 +208,10 @@ pub const option_names = "budget, rate, timeout, scan, rows, sql, cost and attr.
 
 pub const attr_prefix = "attr.";
 
-pub const attr_help = "an attribute is attr.<name>=<value>: the name lower-case letters, digits and `_`, not starting with a digit; the value up to 256 bytes with no space or control character; at most 32 of them";
+pub const attr_help = "an attribute is attr.<name>=<value>: the name lower-case letters, digits and `_`, not starting with a digit, and not `name`, which is the caller's own; the value up to 256 bytes with no space or control character; at most 32 of them";
 
-fn validAttr(t: Attr) bool {
+pub fn validAttr(t: Attr) bool {
+    if (std.mem.eql(u8, t.name, "name")) return false;
     if (t.name.len == 0 or t.name.len > 64 or std.ascii.isDigit(t.name[0])) return false;
     for (t.name) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '_')) return false;
     if (t.value.len == 0 or t.value.len > 256 or !std.unicode.utf8ValidateSlice(t.value)) return false;
@@ -479,7 +485,7 @@ test "auth.parse: attributes make a profile, whatever their order" {
     const callers = try parse(a, "a cert * attr.role=analyst attr.state=SP\nb cert * attr.state=SP sql=yes attr.role=analyst\nc cert * attr.role=analyst attr.state=RJ\nd cert *\ne cert * attr.city=São_Paulo cost=yes\nf cert * cost=no\n", "keys.txt", &why);
     const p = struct {
         fn of(c: Caller) Profile {
-            return profileOf(c.attrs);
+            return profileOf(c.attrs, null);
         }
     }.of;
     try std.testing.expectEqual(p(callers[0]), p(callers[1]));
@@ -490,7 +496,7 @@ test "auth.parse: attributes make a profile, whatever their order" {
     var w = std.Io.Writer.fixed(&buf);
     try writeLine(&w, &callers[1]);
     try std.testing.expectEqualStrings("b cert * sql=yes attr.role=analyst attr.state=SP", w.buffered());
-    try std.testing.expect(!std.mem.eql(u8, &profileOf(&.{ .{ .name = "a", .value = "1" }, .{ .name = "b", .value = "2" } }), &profileOf(&.{.{ .name = "a", .value = "1b=2" }})));
+    try std.testing.expect(!std.mem.eql(u8, &profileOf(&.{ .{ .name = "a", .value = "1" }, .{ .name = "b", .value = "2" } }, null), &profileOf(&.{.{ .name = "a", .value = "1b=2" }}, null)));
     const bad = [_][]const u8{ "attr.=x", "attr.Role=x", "attr.1a=x", "attr.a-b=x", "attr.role=", "attr.role=a\x07b", "attr.role=\xff", "attr.role=a attr.role=b" };
     for (bad) |b| try std.testing.expectError(error.Refused, parse(a, try std.fmt.allocPrint(a, "z cert * {s}\n", .{b}), "keys.txt", &why));
 }

@@ -90,6 +90,7 @@ const auth = @import("auth.zig");
 const ledger = @import("ledger.zig");
 const metrics = @import("metrics.zig");
 const sql_mod = @import("sql.zig");
+const rules = @import("rules.zig");
 const proto = @import("../otel/proto.zig");
 const otlp = @import("../otel/otlp.zig");
 const exporter = @import("../otel/exporter.zig");
@@ -129,6 +130,7 @@ pub const Access = struct {
     limits: auth.Limits = .{},
     /// The caller's attributes, as the response cache tells profiles apart.
     profile: auth.Profile = auth.no_profile,
+    attrs: []const auth.Attr = &.{},
     /// Whether the answer says what its run cost.
     told_cost: bool = true,
     /// The counters the request is counted under when it names no catalog endpoint.
@@ -180,7 +182,7 @@ pub const App = struct {
     /// What each caller used, and whether it may go on; null counts nothing.
     ledger: ?*ledger.Ledger = null,
     /// `/v1/sql`'s sandboxed kernels and tables; null serves no SQL.
-    sql: ?*sql_mod.Sql = null,
+    sql: ?*sql_mod.Served = null,
     /// Whether a request with no caller may send SQL: vent without keys, on loopback.
     sql_open: bool = false,
     /// The tools the MCP server offers.
@@ -361,7 +363,12 @@ pub const App = struct {
     /// it must not hold up a reload, and with it every other request.
     fn admit(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, acc: *Access, endpoint: ?[]const u8, list: ?*std.Io.Writer) !bool {
         if (!self.auth) {
-            if (list) |w| try acc.gen.cat.writeList(w, null, self);
+            const sees = Sees{ .cat = &acc.gen.cat, .rules = self.ruled() };
+            if (list) |w| try acc.gen.cat.writeList(w, Sees.lets, &sees);
+            if (acc.index) |i| if (!Sees.lets(&sees, acc.gen.cat.endpoints[i].name)) {
+                self.fail(a, ex, id, 403, "forbidden", try std.fmt.allocPrint(a, "`{s}` is not served to callers without a key", .{acc.gen.cat.endpoints[i].name}));
+                return false;
+            };
             return true;
         }
         const d = try self.judge(a, ex, head, acc, endpoint, list) orelse return true;
@@ -399,24 +406,60 @@ pub const App = struct {
         acc.who = try a.dupe(u8, caller.name);
         acc.how = @tagName(caller.kind);
         acc.limits = caller.limits;
-        acc.profile = auth.profileOf(caller.attrs);
+        acc.attrs = try copyAttrs(a, caller.attrs);
+        acc.profile = auth.profileOf(caller.attrs, if (self.ruled()) |r| (if (r.readsName()) caller.name else null) else null);
         acc.told_cost = caller.toldCost();
         const named = if (acc.index) |i| acc.gen.cat.endpoints[i].name else endpoint;
-        if (named) |e| if (!caller.allows(e))
+        const kept = if (self.ruled()) |r| (if (acc.index) |i| r.blocks(caller.attrs, &acc.gen.cat.endpoints[i]) else false) else false;
+        if (named) |e| if (!caller.allows(e) or kept)
             return .{ .status = 403, .msg = try std.fmt.allocPrint(a, "`{s}` may not call `{s}`", .{ caller.name, e[0..@min(e.len, 128)] }) };
-        if (list) |w| try acc.gen.cat.writeList(w, allowedBy, caller);
+        const sees = Sees{ .cat = &acc.gen.cat, .rules = self.ruled(), .attrs = caller.attrs, .grants = caller.grants };
+        if (list) |w| try acc.gen.cat.writeList(w, Sees.lets, &sees);
         if (grants) |g| {
-            const copy = try a.alloc([]const u8, caller.grants.len);
-            for (caller.grants, copy) |x, *y| y.* = try a.dupe(u8, x);
-            g.* = copy;
+            g.* = try sees.named(a) orelse blk: {
+                const copy = try a.alloc([]const u8, caller.grants.len);
+                for (caller.grants, copy) |x, *y| y.* = try a.dupe(u8, x);
+                break :blk copy;
+            };
         }
         return null;
     }
 
-    fn allowedBy(ctx: *const anyopaque, name: []const u8) bool {
-        const caller: *const auth.Caller = @ptrCast(@alignCast(ctx));
-        return caller.allows(name);
+    fn copyAttrs(a: std.mem.Allocator, attrs: []const auth.Attr) ![]const auth.Attr {
+        const out = try a.alloc(auth.Attr, attrs.len);
+        for (attrs, out) |t, *o| o.* = .{ .name = try a.dupe(u8, t.name), .value = try a.dupe(u8, t.value) };
+        return out;
     }
+
+    /// The rules on what callers may see, when there are any.
+    fn ruled(self: *const App) ?*const rules.Rules {
+        const s = self.sql orelse return null;
+        return if (s.rules) |*r| r else null;
+    }
+
+    /// The endpoints a caller may call: those its grants cover (null covers every
+    /// one) that no rule keeps from it.
+    const Sees = struct {
+        cat: *const catalog.Catalog,
+        rules: ?*const rules.Rules,
+        attrs: []const auth.Attr = &.{},
+        grants: ?[]const []const u8 = null,
+
+        fn lets(ctx: *const anyopaque, name: []const u8) bool {
+            const self: *const Sees = @ptrCast(@alignCast(ctx));
+            if (!auth.granted(self.grants, name)) return false;
+            const r = self.rules orelse return true;
+            return !r.blocks(self.attrs, &self.cat.endpoints[self.cat.find(name) orelse return false]);
+        }
+
+        /// Their names, as grants; null without rules, when the caller's own say it.
+        fn named(self: *const Sees, a: std.mem.Allocator) !?[]const []const u8 {
+            if (self.rules == null) return null;
+            var out: std.ArrayList([]const u8) = .empty;
+            for (self.cat.endpoints) |*ep| if (lets(self, ep.name)) try out.append(a, ep.name);
+            return out.items;
+        }
+    };
 
     /// Serves `keys` from the next request on; returns the keys it replaces,
     /// which no request holds any more.
@@ -775,8 +818,13 @@ pub const App = struct {
     /// The SQL served, when the request's caller may send it.
     fn sqlFor(self: *const App, acc: *const Access) ?*sql_mod.Sql {
         const s = self.sql orelse return null;
-        if (self.auth) return if (acc.limits.sql) s else null;
-        return if (self.sql_open) s else null;
+        if (!(if (self.auth) acc.limits.sql else self.sql_open)) return null;
+        return s.of(acc.profile, .{ .name = if (acc.who.len > 0) acc.who else null, .attrs = acc.attrs }) catch |e| {
+            var l = self.log.line(self.gpa, .@"error");
+            _ = l.str("msg", "cannot serve a caller's SQL tables").str("caller", acc.who).str("error", @errorName(e));
+            l.done();
+            return null;
+        };
     }
 
     /// The formats `/v1/sql` answers in, JSON first.
@@ -785,7 +833,7 @@ pub const App = struct {
     /// `/v1/sql` and `/v1/sql/tables`: the caller proves who it is as for an
     /// endpoint, and needs `sql=yes` on its keys line.
     fn sqlHttp(self: *App, a: std.mem.Allocator, ex: *server.Exchange, head: *const request.Head, id: *const trace.Id, acc: *Access, tables: bool) !void {
-        const s = self.sql orelse return self.fail(a, ex, id, 404, "not_found", "this server serves no SQL; it was started without --sql-prelude");
+        if (self.sql == null) return self.fail(a, ex, id, 404, "not_found", "this server serves no SQL; it was started without --sql-prelude");
         acc.endpoint = "sql";
         acc.stats = self.sql_stats;
         if (self.auth) {
@@ -797,6 +845,7 @@ pub const App = struct {
         } else if (!self.sql_open) return self.fail(a, ex, id, 403, "forbidden", "SQL is served to callers with keys (--keys), or on loopback without them");
         if (tables) {
             if (!onlyGet(self, a, ex, head, id)) return;
+            const s = self.sqlFor(acc) orelse return self.fail(a, ex, id, 503, "unavailable", "the SQL tables cannot be served now; retry shortly");
             return ex.respond(200, json_type, &.{}, s.listing);
         }
         const asked = switch (try sqlRequest(a, head, ex.body)) {
@@ -821,7 +870,7 @@ pub const App = struct {
     }
 
     fn executeSqlRun(self: *App, a: std.mem.Allocator, text: []const u8, params_json: []const u8, fmt: routing.Format, watch: ?std.posix.fd_t, id: *const trace.Id, acc: *Access) !Result {
-        const s = self.sql.?;
+        const s = self.sqlFor(acc) orelse return unavailable();
         const t0 = clock.ms();
         var sj = std.Io.Writer.Allocating.init(a);
         try json.string(&sj.writer, text);
@@ -941,7 +990,7 @@ pub const App = struct {
                 return self.failWith(a, ex, id, d.status, if (d.status == 401) "unauthorized" else "forbidden", d.msg, if (d.status == 401) &challenge else &.{});
             }
             grants = g;
-        }
+        } else grants = try (Sees{ .cat = &acc.gen.cat, .rules = self.ruled() }).named(a);
         const reply = try self.mcpMessage(a, ex.body, grants, id, acc);
         if (reply) |r| return ex.respond(200, json_type, &.{}, r);
         ex.respond(202, json_type, &.{}, "");

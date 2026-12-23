@@ -40,6 +40,7 @@ pub const keyfile = @import("serve/keyfile.zig");
 pub const ledger = @import("serve/ledger.zig");
 pub const admin = @import("serve/admin.zig");
 pub const sql = @import("serve/sql.zig");
+pub const rules = @import("serve/rules.zig");
 pub const dialect = @import("serve/dialect.zig");
 pub const metrics = @import("serve/metrics.zig");
 pub const cdc_settings = @import("cdc/settings.zig");
