@@ -18,7 +18,7 @@ post-quantum key exchange first.
 Each [release](https://github.com/leonardomb1/vent/releases) has static Linux
 binaries with their sha256: `vent-x86_64-linux` (AVX2), `-baseline` (any x86-64),
 `-avx512`, and `vent-aarch64-linux`. vent runs `basalt` from the PATH, or from
-`--basalt PATH`; it is tested with basalt v0.19.6.
+`--basalt PATH`; it is tested with basalt v0.19.7.
 
 ## Quick start
 
