@@ -21,6 +21,14 @@
 //!     scan=<size>         bytes one run may read from files, stores and URLs
 //!     rows=<n>            rows one answer may hold, below --max-rows
 //!     sql=yes             it may send its own SQL to /v1/sql
+//!     cost=<yes|no>       whether its answers say what their run cost; when not
+//!                         given, a caller with attributes is not told
+//!
+//! `attr.<name>=<value>` options say who the caller is, for rules on what it may
+//! see: `attr.role=analyst attr.state=SP`. Callers with the same attributes are of
+//! one profile, and an answer cached for one profile is never another's. What a run
+//! read can tell of rows its caller may not see, a value that is there costing more
+//! to look for than one that is not, hence `cost`.
 //!
 //! A key is checked against every key line in constant time, so the time an
 //! answer takes says nothing about which keys exist.
@@ -41,7 +49,33 @@ pub const Limits = struct {
     scan: ?u64 = null,
     rows: ?u64 = null,
     sql: bool = false,
+    /// Whether answers tell what they cost; null tells a caller with no attributes.
+    cost: ?bool = null,
 };
+
+/// One thing known of a caller: `role` is `analyst`.
+pub const Attr = struct { name: []const u8, value: []const u8 };
+
+/// The attributes a caller may have.
+pub const max_attrs = 32;
+
+/// What stands for a set of attributes in the response cache's keys; all zeros for none.
+pub const Profile = [32]u8;
+
+pub const no_profile: Profile = @splat(0);
+
+/// The profile of `attrs`, which are sorted by name.
+pub fn profileOf(attrs: []const Attr) Profile {
+    if (attrs.len == 0) return no_profile;
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    for (attrs) |t| {
+        h.update(t.name);
+        h.update("=");
+        h.update(t.value);
+        h.update("\x00");
+    }
+    return h.finalResult();
+}
 
 pub const Caller = struct {
     name: []const u8,
@@ -49,6 +83,13 @@ pub const Caller = struct {
     hash: [32]u8 = [_]u8{0} ** 32,
     grants: []const []const u8,
     limits: Limits = .{},
+    /// Sorted by name, each name once.
+    attrs: []const Attr = &.{},
+
+    /// Whether this caller's answers tell what their run cost.
+    pub fn toldCost(self: *const Caller) bool {
+        return self.limits.cost orelse (self.attrs.len == 0);
+    }
 
     /// Whether this caller may call the endpoint `endpoint`.
     pub fn allows(self: *const Caller, endpoint: []const u8) bool {
@@ -140,6 +181,12 @@ pub fn parse(a: std.mem.Allocator, text: []const u8, path: []const u8, why: *Ref
         var seen: std.EnumSet(Option) = .initEmpty();
         while (fields.next()) |f| {
             const eq = std.mem.indexOfScalar(u8, f, '=') orelse return refuse(why, "{s}:{d}: `{s}` is not an option; separate globs with `,` and no space, and give options as name=value ({s})", .{ path, n, clip(f), option_names });
+            if (std.mem.startsWith(u8, f, attr_prefix)) {
+                const t = Attr{ .name = f[attr_prefix.len..eq], .value = f[eq + 1 ..] };
+                if (attrNamed(c.attrs, t.name) != null) return refuse(why, "{s}:{d}: `{s}` is given twice for `{s}`", .{ path, n, clip(f[0..eq]), clip(name) });
+                c.attrs = setAttr(a, c.attrs, t) catch |e| return if (e == error.Bad) refuse(why, "{s}:{d}: `{s}`: {s}", .{ path, n, clip(f), attr_help }) else e;
+                continue;
+            }
             const opt = std.meta.stringToEnum(Option, f[0..eq]) orelse return refuse(why, "{s}:{d}: `{s}` is not an option; the options are {s}", .{ path, n, clip(f[0..eq]), option_names });
             if (seen.contains(opt)) return refuse(why, "{s}:{d}: `{s}` is given twice for `{s}`", .{ path, n, @tagName(opt), clip(name) });
             seen.insert(opt);
@@ -150,9 +197,46 @@ pub fn parse(a: std.mem.Allocator, text: []const u8, path: []const u8, why: *Ref
     return callers.items;
 }
 
-pub const Option = enum { budget, rate, timeout, scan, rows, sql };
+pub const Option = enum { budget, rate, timeout, scan, rows, sql, cost };
 
-const option_names = "budget, rate, timeout, scan, rows and sql";
+pub const option_names = "budget, rate, timeout, scan, rows, sql, cost and attr.<name>";
+
+pub const attr_prefix = "attr.";
+
+pub const attr_help = "an attribute is attr.<name>=<value>: the name lower-case letters, digits and `_`, not starting with a digit; the value up to 256 bytes with no space or control character; at most 32 of them";
+
+fn validAttr(t: Attr) bool {
+    if (t.name.len == 0 or t.name.len > 64 or std.ascii.isDigit(t.name[0])) return false;
+    for (t.name) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '_')) return false;
+    if (t.value.len == 0 or t.value.len > 256 or !std.unicode.utf8ValidateSlice(t.value)) return false;
+    for (t.value) |ch| if (ch <= ' ' or ch == 0x7f) return false;
+    return true;
+}
+
+fn attrNamed(attrs: []const Attr, name: []const u8) ?usize {
+    for (attrs, 0..) |t, i| if (std.mem.eql(u8, t.name, name)) return i;
+    return null;
+}
+
+/// `attrs` with `t` in its place by name, over one of that name; error.Bad when
+/// `t` is no attribute or there are too many.
+pub fn setAttr(a: std.mem.Allocator, attrs: []const Attr, t: Attr) error{ Bad, OutOfMemory }![]const Attr {
+    if (!validAttr(t)) return error.Bad;
+    const rest = try dropAttr(a, attrs, t.name);
+    if (rest.len == max_attrs) return error.Bad;
+    const out = try a.alloc(Attr, rest.len + 1);
+    var i: usize = 0;
+    while (i < rest.len and std.mem.lessThan(u8, rest[i].name, t.name)) : (i += 1) out[i] = rest[i];
+    out[i] = t;
+    @memcpy(out[i + 1 ..], rest[i..]);
+    return out;
+}
+
+/// `attrs` without the one named `name`.
+pub fn dropAttr(a: std.mem.Allocator, attrs: []const Attr, name: []const u8) error{OutOfMemory}![]const Attr {
+    const at = attrNamed(attrs, name) orelse return attrs;
+    return std.mem.concat(a, Attr, &.{ attrs[0..at], attrs[at + 1 ..] });
+}
 
 fn optionHelp(o: Option) []const u8 {
     return switch (o) {
@@ -162,6 +246,7 @@ fn optionHelp(o: Option) []const u8 {
         .scan => "scan takes a size, such as 10GB",
         .rows => "rows takes a whole number above 0",
         .sql => "sql takes yes or no",
+        .cost => "cost takes yes or no",
     };
 }
 
@@ -184,9 +269,14 @@ pub fn setOption(l: *Limits, o: Option, v: []const u8) error{Bad}!void {
             if (r == 0) return error.Bad;
             l.rows = r;
         },
-        .sql => l.sql = if (std.mem.eql(u8, v, "yes")) true else if (std.mem.eql(u8, v, "no")) false else return error.Bad,
+        .sql => l.sql = try yesNo(v),
+        .cost => l.cost = try yesNo(v),
     }
     if (l.timeout_ms) |ms| if (ms == 0) return error.Bad;
+}
+
+fn yesNo(v: []const u8) error{Bad}!bool {
+    return if (std.mem.eql(u8, v, "yes")) true else if (std.mem.eql(u8, v, "no")) false else error.Bad;
 }
 
 /// Writes `c` as its keys file line, without the newline, options in a fixed order.
@@ -197,11 +287,13 @@ pub fn writeLine(w: *std.Io.Writer, c: *const Caller) !void {
         if (j > 0) try w.writeByte(',');
         try w.writeAll(g);
     }
-    try writeOptions(w, c.limits);
+    try writeOptions(w, c);
 }
 
-/// The options of `l` that differ from the defaults, each with a space before it.
-pub fn writeOptions(w: *std.Io.Writer, l: Limits) !void {
+/// The options of `c` that differ from the defaults, its attributes last, each with
+/// a space before it.
+pub fn writeOptions(w: *std.Io.Writer, c: *const Caller) !void {
+    const l = c.limits;
     if (l.budget) |b| try w.print(" budget={d}", .{b});
     if (l.rate) |r| try w.print(" rate={d}/{s}", .{ r.n, switch (r.window_ms) {
         1000 => "s",
@@ -213,6 +305,8 @@ pub fn writeOptions(w: *std.Io.Writer, l: Limits) !void {
     if (l.scan) |s| try w.print(" scan={d}", .{s});
     if (l.rows) |r| try w.print(" rows={d}", .{r});
     if (l.sql) try w.writeAll(" sql=yes");
+    if (l.cost) |x| try w.print(" cost={s}", .{if (x) "yes" else "no"});
+    for (c.attrs) |t| try w.print(" " ++ attr_prefix ++ "{s}={s}", .{ t.name, t.value });
 }
 
 fn clip(s: []const u8) []const u8 {
@@ -375,4 +469,28 @@ test "auth.parse: options limit a caller, and a line written back reads the same
     try std.testing.expectEqualStrings(line, w.buffered());
     const plain = try parse(a, "ops cert *", "keys.txt", &why);
     try std.testing.expectEqual(Limits{}, plain[0].limits);
+}
+
+test "auth.parse: attributes make a profile, whatever their order" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var why = Refusal{};
+    const callers = try parse(a, "a cert * attr.role=analyst attr.state=SP\nb cert * attr.state=SP sql=yes attr.role=analyst\nc cert * attr.role=analyst attr.state=RJ\nd cert *\ne cert * attr.city=São_Paulo cost=yes\nf cert * cost=no\n", "keys.txt", &why);
+    const p = struct {
+        fn of(c: Caller) Profile {
+            return profileOf(c.attrs);
+        }
+    }.of;
+    try std.testing.expectEqual(p(callers[0]), p(callers[1]));
+    try std.testing.expect(!std.mem.eql(u8, &p(callers[0]), &p(callers[2])));
+    try std.testing.expectEqual(no_profile, p(callers[3]));
+    try std.testing.expect(!callers[0].toldCost() and callers[3].toldCost() and callers[4].toldCost() and !callers[5].toldCost());
+    var buf: [256]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeLine(&w, &callers[1]);
+    try std.testing.expectEqualStrings("b cert * sql=yes attr.role=analyst attr.state=SP", w.buffered());
+    try std.testing.expect(!std.mem.eql(u8, &profileOf(&.{ .{ .name = "a", .value = "1" }, .{ .name = "b", .value = "2" } }), &profileOf(&.{.{ .name = "a", .value = "1b=2" }})));
+    const bad = [_][]const u8{ "attr.=x", "attr.Role=x", "attr.1a=x", "attr.a-b=x", "attr.role=", "attr.role=a\x07b", "attr.role=\xff", "attr.role=a attr.role=b" };
+    for (bad) |b| try std.testing.expectError(error.Refused, parse(a, try std.fmt.allocPrint(a, "z cert * {s}\n", .{b}), "keys.txt", &why));
 }

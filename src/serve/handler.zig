@@ -127,6 +127,10 @@ pub const Access = struct {
     cost: ?protocol.Cost = null,
     /// The caller's limits from its keys file line.
     limits: auth.Limits = .{},
+    /// The caller's attributes, as the response cache tells profiles apart.
+    profile: auth.Profile = auth.no_profile,
+    /// Whether the answer says what its run cost.
+    told_cost: bool = true,
     /// The counters the request is counted under when it names no catalog endpoint.
     stats: ?*metrics.PerEndpoint = null,
     who: []const u8 = "",
@@ -395,6 +399,8 @@ pub const App = struct {
         acc.who = try a.dupe(u8, caller.name);
         acc.how = @tagName(caller.kind);
         acc.limits = caller.limits;
+        acc.profile = auth.profileOf(caller.attrs);
+        acc.told_cost = caller.toldCost();
         const named = if (acc.index) |i| acc.gen.cat.endpoints[i].name else endpoint;
         if (named) |e| if (!caller.allows(e))
             return .{ .status = 403, .msg = try std.fmt.allocPrint(a, "`{s}` may not call `{s}`", .{ caller.name, e[0..@min(e.len, 128)] }) };
@@ -508,7 +514,7 @@ pub const App = struct {
         acc.params_mac = paramsMac(self.params_key, bound);
         const version = std.mem.toBytes(ep.hash);
         const most = std.mem.toBytes(self.runLimits(acc.limits).max_rows);
-        const key = try std.mem.concat(a, u8, &.{ ep.name, "\x00", &version, &most, @tagName(fmt), "\x00", bound });
+        const key = try std.mem.concat(a, u8, &.{ &acc.profile, ep.name, "\x00", &version, &most, @tagName(fmt), "\x00", bound });
         const job = Job{ .pool = acc.gen.pools[i], .name = ep.name, .script_json = ep.script_json, .bound = bound, .key = if (rt.reads()) key else null, .stats = acc.gen.stats[i] };
         const ran = switch (try self.runJob(a, job, fmt, watch, id, acc, t0)) {
             .cached => |c| return .{ .answer = .{ .answer = c, .t0 = t0 } },
@@ -640,8 +646,8 @@ pub const App = struct {
             .truncated = truncated,
             .query_ms = st.elapsed_ms,
             .name = job.name,
-            .cost = st.cost,
-            .credits = self.creditsOf(st.cost),
+            .cost = if (acc.told_cost) st.cost else null,
+            .credits = if (acc.told_cost) self.creditsOf(st.cost) else null,
         };
     }
 
@@ -823,7 +829,7 @@ pub const App = struct {
         acc.params_mac = paramsMac(self.params_key, both);
         const version = std.mem.toBytes(s.hash);
         const most = std.mem.toBytes(self.runLimits(acc.limits).max_rows);
-        const key = try std.mem.concat(a, u8, &.{ "\x00sql\x00", &version, &most, @tagName(fmt), "\x00", both });
+        const key = try std.mem.concat(a, u8, &.{ &acc.profile, "\x00sql\x00", &version, &most, @tagName(fmt), "\x00", both });
         const job = Job{ .pool = s.pool, .name = "sql", .script_json = sj.written(), .bound = params_json, .key = key, .stats = self.sql_stats };
         const ran = switch (try self.runJob(a, job, fmt, watch, id, acc, t0)) {
             .cached => |c| return .{ .answer = .{ .answer = c, .t0 = t0 } },

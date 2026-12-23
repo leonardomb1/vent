@@ -278,7 +278,8 @@ curl -H "Authorization: Bearer $KEY" https://api.example.com/v1/sql \
   query string's params are strings. A request is one query: more than one
   result answers 400 `one_query`.
 - **Answers:** as an endpoint's, in every format `returns=` takes, by Accept,
-  cached by the query, its params and the prelude, with `stats.cost`.
+  cached by the query, its params, the prelude and the caller's attributes, with
+  `stats.cost`.
 - **Errors:** a refusal is 400 `sql_refused` with basalt's reason and the tables
   served; a query that fails is 400 `sql_failed` with basalt's message, any file
   path or URL in it written `<source>`; a source down is 503.
@@ -455,14 +456,25 @@ partner   9c0d...71                  funds/*,fuel/*           budget=500 rate=60
     it goes, so one that finishes first is answered.
   - `rows=<n>`: the rows one answer holds, below `--max-rows`.
   - `sql=yes`: it may send its own SQL (see below).
+  - `cost=<yes|no>`: whether its answers carry `stats.cost`. When not given, a
+    caller with attributes is not told: what a run read can tell of rows the
+    caller may not see, since a value that is there costs more to look for than
+    one that is not. The time an answer takes can still hint at it.
+- **Attributes** say who a caller is, for rules on what it may see:
+  `attr.role=analyst attr.state=SP`, up to 32 of them. A name takes lower-case
+  letters, digits and `_`; a value takes no spaces. Callers with the same
+  attributes are of one profile: the response cache keeps each profile's answers
+  apart, so one is never answered with rows another was given. By themselves
+  attributes hide nothing. A vent older than them refuses a keys file that has
+  any, so update every vent before giving the first.
 
-  `vent key new ... --set budget=500` gives options to a new caller, and
+  `vent key new ... --set budget=500 --set attr.role=analyst` gives options to a new caller, and
   `vent key set <name> --keys keys.txt --set rate=10/s --set budget=` changes
   them (`name=` takes one off; `--grant` replaces the grants).
 - **Credits** are what a caller's runs cost: by default 1 a CPU second, 1 a GiB
   read and 1 a GiB answered (`--credit-weights cpu_s=1,read_gib=1,out_gib=1`).
   Each answer's `stats.cost` says what its run cost, in those units and in
-  credits. An answer from the response cache costs nothing; every request counts
+  credits, to a caller that is told (`cost=`). An answer from the response cache costs nothing; every request counts
   toward `rate`. vent keeps the raw sums by day and works credits out when asked,
   so new weights re-price the month already spent.
 - **Several vents** behind one proxy share a budget through `--usage-dir DIR`:

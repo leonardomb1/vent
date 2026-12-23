@@ -1884,11 +1884,14 @@ test "e2e: the admin API makes, lists, changes and revokes callers, and shows th
     try std.testing.expect(std.mem.indexOf(u8, listed.body, "\"name\":\"bob\",\"kind\":\"key\",\"grants\":[\"funds/*\"],\"options\":{\"budget\":\"5\",\"rate\":\"10/s\"},\"month\":{\"requests\":3,") != null);
     try std.testing.expect(std.mem.indexOf(u8, listed.body, "\"credits\":2.000000") != null);
 
-    const changed = try adminCall(a, port, "PATCH", "/v1/callers/bob", auth_h, "{\"options\":{\"budget\":null,\"sql\":true},\"grants\":[\"*\"]}");
+    const changed = try adminCall(a, port, "PATCH", "/v1/callers/bob", auth_h, "{\"options\":{\"budget\":null,\"sql\":true,\"attr.role\":\"analyst\",\"cost\":true},\"grants\":[\"*\"]}");
     try std.testing.expectEqual(@as(u16, 200), changed.status);
     const text = try tmp.dir.readFileAlloc(a, "keys.txt", 1 << 16);
     try std.testing.expect(std.mem.startsWith(u8, text, "# callers\nbob "));
-    try std.testing.expect(std.mem.endsWith(u8, text, " * rate=10/s sql=yes\n"));
+    try std.testing.expect(std.mem.endsWith(u8, text, " * rate=10/s sql=yes cost=yes attr.role=analyst\n"));
+    try std.testing.expect(std.mem.indexOf(u8, changed.body, "\"cost\":\"yes\",\"attr.role\":\"analyst\"") != null);
+    try std.testing.expectEqual(@as(u16, 400), (try adminCall(a, port, "PATCH", "/v1/callers/bob", auth_h, "{\"options\":{\"attr.role\":\"x\\neve cert *\"}}")).status);
+    try std.testing.expectEqualStrings(text, try tmp.dir.readFileAlloc(a, "keys.txt", 1 << 16));
     try std.testing.expectEqual(@as(u16, 404), (try adminCall(a, port, "PATCH", "/v1/callers/nobody", auth_h, "{}")).status);
 
     const used = try adminCall(a, port, "GET", "/v1/usage?caller=bob", auth_h, "");
@@ -2093,4 +2096,39 @@ test "e2e: an answer cut for one caller's row limit is never served to another f
         try std.testing.expectEqualStrings("{\"l_shipmode\":\"AIR\",\"revenue\":\"290.00\",\"n\":2}", try (try withAuth(h, a, q, &thin)).rows());
         try std.testing.expectEqualStrings(revenue_1995, try (try withAuth(h, a, q, &full)).rows());
     }
+}
+
+test "e2e: an answer cached for one profile is never another's, and a caller with attributes is not told what it cost" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Who = struct { name: []const u8, options: []const u8, cached: bool, cost: bool, key: [vent.auth.key_len]u8 = undefined };
+    var who = [_]Who{
+        .{ .name = "sp", .options = "attr.role=analyst attr.state=SP", .cached = false, .cost = false },
+        .{ .name = "sp-too", .options = "attr.state=SP attr.role=analyst", .cached = true, .cost = false },
+        .{ .name = "rj", .options = "attr.role=analyst attr.state=RJ cost=yes", .cached = false, .cost = true },
+        .{ .name = "anyone", .options = "", .cached = false, .cost = true },
+        .{ .name = "anyone-too", .options = "cost=no", .cached = true, .cost = false },
+        .{ .name = "shy", .options = "cost=no attr.role=x", .cached = false, .cost = false },
+    };
+    var text: std.ArrayList(u8) = .empty;
+    for (&who) |*w| {
+        w.key = vent.auth.newKey();
+        try text.appendSlice(a, try std.fmt.allocPrint(a, "{s} {s} * sql=yes {s}\n", .{ w.name, vent.auth.hashHex(&w.key), w.options }));
+    }
+    var why = vent.auth.Refusal{};
+    var keys = vent.auth.Keys{ .arena = .init(std.testing.allocator), .callers = &.{} };
+    defer keys.deinit();
+    keys.callers = try vent.auth.parse(keys.arena.allocator(), text.items, "keys.txt", &why);
+    const h = try Harness.start(std.testing.allocator, .{ .keys = &keys, .cache_ttl_ms = 60_000, .sql_prelude = try sqlPrelude(a, tmp.dir) });
+    defer h.stop();
+    for ([_][]const u8{ "/v1/q/finance/revenue?desde=1995-01-01", "/v1/sql?q=SELECT%20count(*)%20AS%20n%20FROM%20lineitem" }) |q| for (&who) |*w| {
+        const r = try withAuth(h, a, q, &w.key);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expectEqual(w.cached, std.mem.indexOf(u8, r.body, "\"cached\":true") != null);
+        try std.testing.expectEqual(w.cost, std.mem.indexOf(u8, r.body, "\"cost\":") != null);
+        try std.testing.expect(w.cost or std.mem.indexOf(u8, r.body, "row_groups") == null);
+    };
 }

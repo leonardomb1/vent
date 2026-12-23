@@ -16,7 +16,7 @@
 //!                                      when none is named
 //!
 //! An option's value is a string or a number as the keys file writes it
-//! (`"rate":"60/m"`, `"budget":500`, `"sql":"yes"`). A change goes through
+//! (`"rate":"60/m"`, `"budget":500`, `"sql":"yes"`, `"attr.role":"analyst"`). A change goes through
 //! keyfile.zig, the keys file locked, rewritten whole and renamed, and this vent
 //! reloads it at once (`reload`); the other vents read it within a second.
 //!
@@ -118,7 +118,7 @@ pub const Admin = struct {
         try w.writeAll("],\"options\":{");
         var opts = std.Io.Writer.Allocating.init(self.gpa);
         defer opts.deinit();
-        try auth.writeOptions(&opts.writer, c.limits);
+        try auth.writeOptions(&opts.writer, c);
         var it = std.mem.tokenizeScalar(u8, opts.written(), ' ');
         var n: usize = 0;
         while (it.next()) |kv| : (n += 1) {
@@ -154,7 +154,8 @@ pub const Admin = struct {
         const grants = b.grants orelse return fail(ex, 400, "a new caller takes `grants`, such as [\"funds/*\"]");
         var why = keyfile.Refusal{};
         var limits = auth.Limits{};
-        keyfile.apply(&limits, try settings(a, ex, b.options) orelse return, &why) catch |e| return refused(ex, e, &why);
+        var attrs: []const auth.Attr = &.{};
+        keyfile.apply(a, &limits, &attrs, try settings(a, ex, b.options) orelse return, &why) catch |e| return refused(ex, e, &why);
         var kf = keyfile.open(a, self.keys_path, &why) catch |e| return refused(ex, e, &why);
         defer kf.close();
         const text = kf.read(a, &why) catch |e| return refused(ex, e, &why);
@@ -167,7 +168,7 @@ pub const Admin = struct {
             std.crypto.hash.sha2.Sha256.hash(&key, &h, .{});
             hash = h;
         }
-        const next = keyfile.add(a, text, self.keys_path, .{ .name = name, .hash = hash, .grants = grants, .limits = limits }, &why) catch |e| return refused(ex, e, &why);
+        const next = keyfile.add(a, text, self.keys_path, .{ .name = name, .hash = hash, .grants = grants, .limits = limits, .attrs = attrs }, &why) catch |e| return refused(ex, e, &why);
         kf.replace(next, &why) catch |e| return refused(ex, e, &why);
         self.reload.store(true, .release);
         var aw = std.Io.Writer.Allocating.init(a);
@@ -187,7 +188,7 @@ pub const Admin = struct {
         const text = kf.read(a, &why) catch |e| return refused(ex, e, &why);
         var c = keyfile.find(a, text, self.keys_path, name, &why) catch |e| return refusedAs(ex, 404, e, &why);
         if (b.grants) |g| c.grants = g;
-        keyfile.apply(&c.limits, try settings(a, ex, b.options) orelse return, &why) catch |e| return refused(ex, e, &why);
+        keyfile.apply(a, &c.limits, &c.attrs, try settings(a, ex, b.options) orelse return, &why) catch |e| return refused(ex, e, &why);
         const next = keyfile.change(a, text, self.keys_path, &c, &why) catch |e| return refused(ex, e, &why);
         kf.replace(next, &why) catch |e| return refused(ex, e, &why);
         self.reload.store(true, .release);

@@ -86,6 +86,7 @@ pub const New = struct {
     hash: ?[32]u8,
     grants: []const []const u8,
     limits: auth.Limits = .{},
+    attrs: []const auth.Attr = &.{},
 };
 
 /// `text` with the caller `n` added at the end; refused when its name is taken.
@@ -95,7 +96,7 @@ pub fn add(a: std.mem.Allocator, text: []const u8, shown: []const u8, n: New, wh
     if (!auth.validName(n.name)) return refuse(why, "the name `{s}` takes letters, digits, `.`, `_`, `-` and `@`", .{n.name[0..@min(n.name.len, 64)]});
     const callers = try auth.parse(a, text, shown, why);
     for (callers) |c| if (std.mem.eql(u8, c.name, n.name)) return refuse(why, "`{s}` is already in `{s}`; revoke it first to replace it", .{ n.name, shown });
-    const c = auth.Caller{ .name = n.name, .kind = if (n.hash == null) .cert else .key, .hash = n.hash orelse [_]u8{0} ** 32, .grants = n.grants, .limits = n.limits };
+    const c = auth.Caller{ .name = n.name, .kind = if (n.hash == null) .cert else .key, .hash = n.hash orelse [_]u8{0} ** 32, .grants = n.grants, .limits = n.limits, .attrs = n.attrs };
     var out: std.Io.Writer.Allocating = .init(a);
     try out.writer.writeAll(text);
     if (text.len > 0 and text[text.len - 1] != '\n') try out.writer.writeByte('\n');
@@ -123,12 +124,19 @@ pub fn find(a: std.mem.Allocator, text: []const u8, shown: []const u8, name: []c
     return refuse(why, "`{s}` is not in `{s}`", .{ name[0..@min(name.len, 64)], shown });
 }
 
-/// Applies `k=v` settings to `l`; an empty value takes the option off.
-pub fn apply(l: *auth.Limits, settings: []const []const u8, why: *Refusal) !void {
+/// Applies `k=v` settings to a caller's options and attributes, the attributes made
+/// in `a`; an empty value takes one off.
+pub fn apply(a: std.mem.Allocator, l: *auth.Limits, attrs: *[]const auth.Attr, settings: []const []const u8, why: *Refusal) !void {
     for (settings) |s| {
         const eq = std.mem.indexOfScalar(u8, s, '=') orelse return refuse(why, "`{s}` is not a setting; give name=value, or name= to take it off", .{s[0..@min(s.len, 64)]});
-        const opt = std.meta.stringToEnum(auth.Option, s[0..eq]) orelse return refuse(why, "`{s}` is not an option; the options are budget, rate, timeout, scan, rows and sql", .{s[0..@min(eq, 64)]});
         const v = s[eq + 1 ..];
+        if (std.mem.startsWith(u8, s[0..eq], auth.attr_prefix)) {
+            const name = s[auth.attr_prefix.len..eq];
+            attrs.* = if (v.len == 0) try auth.dropAttr(a, attrs.*, name) else auth.setAttr(a, attrs.*, .{ .name = name, .value = v }) catch |e|
+                return if (e == error.Bad) refuse(why, "`{s}`: {s}", .{ s[0..@min(s.len, 64)], auth.attr_help }) else e;
+            continue;
+        }
+        const opt = std.meta.stringToEnum(auth.Option, s[0..eq]) orelse return refuse(why, "`{s}` is not an option; the options are {s}", .{ s[0..@min(eq, 64)], auth.option_names });
         if (v.len == 0) {
             switch (opt) {
                 .budget => l.budget = null,
@@ -137,6 +145,7 @@ pub fn apply(l: *auth.Limits, settings: []const []const u8, why: *Refusal) !void
                 .scan => l.scan = null,
                 .rows => l.rows = null,
                 .sql => l.sql = false,
+                .cost => l.cost = null,
             }
             continue;
         }
@@ -208,13 +217,13 @@ test "keyfile: a change rewrites one caller's line, keeps comments, and refuses 
     text = try add(a, text, "k", .{ .name = "bob", .hash = null, .grants = &.{"funds/*"}, .limits = .{ .budget = 10 } }, &why);
     try std.testing.expectEqualStrings("# who\nops cert *\nbob cert funds/* budget=10\n", text);
     var bob = try find(a, text, "k", "bob", &why);
-    try apply(&bob.limits, &.{ "budget=", "rate=5/s", "sql=yes" }, &why);
+    try apply(a, &bob.limits, &bob.attrs, &.{ "budget=", "rate=5/s", "sql=yes", "attr.state=SP", "attr.role=x", "attr.role=analyst", "attr.gone=1", "attr.gone=" }, &why);
     text = try change(a, text, "k", &bob, &why);
-    try std.testing.expectEqualStrings("# who\nops cert *\nbob cert funds/* rate=5/s sql=yes\n", text);
-    try std.testing.expectError(error.Refused, apply(&bob.limits, &.{"rate=fast"}, &why));
+    try std.testing.expectEqualStrings("# who\nops cert *\nbob cert funds/* rate=5/s sql=yes attr.role=analyst attr.state=SP\n", text);
+    try std.testing.expectError(error.Refused, apply(a, &bob.limits, &bob.attrs, &.{"rate=fast"}, &why));
     try std.testing.expectError(error.Refused, add(a, text, "k", .{ .name = "bob", .hash = null, .grants = &.{"*"} }, &why));
     text = try revoke(a, text, "k", "ops", &why);
-    try std.testing.expectEqualStrings("# who\nbob cert funds/* rate=5/s sql=yes\n", text);
+    try std.testing.expectEqualStrings("# who\nbob cert funds/* rate=5/s sql=yes attr.role=analyst attr.state=SP\n", text);
     try std.testing.expectError(error.Refused, revoke(a, text, "k", "ops", &why));
 }
 

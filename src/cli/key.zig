@@ -3,7 +3,8 @@
 //!   vent key new <name> --keys FILE --grant GLOB [--grant GLOB ...] [--set K=V ...]
 //!       a new API key, printed once on stdout; FILE keeps only its SHA-256.
 //!       A --grant may also list globs separated by `,`; --set gives an option
-//!       (auth.zig: budget, rate, timeout, scan, rows, sql).
+//!       (auth.zig: budget, rate, timeout, scan, rows, sql, cost) or an
+//!       attribute (`attr.role=analyst`).
 //!   vent key new <name> --keys FILE --grant GLOB ... --cert
 //!       a client certificate whose common name is <name> (with --tls-client-ca)
 //!   vent key set <name> --keys FILE [--grant GLOB ...] [--set K=V ...]
@@ -85,7 +86,8 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer
     const next = switch (which) {
         .new => blk: {
             var limits = auth.Limits{};
-            keyfile.apply(&limits, sets.items, &why) catch |e| return fail(e, &why, err);
+            var attrs: []const auth.Attr = &.{};
+            keyfile.apply(a, &limits, &attrs, sets.items, &why) catch |e| return fail(e, &why, err);
             var hash: ?[32]u8 = null;
             if (!cert) {
                 key = auth.newKey();
@@ -93,12 +95,12 @@ pub fn run(gpa: std.mem.Allocator, args: []const []const u8, out: *std.Io.Writer
                 std.crypto.hash.sha2.Sha256.hash(&key, &h, .{});
                 hash = h;
             }
-            break :blk keyfile.add(a, text, file, .{ .name = name, .hash = hash, .grants = grants.items, .limits = limits }, &why) catch |e| return fail(e, &why, err);
+            break :blk keyfile.add(a, text, file, .{ .name = name, .hash = hash, .grants = grants.items, .limits = limits, .attrs = attrs }, &why) catch |e| return fail(e, &why, err);
         },
         .set => blk: {
             var c = keyfile.find(a, text, file, name, &why) catch |e| return fail(e, &why, err);
             if (grants.items.len > 0) c.grants = grants.items;
-            keyfile.apply(&c.limits, sets.items, &why) catch |e| return fail(e, &why, err);
+            keyfile.apply(a, &c.limits, &c.attrs, sets.items, &why) catch |e| return fail(e, &why, err);
             break :blk keyfile.change(a, text, file, &c, &why) catch |e| return fail(e, &why, err);
         },
         .revoke => keyfile.revoke(a, text, file, name, &why) catch |e| return fail(e, &why, err),
