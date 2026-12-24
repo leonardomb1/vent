@@ -259,7 +259,13 @@ pub const Keeper = struct {
                 return .{ .rows = rows.items, .err = if (st.ok) null else if (st.@"error") |e| e.msg else "no message" };
             },
             .timeout => {
-                if (self.stopped()) return error.Stopped;
+                if (self.stopped()) {
+                    var cbuf: [64]u8 = undefined;
+                    var cw = std.Io.Writer.fixed(&cbuf);
+                    try protocol.writeCancel(&cw, id);
+                    _ = k.send(cw.buffered());
+                    return error.Stopped;
+                }
                 if (clock.ms() > last) return error.Hung;
             },
             .exited => return error.Exited,
