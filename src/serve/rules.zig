@@ -616,6 +616,7 @@ fn statement(text: []const u8) Stmt {
         _ = lx.next();
         kind = lx.next() orelse return st;
     }
+    if (std.ascii.eqlIgnoreCase(kind.text, "materialized")) kind = lx.next() orelse return st;
     const name = lx.next() orelse return st;
     if (std.ascii.eqlIgnoreCase(kind.text, "view")) {
         st.after_name = lx.i;
@@ -629,11 +630,39 @@ fn statement(text: []const u8) Stmt {
     return st;
 }
 
-/// Where a view's query starts, past its `AS`.
+/// Where a view's query starts, past its `AS`, and past a materialized one's REFRESH.
 fn afterAs(st: *const Stmt) ?usize {
     var lx = Lexer{ .s = st.text, .i = st.after_name };
-    const as = lx.next() orelse return null;
-    return if (std.ascii.eqlIgnoreCase(as.text, "as")) lx.i else null;
+    var t = lx.next() orelse return null;
+    if (std.ascii.eqlIgnoreCase(t.text, "refresh")) while (!std.ascii.eqlIgnoreCase(t.text, "as")) {
+        if (t.kind != .name) return null;
+        t = lx.next() orelse return null;
+    };
+    return if (t.kind == .name and std.ascii.eqlIgnoreCase(t.text, "as")) lx.i else null;
+}
+
+/// The milliseconds of the `REFRESH EVERY <n> <unit>` in the declaration `text` starts
+/// with; null when it says none that vent can keep.
+pub fn refreshOf(text: []const u8) ?u64 {
+    var lx = Lexer{ .s = text };
+    while (lx.next()) |t| {
+        if (t.kind == .mark and t.text[0] == ';') return null;
+        if (t.kind != .name) continue;
+        if (std.ascii.eqlIgnoreCase(t.text, "as")) return null;
+        if (std.ascii.eqlIgnoreCase(t.text, "refresh")) break;
+    } else return null;
+    const every = lx.next() orelse return null;
+    const n = lx.next() orelse return null;
+    const unit = lx.next() orelse return null;
+    if (!std.ascii.eqlIgnoreCase(every.text, "every")) return null;
+    const count = std.fmt.parseInt(u32, n.text, 10) catch return null;
+    if (count == 0) return null;
+    const units = [_]struct { []const u8, u64 }{ .{ "second", 1000 }, .{ "minute", 60_000 }, .{ "hour", 3_600_000 }, .{ "day", 86_400_000 } };
+    for (units) |u| {
+        const one = if (unit.text.len > 1 and std.ascii.toLower(unit.text[unit.text.len - 1]) == 's') unit.text[0 .. unit.text.len - 1] else unit.text;
+        if (std.ascii.eqlIgnoreCase(one, u[0])) return @as(u64, count) * u[1];
+    }
+    return null;
 }
 
 const test_prelude =
@@ -709,6 +738,25 @@ test "rules.generate: a list of values is written out where the SQL asks for it,
     try std.testing.expectEqualStrings("state", (try r.lacks(a, &.{}))[0]);
     const both = attrs2("sales,admin", "SP");
     try std.testing.expect(r.exempt(&both));
+}
+
+test "rules.generate: a materialized view is ruled as any view, and what it reads is found" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const a = ar.allocator();
+    var why = Refusal{};
+    const pre = "CREATE MATERIALIZED VIEW pay REFRESH EVERY 1 MINUTE AS SELECT * FROM 's3://b/pay.parquet';\nCREATE OR REPLACE MATERIALIZED VIEW hr REFRESH EVERY 2 HOURS AS SELECT * FROM 's3://b/hr/';\nCREATE VIEW top AS SELECT * FROM hr";
+    var r = try Rules.parse(std.testing.allocator, pre, "pay rows uf = $caller_state\nhr only role=hr\n", "r", &why);
+    defer r.deinit();
+    const an = attrs2("analyst", "SP");
+    const got = try r.generate(a, .{ .attrs = &an }, &.{});
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "CREATE OR REPLACE VIEW pay AS SELECT * FROM (\n SELECT * FROM 's3://b/pay.parquet'\n) AS pay WHERE (uf = $caller_state);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got.text, "s3://b/hr") == null and listed(got.hidden, "top"));
+    const ep = catalog.Endpoint{ .name = "e", .path = "", .dir = "", .script_json = "", .params = &.{}, .text = "SELECT * FROM 's3://b/hr/${y}.parquet'" };
+    try std.testing.expect(r.blocks(&an, &ep));
+    try std.testing.expectEqual(@as(?u64, 7_200_000), refreshOf("CREATE MATERIALIZED VIEW hr REFRESH EVERY 2 HOURS AS SELECT 1"));
+    for ([_][]const u8{ "CREATE VIEW v AS SELECT refresh every 1 minute", "CREATE MATERIALIZED VIEW v AS SELECT 1", "CREATE MATERIALIZED VIEW v REFRESH EVERY 0 MINUTES AS SELECT 1", "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 MOON AS SELECT 1" }) |t|
+        try std.testing.expectEqual(@as(?u64, null), refreshOf(t));
 }
 
 test "rules.blocks: an endpoint that reads what a ruled table reads is kept from callers not exempt" {

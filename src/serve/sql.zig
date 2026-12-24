@@ -5,7 +5,8 @@
 //! nothing. basalt holds that line: vent passes the SQL through as it came, its
 //! values as `$name` params.
 //!
-//! The tables served are read from the prelude: each `CREATE VIEW`,
+//! The tables served are read from the prelude: each `CREATE VIEW` or
+//! `CREATE MATERIALIZED VIEW ... REFRESH EVERY <n> <unit>`,
 //! `CREATE FUNCTION ... RETURNS TABLE` and `LET <name> = TABLE`, with the `--`
 //! comment lines right above it as its doc. A view's columns are asked of a
 //! sandboxed kernel at start (`DESCRIBE SELECT * FROM <view>`), which also proves
@@ -36,6 +37,8 @@ pub const Table = struct {
     /// `[{"column":...,"type":...,"nullable":...}]` as the kernel answered it;
     /// null for a table function, whose columns depend on its arguments.
     columns: ?[]const u8 = null,
+    /// How often a materialized view is brought up to date; null for any other table.
+    every_ms: ?u64 = null,
 };
 
 pub const Sql = struct {
@@ -82,9 +85,12 @@ pub fn tablesOf(a: std.mem.Allocator, text: []const u8) ![]Table {
                 _ = words.next();
                 kind_word = words.next() orelse "";
             }
+            const materialized = std.ascii.eqlIgnoreCase(kind_word, "MATERIALIZED");
+            if (materialized) kind_word = words.next() orelse "";
             const name = words.next() orelse "";
             if (std.ascii.eqlIgnoreCase(kind_word, "VIEW")) {
                 found = .{ .name = name, .kind = .view };
+                if (materialized) found.?.every_ms = rules_mod.refreshOf(text[@intFromPtr(raw.ptr) - @intFromPtr(text.ptr) ..]);
             } else if (std.ascii.eqlIgnoreCase(kind_word, "FUNCTION") and std.ascii.indexOfIgnoreCase(line, "RETURNS TABLE") != null) {
                 found = .{ .name = name, .kind = .function };
             }
@@ -410,6 +416,28 @@ test "sql.tablesOf: views, table functions and table LETs, each with the comment
     try std.testing.expectEqualStrings("A fund's quotes.", ts[2].doc.?);
     try std.testing.expectEqual(Kind.let, ts[3].kind);
     try std.testing.expectEqualStrings("classes", ts[3].name);
+}
+
+test "sql.tablesOf: a materialized view is a view that says how often it is refreshed" {
+    var ar = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer ar.deinit();
+    const text =
+        \\-- Jobs by city.
+        \\CREATE MATERIALIZED VIEW jobs REFRESH EVERY 1 MINUTE AS SELECT * FROM 's3://b/jobs.parquet';
+        \\create or replace materialized view trade
+        \\  refresh every 90 seconds -- soon
+        \\  as SELECT * FROM 's3://b/trade/';
+        \\CREATE VIEW plain AS SELECT 'REFRESH EVERY 5 MINUTES' AS t;
+    ;
+    const ts = try tablesOf(ar.allocator(), text);
+    try std.testing.expectEqual(@as(usize, 3), ts.len);
+    try std.testing.expectEqualStrings("jobs", ts[0].name);
+    try std.testing.expectEqualStrings("Jobs by city.", ts[0].doc.?);
+    try std.testing.expectEqual(Kind.view, ts[0].kind);
+    try std.testing.expectEqual(@as(?u64, 60_000), ts[0].every_ms);
+    try std.testing.expectEqualStrings("trade", ts[1].name);
+    try std.testing.expectEqual(@as(?u64, 90_000), ts[1].every_ms);
+    try std.testing.expectEqual(@as(?u64, null), ts[2].every_ms);
 }
 
 test "sql.scrub: paths and URLs in a message become <source>" {
