@@ -21,6 +21,7 @@ const schedule = @import("../tls/schedule.zig");
 const tls = @import("../tls/server.zig");
 const pool = @import("pool.zig");
 const ledger = @import("ledger.zig");
+const copies = @import("copies.zig");
 const exporter = @import("../otel/exporter.zig");
 
 pub const Counter = struct {
@@ -119,6 +120,11 @@ pub const Metrics = struct {
     /// The callers' use and budgets; null writes no `vent_caller_*` series.
     ledger: ?*ledger.Ledger = null,
 
+    /// Reads a materialized view's copy served, and those its source did, with a store.
+    store_copy: Counter = .{},
+    store_source: Counter = .{},
+    copies: ?*copies.Keeper = null,
+
     pub fn init(gpa: std.mem.Allocator) Metrics {
         return .{ .gpa = gpa, .started_s = std.time.timestamp() };
     }
@@ -187,6 +193,7 @@ pub const Metrics = struct {
         defer self.eps_mu.unlock();
         try writeProcess(w, self.started_s);
 
+        if (self.copies) |k| try writeCopies(w, k, &self.store_copy, &self.store_source);
         try head(w, "vent_requests_total", "counter", "Requests answered, by endpoint and status code");
         for (0..self.eps.items.len + 1) |i| for (&self.at(i).requests, 0..) |*c, j| {
             const n = c.get();
@@ -342,6 +349,39 @@ pub const Metrics = struct {
         }
     }
 };
+
+/// The materialized views: how fresh each copy is, what refreshes came to, and who
+/// served the reads.
+fn writeCopies(w: *std.Io.Writer, k: *copies.Keeper, copy: *const Counter, source: *const Counter) !void {
+    try head(w, "vent_store_checked_timestamp_seconds", "gauge", "When a materialized view's copy was last found the same as its source, by view");
+    k.mu.lock();
+    defer k.mu.unlock();
+    for (k.views) |v| if (v.checked_s) |s| {
+        try w.writeAll("vent_store_checked_timestamp_seconds{view=");
+        try label(w, v.name);
+        try w.print("}} {d}\n", .{s});
+    };
+    try head(w, "vent_store_limit_seconds", "gauge", "How long after its last good check a copy is still read, by view");
+    for (k.views) |v| {
+        try w.writeAll("vent_store_limit_seconds{view=");
+        try label(w, v.name);
+        try w.print("}} {d}\n", .{copies.limitOf(v.every_ms) / 1000});
+    }
+    try head(w, "vent_store_view_outcome", "gauge", "What a materialized view's last refresh came to, by view: 1 on that outcome");
+    for (k.views) |v| if (v.last) |o| {
+        try w.writeAll("vent_store_view_outcome{view=");
+        try label(w, v.name);
+        try w.print(",outcome=\"{s}\"}} 1\n", .{@tagName(o)});
+    };
+    try head(w, "vent_store_refreshes_total", "counter", "Refreshes of materialized views, by outcome");
+    for (std.enums.values(copies.Outcome)) |o| try w.print("vent_store_refreshes_total{{outcome=\"{s}\"}} {d}\n", .{ @tagName(o), k.outcomes.getPtr(o).load(.monotonic) });
+    try head(w, "vent_store_copied_bytes_total", "counter", "Bytes copied into the store");
+    try w.print("vent_store_copied_bytes_total {d}\n", .{k.copied_bytes.load(.monotonic)});
+    try head(w, "vent_store_restarts_total", "counter", "Times the materialized views' kernel ended and was started again");
+    try w.print("vent_store_restarts_total {d}\n", .{k.restarts.load(.monotonic)});
+    try head(w, "vent_store_reads_total", "counter", "Reads by queries, by what served them: a copy or its source");
+    try w.print("vent_store_reads_total{{from=\"copy\"}} {d}\nvent_store_reads_total{{from=\"source\"}} {d}\n", .{ copy.get(), source.get() });
+}
 
 /// What each caller used on this vent since it started, and each budget with the
 /// credits spent against it this month on every vent (so the month is the same

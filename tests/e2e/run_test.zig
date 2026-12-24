@@ -2292,3 +2292,98 @@ test "e2e: SQL rules hold for callers without keys, and rules basalt refuses sto
         try std.testing.expect(std.mem.indexOf(u8, why.msg, "with the rules of") != null);
     }
 }
+
+/// A keeper over tests/e2e/data/fake_store.py, whose refreshes go as `script` says.
+const FakeStore = struct {
+    tmp: std.testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    log: vent.log.Log,
+    metrics: vent.metrics.Metrics,
+    keeper: vent.copies.Keeper,
+
+    fn start(self: *FakeStore, script: []const u8) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        self.arena = .init(std.testing.allocator);
+        const a = self.arena.allocator();
+        try self.tmp.dir.makeDir("store");
+        try self.tmp.dir.writeFile(.{ .sub_path = "store/script", .data = script });
+        const text = "CREATE MATERIALIZED VIEW jobs REFRESH EVERY 1 SECOND AS SELECT * FROM 's3://b/jobs.parquet';\nCREATE MATERIALIZED VIEW trade REFRESH EVERY 1 HOUR AS SELECT * FROM 's3://b/trade/';\nCREATE VIEW plain AS SELECT 1 AS a;\n";
+        try self.tmp.dir.writeFile(.{ .sub_path = "prelude.sql", .data = text });
+        const f = try self.tmp.dir.createFile("log", .{});
+        self.log = .{ .fd = f.handle };
+        self.metrics = vent.metrics.Metrics.init(std.testing.allocator);
+        self.keeper = (try vent.copies.Keeper.init(std.testing.allocator, try vent.sql.tablesOf(a, text), .{
+            .basalt = try std.fs.cwd().realpathAlloc(a, "tests/e2e/data/fake_store.py"),
+            .prelude = try self.tmp.dir.realpathAlloc(a, "prelude.sql"),
+            .store = try self.tmp.dir.realpathAlloc(a, "store"),
+            .keep_free = 4096,
+            .log = &self.log,
+            .retry_ms = 100,
+        })).?;
+        self.metrics.copies = &self.keeper;
+        try self.keeper.start();
+    }
+
+    fn read(self: *FakeStore, name: []const u8) ![]const u8 {
+        return self.tmp.dir.readFileAlloc(self.arena.allocator(), name, 1 << 20);
+    }
+
+    /// Waits until the file `name` holds `text` `n` times.
+    fn until(self: *FakeStore, name: []const u8, text: []const u8, n: usize) !void {
+        const deadline = std.time.milliTimestamp() + 15_000;
+        while (std.time.milliTimestamp() < deadline) : (std.Thread.sleep(50 * std.time.ns_per_ms)) {
+            const got = self.read(name) catch continue;
+            if (std.mem.count(u8, got, text) >= n) return;
+        }
+        std.debug.print("{s} never held `{s}` {d} times: {s}\n", .{ name, text, n, try self.read(name) });
+        return error.TestTimedOut;
+    }
+
+    fn stop(self: *FakeStore) void {
+        self.keeper.deinit();
+        self.metrics.deinit();
+        posix.close(self.log.fd);
+        self.arena.deinit();
+        self.tmp.cleanup();
+    }
+};
+
+test "e2e: materialized views: each is refreshed when due, by one kernel that may write the store" {
+    var s: FakeStore = undefined;
+    try s.start("jobs=copied,trade=skipped\njobs=unchanged\njobs=unreachable\njobs=unreachable\njobs=busy");
+    defer s.stop();
+    try s.until("store/seen", "refresh ", 5);
+    const seen = try s.read("store/seen");
+    try std.testing.expect(std.mem.indexOf(u8, seen, "--store-write --store-keep-free 4096\nrefresh jobs, trade\nrefresh jobs\nrefresh jobs\n") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, seen, "start "));
+    std.Thread.sleep(200 * std.time.ns_per_ms);
+    const said = try s.read("log");
+    errdefer std.debug.print("log: {s}\n", .{said});
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "\"outcome\":\"copied\""));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, said, "\"outcome\":\"unreachable\""));
+    try std.testing.expect(std.mem.indexOf(u8, said, "\"view\":\"trade\",\"outcome\":\"skipped\"") != null and std.mem.indexOf(u8, said, "said so") != null);
+    var aw = std.Io.Writer.Allocating.init(s.arena.allocator());
+    try s.metrics.write(&aw.writer);
+    for ([_][]const u8{ "vent_store_refreshes_total{outcome=\"unreachable\"} 2", "vent_store_copied_bytes_total 1000", "vent_store_limit_seconds{view=\"trade\"} 7200", "vent_store_limit_seconds{view=\"jobs\"} 300", "vent_store_checked_timestamp_seconds{view=\"jobs\"} 1", "vent_store_view_outcome{view=\"trade\",outcome=\"skipped\"} 1", "vent_store_restarts_total 0" }) |line| {
+        if (std.mem.indexOf(u8, aw.written(), line) == null) {
+            std.debug.print("no `{s}` in the metrics\n", .{line});
+            return error.TestExpectedMetric;
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "vent_store_checked_timestamp_seconds{view=\"trade\"}") == null);
+}
+
+test "e2e: materialized views: a kernel that dies or refuses is started again and every view asked about, and a hung one does not hold up vent's end" {
+    var s: FakeStore = undefined;
+    try s.start("die\nrefuse\njobs=copied,trade=copied\nhang");
+    var running = true;
+    defer if (running) s.stop();
+    try s.until("store/seen", "refresh ", 4);
+    const seen = try s.read("store/seen");
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, seen, "start "));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, seen, "refresh jobs, trade\n"));
+    const t0 = std.time.milliTimestamp();
+    running = false;
+    s.stop();
+    try std.testing.expect(std.time.milliTimestamp() - t0 < 4000);
+}

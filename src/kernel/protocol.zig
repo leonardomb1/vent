@@ -83,6 +83,13 @@ pub const Cost = struct {
     row_groups_skipped: u64 = 0,
 };
 
+/// How many of a run's reads a store's copy served and how many the source, from a
+/// kernel with `--store`.
+pub const StoreReads = struct {
+    copy: u64 = 0,
+    source: u64 = 0,
+};
+
 pub const Status = struct {
     id: ?[]const u8 = null,
     ok: bool = false,
@@ -106,6 +113,7 @@ pub const Status = struct {
     complete: ?Complete = null,
     hover: ?Hover = null,
     scan_cache: ?ScanCache = null,
+    store: ?StoreReads = null,
 };
 
 const opts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };

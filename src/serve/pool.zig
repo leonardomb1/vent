@@ -41,6 +41,8 @@ pub const Limits = struct {
     basalt: []const u8,
     threads: ?u32 = null,
     scan_cache: ?u64 = null,
+    /// The store of materialized views' copies every kernel reads from.
+    store: ?[]const u8 = null,
 };
 
 /// How long a waiting request sleeps before looking at the total again.
@@ -221,7 +223,7 @@ pub const Pools = struct {
     fn start(self: *Pools, p: *Pool) AcquireError!*kernel.Kernel {
         p.live += 1;
         p.mu.unlock();
-        const k = kernel.Kernel.spawn(self.gpa, .{ .basalt = self.limits.basalt, .cwd = p.dir, .threads = self.limits.threads, .scan_cache = self.limits.scan_cache, .sandbox = p.sandbox }) catch |e| {
+        const k = kernel.Kernel.spawn(self.gpa, .{ .basalt = self.limits.basalt, .cwd = p.dir, .threads = self.limits.threads, .scan_cache = self.limits.scan_cache, .sandbox = p.sandbox, .store = self.limits.store }) catch |e| {
             p.mu.lock();
             p.live -= 1;
             p.nudge();

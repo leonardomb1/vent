@@ -664,6 +664,10 @@ pub const App = struct {
         acc.cost = st.cost;
         if (m) |e| {
             if (st.cost) |c| e.cost(c);
+            if (st.store) |r| if (self.metrics) |me| {
+                me.store_copy.add(r.copy);
+                me.store_source.add(r.source);
+            };
             if (st.scan_cache) |sc| {
                 e.scan_hits.add(sc.hits);
                 e.scan_misses.add(sc.misses);

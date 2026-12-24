@@ -46,6 +46,7 @@ const peer = @import("../tls/peer.zig");
 const auth = @import("../serve/auth.zig");
 const ledger = @import("../serve/ledger.zig");
 const admin = @import("../serve/admin.zig");
+const copies = @import("../serve/copies.zig");
 const sql = @import("../serve/sql.zig");
 const key_cmd = @import("key.zig");
 const cdc_cmd = @import("cdc.zig");
@@ -172,6 +173,7 @@ fn mcpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer)
         .{ opts.public, "--public" },
         .{ opts.sql_prelude != null, "--sql-prelude" },
         .{ opts.sql_rules != null, "--sql-rules" },
+        .{ opts.store != null, "--store" },
         .{ !std.mem.eql(u8, opts.listen, (args_mod.Http{}).listen), "--listen" },
     };
     for (network) |n| if (n[0]) {
@@ -436,6 +438,18 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
             return 2;
         }
     }
+    const store: ?[]const u8 = if (opts.store) |given| blk: {
+        std.fs.cwd().makePath(given) catch |e| {
+            try err.print("error: cannot make the store's folder `{s}`: {s}\n", .{ given, @errorName(e) });
+            return 1;
+        };
+        const at = try std.fs.cwd().realpathAlloc(arena.allocator(), given);
+        if (!try takesStore(gpa, basalt, at)) {
+            try err.print("error: --store: `{s}` does not take it (a basalt with materialized views does); upgrade basalt or drop --store\n", .{basalt});
+            return 2;
+        }
+        break :blk at;
+    } else null;
     var lg = log.Log{ .min = opts.log_level };
     if (try openLog(arena.allocator(), &lg, opts.log_file, opts.log_max_size, opts.log_keep, err)) |code| return code;
     defer lg.close();
@@ -482,6 +496,7 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
         .basalt = basalt,
         .threads = opts.kernel_threads,
         .scan_cache = if (opts.scan_cache) |b| @as(u64, b) else null,
+        .store = store,
     });
     defer pools.deinit();
     var resp_cache = cache.Cache.init(gpa, opts.cache_ttl_ms, opts.cache_size);
@@ -562,6 +577,10 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
         try err.writeAll("error: --sql-rules rules the tables of --sql-prelude: give it too\n");
         return 2;
     }
+    if (opts.store != null and opts.sql_prelude == null) {
+        try err.writeAll("error: --store keeps copies of the materialized views of --sql-prelude: give it too\n");
+        return 2;
+    }
     var sql_served: ?sql.Served = null;
     if (opts.sql_prelude) |path| {
         var why = sql.Refusal{};
@@ -571,6 +590,18 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
         };
     }
     defer if (sql_served) |*s| s.deinit();
+    var keeper: ?copies.Keeper = null;
+    defer if (keeper) |*k| k.deinit();
+    if (store) |st| {
+        keeper = try copies.Keeper.init(gpa, sql_served.?.base.tables, .{ .basalt = basalt, .prelude = opts.sql_prelude.?, .store = st, .keep_free = opts.store_keep_free, .log = &lg });
+        if (keeper) |*k| {
+            mets.copies = k;
+            try k.start();
+        } else {
+            try err.print("error: --store: `{s}` declares no materialized view to keep: write CREATE MATERIALIZED VIEW <name> REFRESH EVERY <n> MINUTE AS SELECT * FROM '<path>'\n", .{opts.sql_prelude.?});
+            return 2;
+        }
+    }
 
     var app = handler.App{
         .gpa = gpa,
@@ -978,6 +1009,15 @@ fn check(gpa: std.mem.Allocator, rest: []const []const u8, out: *std.Io.Writer, 
         try out.writeByte('\n');
     }
     return if (cat.fatal()) 1 else 0;
+}
+
+/// Whether `basalt kernel --store` starts and answers.
+fn takesStore(gpa: std.mem.Allocator, basalt: []const u8, store: []const u8) !bool {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const k = kernel.Kernel.spawn(gpa, .{ .basalt = basalt, .cwd = ".", .store = store }) catch return false;
+    defer k.close(2000);
+    return (try k.ask(arena.allocator(), "check", "SELECT 1 AS one;", null, 10_000)) != null;
 }
 
 /// Whether `basalt kernel --scan-cache` starts and answers: an older basalt
