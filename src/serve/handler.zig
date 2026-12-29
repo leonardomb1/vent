@@ -187,6 +187,8 @@ pub const App = struct {
     sql_open: bool = false,
     /// The tools the MCP server offers.
     mcp_tools: agent.Tools = .few,
+    /// The name the MCP server gives itself.
+    mcp_name: []const u8 = "vent",
     /// The counters `/v1/sql` is counted under, as endpoint `sql`.
     sql_stats: ?*metrics.PerEndpoint = null,
 
@@ -1016,7 +1018,7 @@ pub const App = struct {
         const cat = &acc.gen.cat;
         if (std.mem.eql(u8, req.method, "initialize")) {
             const asked: ?[]const u8 = if (req.params) |p| if (p == .object) if (p.object.get("protocolVersion")) |v| if (v == .string) v.string else null else null else null else null;
-            try mcp.writeInitialize(w, req.id, mcp.negotiate(asked), build_options.version, agent.instructions(self.mcp_tools));
+            try mcp.writeInitialize(w, req.id, mcp.negotiate(asked), self.mcp_name, build_options.version, agent.instructions(self.mcp_tools));
         } else if (std.mem.eql(u8, req.method, "ping")) {
             try mcp.writeResultHead(w, req.id);
             try w.writeAll("{}}");

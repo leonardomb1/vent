@@ -91,12 +91,16 @@ pub fn writeResultHead(w: *std.Io.Writer, id: ?[]const u8) !void {
 }
 
 /// What `initialize` answers: the version, that vent has tools and no list
-/// changes to announce, who it is and how to use it.
-pub fn writeInitialize(w: *std.Io.Writer, id: ?[]const u8, version: []const u8, server_version: []const u8, instructions: []const u8) !void {
+/// changes to announce, who it is (`name`, which clients show) and how to use it.
+pub fn writeInitialize(w: *std.Io.Writer, id: ?[]const u8, version: []const u8, name: []const u8, server_version: []const u8, instructions: []const u8) !void {
     try writeResultHead(w, id);
     try w.writeAll("{\"protocolVersion\":");
     try json.string(w, version);
-    try w.writeAll(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"vent\",\"title\":\"vent\",\"version\":");
+    try w.writeAll(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":");
+    try json.string(w, name);
+    try w.writeAll(",\"title\":");
+    try json.string(w, name);
+    try w.writeAll(",\"version\":");
     try json.string(w, server_version);
     try w.writeAll("},\"instructions\":");
     try json.string(w, instructions);
@@ -249,4 +253,11 @@ test "mcp.writeTool: params as a JSON Schema, required ones listed, hints by met
     try std.testing.expectEqual(@as(usize, 1), req.len);
     try std.testing.expectEqualStrings("desde", req[0].string);
     try std.testing.expect(v.object.get("annotations").?.object.get("readOnlyHint").?.bool);
+}
+
+test "initialize gives the server's name" {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeInitialize(&w, "1", "2025-06-18", "Sales \"data\"", "1.0", "hello");
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), "\"serverInfo\":{\"name\":\"Sales \\\"data\\\"\",\"title\":\"Sales \\\"data\\\"\",\"version\":\"1.0\"}") != null);
 }

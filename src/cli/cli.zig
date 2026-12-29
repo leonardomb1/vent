@@ -236,6 +236,7 @@ fn mcpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer)
         .params_key = &params_key,
         .metrics = &mets,
         .mcp_tools = opts.mcp_tools,
+        .mcp_name = opts.mcp_name,
     };
     {
         var l = lg.line(gpa, .info);
@@ -621,6 +622,7 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
         .sql = if (sql_served) |*s| s else null,
         .sql_open = keys == null and !opts.public,
         .mcp_tools = opts.mcp_tools,
+        .mcp_name = opts.mcp_name,
         .sql_stats = if (sql_served != null) try mets.counters("sql") else null,
     };
     const listener = server.Listener.open(addr) catch |e| {

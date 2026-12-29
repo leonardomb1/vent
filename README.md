@@ -230,6 +230,8 @@ and tables there are.
   own instead, its params typed in the tool's schema: for a small folder. The
   endpoint `finance/revenue` is then the tool `finance.revenue` (`/` becomes `.`,
   a path param `[id]` becomes `by_id`), described by the file's opening comment.
+- **Its name:** clients show the server as `vent`; `--mcp-name 'Sales data'` gives
+  it yours.
 
 - **Over HTTP:** `vent http` answers MCP at `POST /mcp` (Streamable HTTP, each
   reply a JSON body; a GET is 405, as vent sends no stream of its own). A
