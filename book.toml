@@ -1,0 +1,17 @@
+[book]
+title = "vent"
+description = "A folder of SQL files as an HTTP API and as tools for AI assistants."
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/leonardomb1/vent"
+edit-url-template = "https://github.com/leonardomb1/vent/edit/main/docs/{path}"
+no-section-label = true
+
+[output.html.search]
+enable = true

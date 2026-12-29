@@ -8,6 +8,11 @@ on:
     branches: [main]
     paths-ignore:
       - 'README.md'
+      - 'docs/**'
+      - 'book.toml'
+      - 'bench/results/**'
+      - '.github/assets/**'
+      - '.github/workflows/pages.yml'
       - 'LICENSE'
       - '.gitignore'
   pull_request:
