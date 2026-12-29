@@ -37,7 +37,7 @@ jobs:
           - arch: x86_64
             runner: ubuntu-latest
             basalt: basalt-x86_64-linux-baseline
-            basalt_sha256: 2c604f5e15b34cca71e3d4d3591cc58bbcd9c77773f221e6346fa8890156b61e
+            basalt_sha256: 8c56dc834a164a14850d0200305b013943102f06f1c23eb0ae571a6302ecb08e
             builds: |
               vent-x86_64-linux x86_64-linux-musl x86_64_v3+aes+pclmul
               vent-x86_64-linux-baseline x86_64-linux-musl baseline
@@ -45,7 +45,7 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
             basalt: basalt-aarch64-linux
-            basalt_sha256: 342f3f387a904b602fa81c6c6efaf572d9a9148093c4f3c2e6d4abf89564346c
+            basalt_sha256: a63a60eb5bb0562f68e672a5a48b9dfd6b744a7e6cf35c2ffd0e337c4abb5ec2
             builds: |
               vent-aarch64-linux aarch64-linux-musl baseline
     steps:
