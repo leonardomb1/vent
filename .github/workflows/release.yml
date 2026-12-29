@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BASALT_VERSION: v0.20.1
+  BASALT_VERSION: v0.20.2
 
 jobs:
   # Each binary is built on a runner of its architecture so it can be run there.
