@@ -5,7 +5,7 @@
 Each [release](https://github.com/leonardomb1/vent/releases) has static Linux
 binaries with their sha256: `vent-x86_64-linux` (AVX2), `-baseline` (any x86-64),
 `-avx512`, and `vent-aarch64-linux`. vent runs `basalt` from the PATH, or from
-`--basalt PATH`; it is tested with basalt v0.20.4.
+`--basalt PATH`; it is tested with basalt v0.20.5.
 
 ```console
 curl -fsSL -o vent https://github.com/leonardomb1/vent/releases/latest/download/vent-x86_64-linux
