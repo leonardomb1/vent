@@ -22,6 +22,7 @@ const tls = @import("../tls/server.zig");
 const pool = @import("pool.zig");
 const ledger = @import("ledger.zig");
 const copies = @import("copies.zig");
+const shared = @import("shared.zig");
 const exporter = @import("../otel/exporter.zig");
 
 pub const Counter = struct {
@@ -124,6 +125,8 @@ pub const Metrics = struct {
     store_copy: Counter = .{},
     store_source: Counter = .{},
     copies: ?*copies.Keeper = null,
+    /// The cache shared with other vents; null when there is none.
+    shared: ?*shared.Shared = null,
 
     pub fn init(gpa: std.mem.Allocator) Metrics {
         return .{ .gpa = gpa, .started_s = std.time.timestamp() };
@@ -207,6 +210,16 @@ pub const Metrics = struct {
         try self.sums(w, "vent_rows_total", "Rows answered, by endpoint", .rows);
         try self.sums(w, "vent_cache_hits_total", "Requests answered from the response cache, by endpoint", .cache_hits);
         try self.sums(w, "vent_cache_misses_total", "Requests the response cache did not hold, by endpoint", .cache_misses);
+        if (self.shared) |s| {
+            try head(w, "vent_shared_cache_up", "gauge", "Whether the shared cache answered the last time it was asked (--cache-shared)");
+            try w.print("vent_shared_cache_up {d}\n", .{@intFromBool(s.up())});
+            try head(w, "vent_shared_cache_reads_total", "counter", "Answers asked of the shared cache, by what came of it");
+            try w.print("vent_shared_cache_reads_total{{outcome=\"hit\"}} {d}\nvent_shared_cache_reads_total{{outcome=\"miss\"}} {d}\n", .{ s.hits.load(.monotonic), s.misses.load(.monotonic) });
+            try head(w, "vent_shared_cache_errors_total", "counter", "Calls to the shared cache that failed; it is then left alone for a few seconds");
+            try w.print("vent_shared_cache_errors_total {d}\n", .{s.errors.load(.monotonic)});
+            try head(w, "vent_shared_cache_writes_total", "counter", "Answers given to the shared cache, stored or dropped as it was down or behind");
+            try w.print("vent_shared_cache_writes_total{{outcome=\"stored\"}} {d}\nvent_shared_cache_writes_total{{outcome=\"dropped\"}} {d}\n", .{ s.stored.load(.monotonic), s.dropped.load(.monotonic) });
+        }
         try self.sums(w, "vent_scan_cache_hits_total", "File reads the kernels' scan cache served, by endpoint", .scan_hits);
         try self.sums(w, "vent_scan_cache_misses_total", "File reads the kernels' scan cache did not hold, by endpoint", .scan_misses);
         try self.seconds(w, "vent_kernel_cpu_seconds_total", "CPU time the kernels spent on runs, by endpoint", .cpu_ms);

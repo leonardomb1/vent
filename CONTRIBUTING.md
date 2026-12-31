@@ -17,6 +17,7 @@ zig fmt --check src tests build.zig
 tests/interop/run.sh          # TLS against OpenSSL 3.5+ s_client and curl
 tests/tlsfuzzer/run.sh        # TLS 1.3 conformance, tlsfuzzer in Docker
 tests/otel/run.sh             # traces against the OpenTelemetry Collector, in Docker
+tests/shared-cache/run.sh     # two vents that share a Valkey, in Docker
 zig build test-unit -Dllvm=true -Dtest-filter="fuzz: request.parse" --fuzz
 zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-musl -Dcpu=x86_64_v3+aes+pclmul -Dstrip=true
 ```

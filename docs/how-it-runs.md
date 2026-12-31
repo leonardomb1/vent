@@ -18,6 +18,8 @@
   against the file's version on every read, so any params are served from memory:
   on TPC-H sf1 `lineitem`, a date-range revenue query goes from 25 ms to 5 ms after
   its first run. Each kernel holds its own cache, so size it per kernel.
+- **Sharing the cache.** Several vents, on one machine or many, can keep their
+  answers in one [Valkey or Redis](shared-cache.md), so each answers what another ran.
 - **Logs.** One JSON line per request on stderr: trace id, client address,
   endpoint, status, rows, bytes, milliseconds. Param values are never logged: when a query fails, the
   kernel's error goes to the log with the request's param values (3 characters

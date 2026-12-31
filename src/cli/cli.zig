@@ -47,6 +47,7 @@ const auth = @import("../serve/auth.zig");
 const ledger = @import("../serve/ledger.zig");
 const admin = @import("../serve/admin.zig");
 const copies = @import("../serve/copies.zig");
+const shared = @import("../serve/shared.zig");
 const sql = @import("../serve/sql.zig");
 const key_cmd = @import("key.zig");
 const cdc_cmd = @import("cdc.zig");
@@ -174,6 +175,7 @@ fn mcpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer)
         .{ opts.sql_prelude != null, "--sql-prelude" },
         .{ opts.sql_rules != null, "--sql-rules" },
         .{ opts.store != null, "--store" },
+        .{ opts.cache_shared != null, "--cache-shared" },
         .{ !std.mem.eql(u8, opts.listen, (args_mod.Http{}).listen), "--listen" },
     };
     for (network) |n| if (n[0]) {
@@ -502,10 +504,24 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
     defer pools.deinit();
     var resp_cache = cache.Cache.init(gpa, opts.cache_ttl_ms, opts.cache_size);
     defer resp_cache.deinit();
+    var password_buf: [1024]u8 = undefined;
+    defer std.crypto.secureZero(u8, &password_buf);
+    var shared_cache: ?shared.Shared = null;
+    defer if (shared_cache) |*c| c.deinit();
+    if (opts.cache_shared) |u| {
+        shared_cache = try sharedCache(gpa, u, &opts, &password_buf, err) orelse return 2;
+        shared_cache.?.log = &lg;
+        try shared_cache.?.start();
+        resp_cache.shared = &shared_cache.?;
+    } else if (opts.cache_password_file != null) {
+        try err.writeAll("error: --cache-password-file is the password of --cache-shared, which is not given\n");
+        return 2;
+    }
     var params_key: [32]u8 = undefined;
     std.crypto.random.bytes(&params_key);
     defer std.crypto.secureZero(u8, &params_key);
     var mets = metrics.Metrics.init(gpa);
+    if (shared_cache) |*c| mets.shared = c;
     defer mets.deinit();
     mets.pools = &pools;
     const folder = try arena.allocator().dupe(u8, cat.root);
@@ -707,6 +723,7 @@ fn httpCmd(gpa: std.mem.Allocator, rest: []const []const u8, err: *std.Io.Writer
     if (opts.sql_rules) |r| _ = started.str("sql_rules", r);
     if (opts.usage_dir) |d| _ = started.str("usage_dir", d).str("instance", inst);
     if (opts.otlp_endpoint) |u| _ = started.str("otlp_endpoint", u).str("service_instance_id", &instance_hex);
+    if (shared_cache) |c| _ = started.str("cache_shared", c.target.host).str("cache_prefix", c.prefix);
     if (opts.log_file) |f| _ = started.str("log_file", f);
     if (opts.watch_ms) |w| _ = started.int("watch_ms", w);
     if (https) _ = started.flag("tls_pq_only", opts.tls_pq_only).str("tls_signature", @tagName(idents.items[0].id.scheme)).int("tls_cert_not_after", idents.items[0].id.not_after);
@@ -798,6 +815,50 @@ pub fn openLog(a: std.mem.Allocator, lg: *log.Log, file: ?[]const u8, max_size: 
         return 1;
     };
     return null;
+}
+
+/// The shared cache `u` names, its password read into `buf`; null once `err` says why
+/// it cannot be.
+fn sharedCache(gpa: std.mem.Allocator, u: []const u8, opts: *const args_mod.Http, buf: *[1024]u8, err: *std.Io.Writer) !?shared.Shared {
+    const target = shared.parse(u) catch |e| {
+        switch (e) {
+            error.BadScheme => try err.print("error: --cache-shared takes a redis:// or valkey:// URL, not `{s}`: vent speaks to the cache in plain TCP, so keep it on this machine or a private network\n", .{u}),
+            error.HasPassword => try err.writeAll("error: --cache-shared takes no password, which every user of the machine could read: write it in a file and give --cache-password-file\n"),
+            error.BadUrl => try err.print("error: --cache-shared takes redis://[user@]host[:port][/db], such as redis://10.0.0.5:6379, not `{s}`\n", .{u}),
+        }
+        return null;
+    };
+    if (opts.cache_ttl_ms == 0) {
+        try err.writeAll("error: --cache-shared keeps answers for --cache-ttl, which is not given\n");
+        return null;
+    }
+    if (!validPrefix(opts.cache_prefix)) {
+        try err.print("error: --cache-prefix `{s}` takes 1 to 40 letters, digits, `.`, `_` and `-`\n", .{opts.cache_prefix});
+        return null;
+    }
+    var password: []const u8 = "";
+    if (opts.cache_password_file) |f| {
+        const raw = std.fs.cwd().readFile(f, buf) catch |e| {
+            try err.print("error: cannot read --cache-password-file `{s}`: {s}\n", .{ f, @errorName(e) });
+            return null;
+        };
+        password = std.mem.trim(u8, raw, " \t\r\n");
+        if (password.len == 0 or password.len > 400) {
+            try err.print("error: --cache-password-file `{s}` holds a password of {d} characters; it takes 1 to 400\n", .{ f, password.len });
+            return null;
+        }
+    }
+    if (target.user.len > 0 and password.len == 0) {
+        try err.writeAll("error: --cache-shared names a user, whose password goes in --cache-password-file\n");
+        return null;
+    }
+    return .{ .gpa = gpa, .target = target, .password = password, .prefix = opts.cache_prefix, .ttl_ms = opts.cache_ttl_ms };
+}
+
+fn validPrefix(p: []const u8) bool {
+    if (p.len == 0 or p.len > 40) return false;
+    for (p) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "._-", c) == null) return false;
+    return true;
 }
 
 /// `--otlp-endpoint`'s collector; null once `err` says why it is refused.

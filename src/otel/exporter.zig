@@ -19,6 +19,7 @@ const std = @import("std");
 const posix = std.posix;
 const proto = @import("proto.zig");
 const otlp = @import("otlp.zig");
+const net = @import("../base/net.zig");
 
 pub const max_pending = 4 << 20;
 const flush_at = 512 << 10;
@@ -46,22 +47,8 @@ pub fn parseEndpoint(a: std.mem.Allocator, url: []const u8) UrlError!Endpoint {
     var path = rest[slash..];
     if (std.mem.indexOfAny(u8, url, "@?# \t\r\n") != null or authority.len == 0) return error.BadUrl;
     while (path.len > 0 and path[path.len - 1] == '/') path = path[0 .. path.len - 1];
-    var host = authority;
-    var port: u16 = 4318;
-    if (authority[0] == '[') {
-        const close = std.mem.indexOfScalar(u8, authority, ']') orelse return error.BadUrl;
-        host = authority[1..close];
-        const after = authority[close + 1 ..];
-        if (after.len > 0) {
-            if (after[0] != ':') return error.BadUrl;
-            port = std.fmt.parseInt(u16, after[1..], 10) catch return error.BadUrl;
-        }
-    } else if (std.mem.lastIndexOfScalar(u8, authority, ':')) |c| {
-        host = authority[0..c];
-        port = std.fmt.parseInt(u16, authority[c + 1 ..], 10) catch return error.BadUrl;
-    }
-    if (host.len == 0 or port == 0) return error.BadUrl;
-    return .{ .host = host, .port = port, .target = try std.mem.concat(a, u8, &.{ path, "/v1/traces" }), .authority = authority };
+    const at = try net.parse(authority, 4318);
+    return .{ .host = at.host, .port = at.port, .target = try std.mem.concat(a, u8, &.{ path, "/v1/traces" }), .authority = authority };
 }
 
 /// Told when exporting starts failing and when it works again, with why.
@@ -168,12 +155,12 @@ pub const Exporter = struct {
         otlp.head(&hw, self.resource.buf.items, self.scope.buf.items, spans.len) catch return false;
         var req_buf: [1024]u8 = undefined;
         const req = std.fmt.bufPrint(&req_buf, "POST {s} HTTP/1.1\r\nHost: {s}\r\nContent-Type: application/x-protobuf\r\nContent-Length: {d}\r\nConnection: close\r\nUser-Agent: vent\r\n\r\n", .{ self.endpoint.target, self.endpoint.authority, hw.buf.items.len + spans.len }) catch return false;
-        const fd = connect(self.gpa, self.endpoint) catch |e| {
+        const fd = net.connect(self.gpa, .{ .host = self.endpoint.host, .port = self.endpoint.port }, io_timeout_ms, io_timeout_ms) catch |e| {
             self.note(false, @errorName(e));
             return false;
         };
         defer posix.close(fd);
-        for ([_][]const u8{ req, hw.buf.items, spans }) |part| sendAll(fd, part) catch |e| {
+        for ([_][]const u8{ req, hw.buf.items, spans }) |part| net.sendAll(fd, part) catch |e| {
             self.note(false, @errorName(e));
             return false;
         };
@@ -190,42 +177,6 @@ pub const Exporter = struct {
         return true;
     }
 };
-
-/// A connected socket to `ep`, its reads and writes bounded by `io_timeout_ms`.
-fn connect(gpa: std.mem.Allocator, ep: Endpoint) !posix.socket_t {
-    const list = try std.net.getAddressList(gpa, ep.host, ep.port);
-    defer list.deinit();
-    var last: anyerror = error.UnknownHostName;
-    for (list.addrs) |addr| return connectOne(addr) catch |e| {
-        last = e;
-        continue;
-    };
-    return last;
-}
-
-fn connectOne(addr: std.net.Address) !posix.socket_t {
-    const fd = try posix.socket(addr.any.family, posix.SOCK.STREAM | posix.SOCK.CLOEXEC | posix.SOCK.NONBLOCK, posix.IPPROTO.TCP);
-    errdefer posix.close(fd);
-    posix.connect(fd, &addr.any, addr.getOsSockLen()) catch |e| switch (e) {
-        error.WouldBlock => {
-            var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.OUT, .revents = 0 }};
-            if (try posix.poll(&fds, io_timeout_ms) == 0) return error.ConnectionTimedOut;
-            try posix.getsockoptError(fd);
-        },
-        else => return e,
-    };
-    const flags = try posix.fcntl(fd, posix.F.GETFL, 0);
-    _ = try posix.fcntl(fd, posix.F.SETFL, flags & ~@as(usize, 1 << @bitOffsetOf(posix.O, "NONBLOCK")));
-    const tv = posix.timeval{ .sec = io_timeout_ms / 1000, .usec = 0 };
-    try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.RCVTIMEO, std.mem.asBytes(&tv));
-    try posix.setsockopt(fd, posix.SOL.SOCKET, posix.SO.SNDTIMEO, std.mem.asBytes(&tv));
-    return fd;
-}
-
-fn sendAll(fd: posix.socket_t, bytes: []const u8) !void {
-    var off: usize = 0;
-    while (off < bytes.len) off += try posix.send(fd, bytes[off..], posix.MSG.NOSIGNAL);
-}
 
 /// The status code of the response on `fd`, from its status line.
 fn statusOf(fd: posix.socket_t) !u16 {

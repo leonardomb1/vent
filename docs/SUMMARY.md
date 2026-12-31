@@ -18,6 +18,7 @@
 - [Callers and keys](callers.md)
 - [HTTPS](https.md)
 - [How it runs](how-it-runs.md)
+  - [A cache several vents share](shared-cache.md)
 - [Metrics](metrics.md)
 - [Traces](traces.md)
 - [Container image](container.md)

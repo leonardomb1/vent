@@ -80,7 +80,7 @@ Both also come for CPUs without AVX2 (`-x86_64-linux-baseline`), with AVX-512
 | **[SQL from callers](docs/sql.md)** | their own queries, in a sandbox, over the tables, [rows and columns](docs/access-rules.md) you allow |
 | **[Callers](docs/callers.md)** | keys or client certificates, each with its grants, rate, budget and limits |
 | **[HTTPS](docs/https.md)** | TLS 1.3 built in, with a post-quantum key exchange first |
-| **[Speed](docs/how-it-runs.md)** | answers and files kept in memory, [remote tables kept on disk](docs/materialized-views.md) |
+| **[Speed](docs/how-it-runs.md)** | answers and files kept in memory, answers [shared by several vents](docs/shared-cache.md) through Valkey, [remote tables kept on disk](docs/materialized-views.md) |
 | **[Watching it](docs/metrics.md)** | Prometheus metrics, [OpenTelemetry traces](docs/traces.md), a log line a request |
 | **[Feeds](docs/feeds.md)** | `vent cdc` runs SQL files on a schedule, to keep tables in sync |
 
